@@ -356,15 +356,27 @@ export const MyWorkHub: React.FC<MyWorkHubProps> = ({
       );
     }
 
+    // 2026-12-14 fix: video_editor/programming_agent were the two roles the 2026-12-08
+    // closed-stays-listed decision (see the comment above ASSIGNMENT_SERVICE_BY_DESIGN_ROLE) never
+    // reached — this branch still required an OPEN workload task, so a client that closed (its
+    // open tasks closing along with it) silently dropped out of the list entirely for these two
+    // roles, unlike every other role here. Once a client itself is closed/paused there's no more
+    // "covered a colleague's task once" risk to guard against (that's what the open-task
+    // requirement exists for — see the constants-block comment above), so for a closed/paused
+    // client ANY task relationship (open or done) is enough to keep it listed; for a still-active
+    // client the open-task requirement stays exactly as before. activeMyClientsCount below already
+    // excludes closed/paused clients from the workload number — no change needed there.
     if (TASK_DERIVED_CLIENT_ROLES.includes(role)) {
-      return clients.filter((c) =>
-        tasks.some(
+      return clients.filter((c) => {
+        const myTasksForClient = tasks.filter(
           (t) =>
             t.client_id === c.id &&
-            isTaskWorkloadOpen(t.status) &&
             resolveTaskAssigneeIds(t.id, taskAssignees, t.assigned_to).includes(currentUser.id)
-        )
-      );
+        );
+        if (myTasksForClient.length === 0) return false;
+        if (c.status === 'closed' || isPausedClient(c)) return true;
+        return myTasksForClient.some((t) => isTaskWorkloadOpen(t.status));
+      });
     }
 
     return [];
