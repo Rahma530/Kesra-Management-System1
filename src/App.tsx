@@ -4345,6 +4345,51 @@ export default function App() {
     loadCustomRolesAndDepartments();
   }, [loadCustomRolesAndDepartments]);
 
+  // Role-gated login fetches (2026-12-14): isModuleAllowed() already decides, per-role, which
+  // modules an employee can even open — but until now that only hid the nav tab/screen; every
+  // table those screens read was still fetched for EVERY employee on EVERY login regardless of
+  // role, with RLS only trimming which ROWS came back, not whether the round trip (and, for
+  // tasks/task_assignees/task_platform_links, the expensive per-row task_visible_v2 RLS
+  // evaluation — see refreshTasks's own comment and the 2026-11/12 incident history) happened at
+  // all. shouldLoadModule() below skips those fetches outright for a role that can never see the
+  // module, setting the same empty-array state RLS would have returned anyway for that role (a
+  // role with no access to a module's rows gets nothing back from a real query either) — so the
+  // data a logged-in employee ends up with is unchanged, only the wasted round trip is removed.
+  //
+  // Deliberately conservative for CUSTOM roles: isModuleAllowed()/getRoleInfo() resolve a custom
+  // role's allowedModules from an async in-memory cache (registerCustomRoleData(), populated by
+  // the separate loadCustomRolesAndDepartments() effect — see its own comment on why it's its own
+  // effect, not awaited here) that is NOT guaranteed loaded yet by the time loadData() runs; both
+  // effects fire off the same authenticatedUser?.id change independently. getRoleInfo() fails
+  // CLOSED (denies every module) for an unresolved custom role, which is the right default for
+  // the render-gate ("Loading your access permissions…") but would be wrong here — gating a fetch
+  // on a false negative would silently skip data this employee genuinely needs, with nothing to
+  // ever re-fetch it once the cache does resolve. So for a custom role whose cache isn't loaded
+  // yet, shouldLoadModule() fails OPEN (fetches anyway) instead — the only cost of guessing wrong
+  // that direction is one avoidable query, never missing data. Built-in roles have no such race
+  // (their allowedModules is a static table, no cache to wait on), so this only ever makes
+  // custom-role logins fetch a little more than strictly necessary on the rare first-login race,
+  // never less.
+  // customRolesLoaded (not a direct isCustomRoleCacheLoaded() call) so this reads the same
+  // reactive state the render-gate itself waits on, rather than a non-reactive module-level flag
+  // that could be read at a stale instant relative to this render.
+  const shouldLoadModule = useCallback(
+    (moduleId: AppModuleId): boolean => {
+      const role = authenticatedUser?.role as UserRole | undefined;
+      if (!role) return true;
+      if (!isBuiltInRole(role) && !customRolesLoaded) return true;
+      return isModuleAllowed(role, moduleId);
+    },
+    [authenticatedUser?.role, customRolesLoaded]
+  );
+  // 'tasks' OR 'inhouse': the tasks table backs both the main Task Board and the Inhouse tab (an
+  // employee can be an Inhouse task's own creator/assignee via hasOwnInhouseWork — see its own
+  // definition above — without their role carrying 'tasks' itself; no BUILT-IN role is actually in
+  // that shape today, confirmed by grepping every allowedModules entry, but a custom role could be
+  // configured that way, so this checks both rather than assuming the current roster is exhaustive).
+  const shouldLoadTasksModule = shouldLoadModule('tasks') || shouldLoadModule('inhouse');
+  const shouldLoadRenewalsModule = shouldLoadModule('renewals');
+
   const loadData = useCallback(async () => {
     setLoading(true);
     setUsersLoadedFromSupabase(false);
@@ -4473,7 +4518,17 @@ export default function App() {
         }),
         // client_renewal_payments + renewal_employee_targets (Client Renewals page, 2026-11-18).
         // RLS already scopes both to what the caller can see, same convention as client_contracts.
+        //
+        // 2026-12-14: unlike client_contracts above (read by AMQueue/ClientDashboard/
+        // ClientRegistrationModal/SalesPortalView too — confirmed by grepping every consumer),
+        // this table and the 3 below it are read ONLY by ClientRenewalsPage.tsx — same check —
+        // so skipping the fetch outright for a role without the 'renewals' module costs this
+        // employee nothing they could otherwise see.
         runTask('client renewal payments', async () => {
+          if (!shouldLoadRenewalsModule) {
+            setClientRenewalPayments([]);
+            return;
+          }
           const { data: renewalPaymentData, error: renewalPaymentErr } = await supabase
             .from('client_renewal_payments')
             .select('*');
@@ -4481,8 +4536,13 @@ export default function App() {
             setClientRenewalPayments(renewalPaymentData as ClientRenewalPaymentRecord[]);
           }
         }),
-        // client_upsell_events (2026-12-03) — same RLS-scoped convention as client_renewal_payments.
+        // client_upsell_events (2026-12-03) — same RLS-scoped convention as client_renewal_payments,
+        // same renewals-only consumer (see that fetch's own comment just above).
         runTask('client upsell events', async () => {
+          if (!shouldLoadRenewalsModule) {
+            setClientUpsellEvents([]);
+            return;
+          }
           const { data: upsellEventData, error: upsellEventErr } = await supabase
             .from('client_upsell_events')
             .select('*');
@@ -4491,6 +4551,10 @@ export default function App() {
           }
         }),
         runTask('renewal employee targets', async () => {
+          if (!shouldLoadRenewalsModule) {
+            setRenewalEmployeeTargets([]);
+            return;
+          }
           const { data: renewalTargetData, error: renewalTargetErr } = await supabase
             .from('renewal_employee_targets')
             .select('*');
@@ -4499,8 +4563,12 @@ export default function App() {
           }
         }),
         // upsell_service_options (2026-12-03) — tiny catalog, RLS-scoped the same way as the
-        // rest of this feature (upsell_service_options_select_rls).
+        // rest of this feature (upsell_service_options_select_rls), same renewals-only consumer.
         runTask('upsell service options', async () => {
+          if (!shouldLoadRenewalsModule) {
+            setUpsellServiceOptions([]);
+            return;
+          }
           const { data: upsellOptionData, error: upsellOptionErr } = await supabase
             .from('upsell_service_options')
             .select('*');
@@ -4514,8 +4582,13 @@ export default function App() {
       // comment above; moved up alongside it on 2026-12-05 for the same reason).
       await Promise.all([
         // service_team_sizes (2026-12-03) — RLS-scoped the same way as the Team Size column
-        // itself (service_team_sizes_select_rls).
+        // itself (service_team_sizes_select_rls). Renewals-only consumer (ClientRenewalsPage.tsx,
+        // confirmed by grep) — same role-gating reasoning as Batch 2's renewal tables above.
         runTask('service team sizes', async () => {
+          if (!shouldLoadRenewalsModule) {
+            setServiceTeamSizes([]);
+            return;
+          }
           const { data: teamSizeData, error: teamSizeErr } = await supabase
             .from('service_team_sizes')
             .select('*');
@@ -4525,8 +4598,12 @@ export default function App() {
         }),
         // renewal_overall_targets (owner's 2026-12-02 request): the single team-wide target shown
         // next to "Achieved" on the Due/Achievements header bar, separate from the per-employee
-        // breakdown above.
+        // breakdown above. Same renewals-only consumer/gating as the rest of this feature.
         runTask('renewal overall targets', async () => {
+          if (!shouldLoadRenewalsModule) {
+            setRenewalOverallTargets([]);
+            return;
+          }
           const { data: renewalOverallTargetData, error: renewalOverallTargetErr } = await supabase
             .from('renewal_overall_targets')
             .select('*');
@@ -4573,6 +4650,20 @@ export default function App() {
       // did) reliably pushed it over that timeout under CPU contention — confirmed as a 100%
       // reproducible regression. It must never again share a Promise.all with another query here.
       await runTask('tasks', async () => {
+        // 2026-12-14: skipped entirely for a role that can see neither 'tasks' nor 'inhouse'
+        // (shouldLoadTasksModule — see its own comment above) — this is in fact THE single most
+        // expensive query this check-gating effort targets, since task_visible_v2 runs once per
+        // candidate row even for a role that ends up with zero visible rows (confirmed driver of
+        // the Thu-Sat CPU saturation incidents referenced throughout this file's history). Today
+        // that's only 'sales' (allowedModules: ['onboarding'] only, confirmed via roles.ts — see
+        // the taskLifecycle.test.ts header for the same fact), but this checks the role's actual
+        // modules rather than hardcoding that one role, so it stays correct if that ever changes.
+        if (!shouldLoadTasksModule) {
+          setTasks([]);
+          activeTaskIds = [];
+          loadedTaskThreadIdsRef.current = new Set();
+          return;
+        }
         // Paginated (same 1000-row-per-page reasoning as fetchAllRows), and windowed: every
         // OPEN task regardless of age (the live working set, never bounded by date) plus CLOSED
         // tasks only from the last CLOSED_TASKS_DEFAULT_WINDOW_DAYS days. 'closed' is the one
@@ -4602,6 +4693,10 @@ export default function App() {
         // Multi-assignee membership is independent from tasks.assigned_to. The latter remains a
         // compatibility mirror only; Create/Edit Task reads this table as the source of truth.
         runTask('task assignees', async () => {
+          if (!shouldLoadTasksModule) {
+            setTaskAssignees([]);
+            return;
+          }
           try {
             setTaskAssignees(await fetchTaskAssignees());
           } catch (taskAssigneeError) {
@@ -4612,6 +4707,10 @@ export default function App() {
         // Task-platform links — same posture as task_assignees above: source of truth for the
         // Create/Edit Task forms and the board's chips/filter, independent of any other column.
         runTask('task platform links', async () => {
+          if (!shouldLoadTasksModule) {
+            setTaskPlatformLinks([]);
+            return;
+          }
           try {
             setTaskPlatformLinks(await fetchTaskPlatformLinks());
           } catch (taskPlatformLinkError) {
