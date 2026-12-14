@@ -8,10 +8,12 @@ import { TaskAssigneeRecord, TaskRecord, UserRecord } from '../types/database';
 // function tasks_update_rls's own server-side closing check calls
 // (20261104100000_task_visibility_cutover.sql): the creator, ANY current assignee (every row in
 // task_assignees, not only the legacy single assigned_to column), or an admin role
-// (executive/head_of_technical) may close a task. Everyone else — including a role that can see
-// or even edit a task through some other door (sales, marketing_manager, and ai_engineer,
-// de-privileged to an ordinary agent role at the owner's explicit request) — may not unless
-// they're the creator or a current assignee like anyone else.
+// (executive/head_of_technical) may close a task. Everyone else may not unless they're the
+// creator or a current assignee like anyone else — marketing_manager can see/edit a task through
+// another door but still can't close it unrelated; ai_engineer is de-privileged to an ordinary
+// agent role at the owner's explicit request; sales has no Tasks module access at all
+// (allowedModules: ['onboarding'] in src/data/roles.ts — its Tasks section was removed from My
+// Work because it "never applied to sales anyway"), so this case is really belt-and-suspenders.
 
 // One task: created by 'creator1', legacy assigned_to = 'primary1' (the oldest/first assignee —
 // set_task_assignees' reverse trigger keeps this in sync with task_assignees going forward), with
@@ -53,9 +55,12 @@ describe('canCloseTask()', () => {
     expect(canCloseTask(task, user('bystander1', 'seo_agent'), taskAssignees)).toBe(false);
   });
 
-  it('rejects sales and marketing_manager, even though they can see/edit the task through other doors', () => {
-    expect(canCloseTask(task, user('sales1', 'sales'), taskAssignees)).toBe(false);
+  it('rejects marketing_manager, even though it can see/edit the task through another door', () => {
     expect(canCloseTask(task, user('mm1', 'marketing_manager'), taskAssignees)).toBe(false);
+  });
+
+  it('rejects sales — it has no Tasks module access at all, so this is belt-and-suspenders', () => {
+    expect(canCloseTask(task, user('sales1', 'sales'), taskAssignees)).toBe(false);
   });
 
   it('rejects ai_engineer, unrelated to the task (de-privileged to an ordinary agent role)', () => {
