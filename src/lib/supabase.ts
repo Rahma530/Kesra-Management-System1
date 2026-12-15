@@ -1539,25 +1539,68 @@ export async function fetchRowsInRange<T>(
   });
 }
 
-// tasks-specific initial load: every task that is still open (any status other than 'closed',
-// no date bound — these are the live working set App.tsx/CrossTeamTaskBoard need in full) PLUS
-// closed tasks whose completed_at falls on/after sinceIso. 'closed' is the one status that only
-// ever accumulates (a task never leaves it), so it's the only part of this table that keeps
-// growing every day independent of current headcount/usage -- same reasoning as fetchRowsSince
-// above, narrowed to just that one status instead of the whole table. Closed tasks older than
-// sinceIso are fetched on demand instead, via fetchClosedTasksInRange below (see
-// CrossTeamTaskBoard's Closed-column date range control).
+// tasks-specific initial load: closed tasks whose completed_at falls on/after closedSinceIso
+// (same reasoning as fetchRowsSince above, narrowed to just that one status), PLUS open tasks
+// (any status other than 'closed').
+//
+// 2026-12-15 (CPU-load mitigation ahead of a known high-traffic window): open tasks used to have
+// NO date bound at all — "every open task, company-wide, regardless of age" — which was fine when
+// the company was small but, unlike 'closed' (which only grows because nothing ever leaves it),
+// was always going to keep growing right alongside headcount/usage, with task_visible_v2 evaluated
+// once per candidate row even for a role that ends up seeing none of them (same cost shape as the
+// 2026-12-14 role-gating work, see shouldLoadTasksModule in App.tsx). openSinceIso/assignedTaskIds
+// below narrow that the same way closedSinceIso already narrows 'closed':
+//   - open tasks are only included by default if due_date is on/after openSinceIso (an old OPEN
+//     task is usually the most important one to see — overdue — unlike an old closed one, so this
+//     is NOT safe to apply unconditionally the way the closed window is), OR
+//   - the task's id is in assignedTaskIds (every task this specific caller is assigned to via
+//     task_assignees, regardless of age) — so nobody ever loses visibility of their own work.
+// Both params are optional and default to the old unbounded behavior when omitted/null, so any
+// other caller of this function that hasn't been updated keeps working exactly as before.
+// Tasks outside both of these are never deleted or hidden from the database — only from this
+// default fetch — and remain reachable via fetchOpenTasksInRange below (CrossTeamTaskBoard's
+// "load older tasks" control), the open-task mirror of fetchClosedTasksInRange.
 export async function fetchTasksWindowed<T>(
   client: SupabaseClient,
-  sinceIso: string,
+  closedSinceIso: string,
+  openSinceIso?: string | null,
+  assignedTaskIds?: string[] | null,
   select: string = '*',
   orderColumns: string[] = ['id']
 ): Promise<{ data: T[] | null; error: { message?: string } | null }> {
   return fetchPaginatedRows<T>(() => {
-    let query = client
-      .from('tasks')
-      .select(select)
-      .or(`status.neq.closed,completed_at.gte.${sinceIso}`);
+    let query = client.from('tasks').select(select);
+    if (openSinceIso) {
+      const assignedIdsClause =
+        assignedTaskIds && assignedTaskIds.length > 0 ? `,id.in.(${assignedTaskIds.join(',')})` : '';
+      query = query.or(
+        `and(status.eq.closed,completed_at.gte.${closedSinceIso}),` +
+          `and(status.neq.closed,or(due_date.gte.${openSinceIso}${assignedIdsClause}))`
+      );
+    } else {
+      // Legacy/unwindowed-open-tasks shape, preserved for any caller not yet passing openSinceIso.
+      query = query.or(`status.neq.closed,completed_at.gte.${closedSinceIso}`);
+    }
+    for (const col of orderColumns) {
+      query = query.order(col, { ascending: true });
+    }
+    return query;
+  });
+}
+
+// On-demand backfill for OPEN tasks only — the open-task mirror of fetchClosedTasksInRange below.
+// Fetches every open task whose due_date is on/after fromIso (no upper bound: unlike the closed
+// backfill, there's no "future" to exclude for an open task), for CrossTeamTaskBoard's "load older
+// tasks" control, so an old open task outside the default window is always one click away rather
+// than truly gone from the UI.
+export async function fetchOpenTasksInRange<T>(
+  client: SupabaseClient,
+  fromIso: string,
+  select: string = '*',
+  orderColumns: string[] = ['id']
+): Promise<{ data: T[] | null; error: { message?: string } | null }> {
+  return fetchPaginatedRows<T>(() => {
+    let query = client.from('tasks').select(select).neq('status', 'closed').gte('due_date', fromIso);
     for (const col of orderColumns) {
       query = query.order(col, { ascending: true });
     }

@@ -260,6 +260,14 @@ interface CrossTeamTaskBoardProps {
   // caller doesn't pass it.
   onLoadClosedTasksInRange?: (fromIso: string, toIso: string) => Promise<void>;
   closedTasksDefaultWindowDays?: number;
+  // Open-tasks window (2026-12-15, same performance reasoning as the Closed range above, but for
+  // OPEN tasks): `tasks` from App.tsx only carries open tasks whose due_date is on/after
+  // openTasksDefaultWindowDays days ago, PLUS every open task assigned to the current employee
+  // regardless of age. onLoadOpenTasksInRange widens that floor to an explicit fromIso and merges
+  // the result in, for anyone who needs to see an older open task that isn't their own (e.g. an
+  // overdue task assigned to someone else). Optional so this component still renders without it.
+  onLoadOpenTasksInRange?: (fromIso: string) => Promise<void>;
+  openTasksDefaultWindowDays?: number;
 }
 
 // Which brief(s) an assignee's role points to, per the owner's explicit decision (2026-11-07,
@@ -571,6 +579,8 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
   briefFieldSchemas,
   onLoadClosedTasksInRange,
   closedTasksDefaultWindowDays,
+  onLoadOpenTasksInRange,
+  openTasksDefaultWindowDays,
 }) => {
   // View mode: Kanban board vs Table view
   const [viewMode, setViewMode] = useState<TaskViewMode>('kanban');
@@ -594,6 +604,27 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
       await onLoadClosedTasksInRange(closedRangeFrom, closedRangeTo);
     } finally {
       setClosedRangeLoading(false);
+    }
+  };
+
+  // Open-tasks window expand (2026-12-15, same reasoning as the Closed range above, but simpler:
+  // open tasks have no upper date bound to pick, just "how far back". Single button, not a
+  // from/to picker — this is a safety valve for the rare case of needing to see an old OPEN task
+  // that isn't one's own (own tasks are never affected by the window — see App.tsx's
+  // shouldLoadTasksModule/assignedTaskIds comment), not a routine navigation control, so it
+  // doesn't need the same UI weight as the Closed-column picker.
+  const [openRangeExpanded, setOpenRangeExpanded] = useState(false);
+  const [openRangeLoading, setOpenRangeLoading] = useState(false);
+  const handleShowOlderOpenTasks = async () => {
+    if (!onLoadOpenTasksInRange || openRangeLoading) return;
+    setOpenRangeLoading(true);
+    try {
+      // 10 years back is effectively "no floor" without special-casing a null/unbounded query path
+      // on the frontend — fetchOpenTasksInRange always takes a concrete fromIso.
+      await onLoadOpenTasksInRange(addReportDays(getTodayStr(), -3650));
+      setOpenRangeExpanded(true);
+    } finally {
+      setOpenRangeLoading(false);
     }
   };
 
@@ -3119,6 +3150,22 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
               />
             </div>
           </div>
+
+          {/* Open-tasks window expand (2026-12-15) — see handleShowOlderOpenTasks's own comment
+              above. Hidden once clicked: a single one-shot widen, not a toggle back and forth. */}
+          {onLoadOpenTasksInRange && !openRangeExpanded && (
+            <div className="flex items-end">
+              <button
+                type="button"
+                onClick={handleShowOlderOpenTasks}
+                disabled={openRangeLoading}
+                className="text-[11px] px-2.5 py-1.5 rounded-xl border border-stone-700 text-stone-400 hover:text-white hover:border-stone-500 disabled:opacity-50 whitespace-nowrap"
+                title={`By default, open tasks older than ${openTasksDefaultWindowDays ?? 14} days (that aren't your own) are hidden to keep the board fast. Click to load them too.`}
+              >
+                {openRangeLoading ? 'جارٍ التحميل…' : 'عرض المهام الأقدم'}
+              </button>
+            </div>
+          )}
         </div>
       </div>
 

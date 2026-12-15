@@ -44,6 +44,7 @@ import {
   fetchRowsInRange,
   fetchTasksWindowed,
   fetchClosedTasksInRange,
+  fetchOpenTasksInRange,
 } from './lib/supabase';
 import { canRegisterClient, canUseEmployeeTestingMode, canImpersonateEmployees, isActiveEmployee, canAccessClientOnboarding } from './lib/permissions';
 import { isInhouseClient, isInhouseTask } from './lib/clientStatus';
@@ -266,6 +267,13 @@ const TREND_INSIGHTS_WINDOW_DAYS = 400;
 // is a recent-activity view by nature (Task Board, not a report), and CrossTeamTaskBoard's own
 // date range control lets anyone widen it on demand.
 const CLOSED_TASKS_DEFAULT_WINDOW_DAYS = 10;
+// Same idea for OPEN tasks (2026-12-15, CPU-load mitigation — see fetchTasksWindowed's own
+// comment in lib/supabase.ts for the full reasoning). 14, not 10: an open task is live work, not
+// settled history, so this gets a slightly wider default margin than the closed window before
+// anyone needs to reach for "load older tasks". Never the only thing standing between an employee
+// and their own task, though — shouldLoadTasksModule's sibling query below always includes every
+// task assigned to the current user regardless of this window.
+const OPEN_TASKS_DEFAULT_WINDOW_DAYS = 14;
 
 function isoDateDaysAgo(days: number): string {
   const d = new Date();
@@ -789,6 +797,10 @@ export default function App() {
   // below) — holds the earliest 'completed_at' date currently covered for CLOSED tasks in state.
   // Non-closed tasks have no window; they're always loaded in full.
   const closedTasksWindowStartRef = useRef<string>('');
+  // Same scheme, for OPEN tasks (see OPEN_TASKS_DEFAULT_WINDOW_DAYS/fetchTasksWindowed's comment
+  // above/in lib/supabase.ts) — holds the earliest 'due_date' currently covered for non-assigned,
+  // non-closed tasks in state.
+  const openTasksWindowStartRef = useRef<string>('');
   // Same scheme, keyed by task_id instead of a date (task_comments/task_attachments have no date
   // column to window by): holds every task_id whose comments/attachments are currently covered in
   // state — the still-open tasks loadData() bulk-loads at login, plus any task an ensure*Loaded
@@ -2480,19 +2492,70 @@ export default function App() {
     // comment in supabase.ts). Newer tasks, being the ones most likely to land past row 1000, were
     // the ones most likely to silently vanish from the board.
     //
-    // Windowed the same way loadData() below loads initially (every open task, plus closed tasks
-    // whose completed_at is on/after closedTasksWindowStartRef.current) rather than every closed
+    // Windowed the same way loadData() below loads initially (closed tasks whose completed_at is
+    // on/after closedTasksWindowStartRef.current, open tasks whose due_date is on/after
+    // openTasksWindowStartRef.current plus every task assigned to this employee) rather than every
     // task ever — this is the realtime/poll-fallback refresh path, so it must not silently widen
-    // back out to the full table (and re-trigger task_visible_v2 over every historical closed
-    // task) on every tick. Falls back to the default window if loadData() hasn't set the ref yet.
+    // back out to the full table (and re-trigger task_visible_v2 over every historical task) on
+    // every tick. Falls back to the default windows if loadData() hasn't set the refs yet. Reads
+    // *WindowStartRef rather than recomputing the default so a widened range from
+    // ensureClosedTasksInRange/ensureOpenTasksInRange stays covered on the next refresh instead of
+    // narrowing back.
     const sinceIso = closedTasksWindowStartRef.current || isoDateDaysAgo(CLOSED_TASKS_DEFAULT_WINDOW_DAYS);
-    const { data, error } = await fetchTasksWindowed<TaskRecord>(supabaseRaw, sinceIso);
+    const openSinceIso = openTasksWindowStartRef.current || isoDateDaysAgo(OPEN_TASKS_DEFAULT_WINDOW_DAYS);
+    const userId = authenticatedUserRef.current?.id;
+    let assignedTaskIds: string[] = [];
+    let appliedOpenSinceIso: string | null = openSinceIso;
+    if (userId) {
+      const { data: assigneeRows, error: assigneeErr } = await supabaseRaw
+        .from('task_assignees')
+        .select('task_id')
+        .eq('user_id', userId);
+      if (assigneeErr) {
+        console.error('Failed to load task assignments while refreshing tasks:', assigneeErr);
+        appliedOpenSinceIso = null; // fail open — see loadData()'s own identical fallback above
+      } else {
+        assignedTaskIds = (assigneeRows || []).map((r) => (r as { task_id: string }).task_id);
+      }
+    } else {
+      appliedOpenSinceIso = null;
+    }
+    const { data, error } = await fetchTasksWindowed<TaskRecord>(
+      supabaseRaw,
+      sinceIso,
+      appliedOpenSinceIso,
+      assignedTaskIds
+    );
     if (error) {
       console.error('Failed to refresh tasks from Supabase:', error);
       return;
     }
 
     setTasks(data || []);
+  }, []);
+
+  // On-demand backfill for OPEN tasks only — the open-task mirror of ensureClosedTasksInRange
+  // below (see fetchOpenTasksInRange's own comment in lib/supabase.ts and CrossTeamTaskBoard's
+  // "load older tasks" control). Fetches every open task whose due_date is on/after fromIso and
+  // merges it into state rather than replacing it, so nothing already loaded is dropped. Moves
+  // openTasksWindowStartRef back to fromIso when it's earlier than what's already covered, so a
+  // later refreshTasks()/realtime poll keeps covering this range too instead of narrowing back.
+  const ensureOpenTasksInRange = useCallback(async (fromIso: string): Promise<void> => {
+    if (!isSupabaseConfigured()) return;
+    const { data, error } = await fetchOpenTasksInRange<TaskRecord>(supabaseRaw, fromIso);
+    if (error) {
+      console.error('Failed to load open tasks for the selected range:', error);
+      return;
+    }
+    const fetched = data || [];
+    setTasks((current) => {
+      const byId = new Map(current.map((t) => [t.id, t]));
+      for (const task of fetched) byId.set(task.id, task);
+      return Array.from(byId.values());
+    });
+    if (!openTasksWindowStartRef.current || fromIso < openTasksWindowStartRef.current) {
+      openTasksWindowStartRef.current = fromIso;
+    }
   }, []);
 
   // On-demand backfill for CLOSED tasks only (see fetchTasksWindowed's own comment above and
@@ -4664,22 +4727,50 @@ export default function App() {
           loadedTaskThreadIdsRef.current = new Set();
           return;
         }
-        // Paginated (same 1000-row-per-page reasoning as fetchAllRows), and windowed: every
-        // OPEN task regardless of age (the live working set, never bounded by date) plus CLOSED
-        // tasks only from the last CLOSED_TASKS_DEFAULT_WINDOW_DAYS days. 'closed' is the one
-        // status that only accumulates — a task never leaves it — so the Closed column on the
-        // Task Board was the one part of this table growing unbounded with every day the
-        // company operates, independent of headcount, and task_visible_v2 runs once per row
-        // returned. Older closed tasks are fetched on demand via ensureClosedTasksInRange
-        // (CrossTeamTaskBoard's Closed-column date range control), never silently dropped.
+        // Paginated (same 1000-row-per-page reasoning as fetchAllRows), and windowed on BOTH
+        // ends: CLOSED tasks only from the last CLOSED_TASKS_DEFAULT_WINDOW_DAYS days (unchanged —
+        // 'closed' only ever accumulates, a task never leaves it), and OPEN tasks only from the
+        // last OPEN_TASKS_DEFAULT_WINDOW_DAYS days by due_date, PLUS every open task assigned to
+        // THIS employee regardless of age (assignedTaskIds below — see fetchTasksWindowed's own
+        // comment in lib/supabase.ts for why open tasks can't just be windowed by date the way
+        // closed ones are, unconditionally). Older/other-people's open tasks outside the window
+        // are fetched on demand via ensureOpenTasksInRange (Task Board's "load older tasks"
+        // control), never silently dropped.
         const closedTasksSinceIso = isoDateDaysAgo(CLOSED_TASKS_DEFAULT_WINDOW_DAYS);
-        const { data: taskData, error: taskErr } = await fetchTasksWindowed<TaskRecord>(supabaseRaw, closedTasksSinceIso);
+        const openTasksSinceIso = isoDateDaysAgo(OPEN_TASKS_DEFAULT_WINDOW_DAYS);
+        let assignedTaskIds: string[] = [];
+        // Fails OPEN (null openSinceIso => no date floor on open tasks at all for this login,
+        // same as the pre-2026-12-15 behavior) if we can't tell which tasks are this employee's
+        // own — never risk silently hiding someone's assigned work behind a window we couldn't
+        // verify covers it. Only a successful lookup narrows the fetch.
+        let appliedOpenSinceIso: string | null = openTasksSinceIso;
+        if (authenticatedUser?.id) {
+          const { data: assigneeRows, error: assigneeErr } = await supabaseRaw
+            .from('task_assignees')
+            .select('task_id')
+            .eq('user_id', authenticatedUser.id);
+          if (assigneeErr) {
+            console.error('Failed to load task assignments for the open-tasks window:', assigneeErr);
+            appliedOpenSinceIso = null;
+          } else {
+            assignedTaskIds = (assigneeRows || []).map((r) => (r as { task_id: string }).task_id);
+          }
+        } else {
+          appliedOpenSinceIso = null;
+        }
+        const { data: taskData, error: taskErr } = await fetchTasksWindowed<TaskRecord>(
+          supabaseRaw,
+          closedTasksSinceIso,
+          appliedOpenSinceIso,
+          assignedTaskIds
+        );
         if (taskErr) {
           console.error('Failed to load tasks from Supabase:', taskErr);
           showNotification(`Failed to load tasks from the server: ${taskErr.message}`, 'info');
         } else {
           setTasks(taskData || []);
           closedTasksWindowStartRef.current = closedTasksSinceIso;
+          openTasksWindowStartRef.current = appliedOpenSinceIso || '';
         }
         activeTaskIds = (taskData || [])
           .filter((t) => t.status !== 'completed' && t.status !== 'closed')
@@ -11202,7 +11293,9 @@ export default function App() {
                   briefs={briefs}
                   briefFieldSchemas={briefFieldSchemas}
                   onLoadClosedTasksInRange={ensureClosedTasksInRange}
+                  onLoadOpenTasksInRange={ensureOpenTasksInRange}
                   closedTasksDefaultWindowDays={CLOSED_TASKS_DEFAULT_WINDOW_DAYS}
+                  openTasksDefaultWindowDays={OPEN_TASKS_DEFAULT_WINDOW_DAYS}
                 />
               </div>
             )}
@@ -11286,7 +11379,9 @@ export default function App() {
                     briefs={briefs}
                     briefFieldSchemas={briefFieldSchemas}
                     onLoadClosedTasksInRange={ensureClosedTasksInRange}
+                  onLoadOpenTasksInRange={ensureOpenTasksInRange}
                     closedTasksDefaultWindowDays={CLOSED_TASKS_DEFAULT_WINDOW_DAYS}
+                  openTasksDefaultWindowDays={OPEN_TASKS_DEFAULT_WINDOW_DAYS}
                   />
                 ) : (
                   <InhouseClientsPanel
