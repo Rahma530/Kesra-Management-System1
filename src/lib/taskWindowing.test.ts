@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { fetchTasksWindowed, fetchOpenTasksInRange } from './supabase';
+import { fetchTasksWindowed, fetchOpenTasksInRange, fetchTasksInDateRange } from './supabase';
 
 // Covers the 2026-12-15 CPU-load mitigation added to fetchTasksWindowed/fetchOpenTasksInRange in
 // supabase.ts: open tasks used to be fetched with no date bound at all (every open task,
@@ -111,5 +111,32 @@ describe('fetchOpenTasksInRange()', () => {
     expect(data).toEqual([{ id: 't1' }]);
     expect(captured.neq).toEqual([['status', 'closed']]);
     expect(captured.gte).toEqual([['due_date', '2026-01-01']]);
+  });
+});
+
+describe('fetchTasksInDateRange()', () => {
+  // 2026-12-15: the board-wide date-range control (CrossTeamTaskBoard's single picker, replacing
+  // the earlier Closed-column-only and open-tasks-only backfills) must cover every status —
+  // closed/completed matched by completed_at (when the work finished), every other status
+  // (todo/in_progress/edit/blocked) matched by due_date — in one query, as a literal [from, to]
+  // filter with no "always show my own"/"always show future" exception (that exception lives only
+  // in fetchTasksWindowed's default-login window, not here — owner-confirmed this control is a
+  // plain date filter).
+  it('builds one OR filter covering closed/completed (by completed_at) and every other status (by due_date)', async () => {
+    const { client, captured } = makeFakeClient([]);
+    const { error } = await fetchTasksInDateRange(client, '2026-11-01', '2026-11-30');
+    expect(error).toBeNull();
+    expect(captured.or).toEqual([
+      'and(status.in.(closed,completed),completed_at.gte.2026-11-01,completed_at.lte.2026-11-30),' +
+        'and(status.not.in.(closed,completed),due_date.gte.2026-11-01,due_date.lte.2026-11-30)',
+    ]);
+  });
+
+  it('still paginates past 1000 rows under the combined filter', async () => {
+    const rows = Array.from({ length: 1200 }, (_, i) => ({ id: `t${i}` }));
+    const { client } = makeFakeClient(rows);
+    const { data, error } = await fetchTasksInDateRange(client, '2026-11-01', '2026-11-30');
+    expect(error).toBeNull();
+    expect(data).toHaveLength(1200);
   });
 });

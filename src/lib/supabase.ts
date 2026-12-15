@@ -1632,6 +1632,39 @@ export async function fetchClosedTasksInRange<T>(
   });
 }
 
+// Board-wide date range (2026-12-15, owner-requested unification of the two on-demand backfills
+// above into one control): fetches EVERY status at once for an explicit [fromIso, toIso] the user
+// picks on the Task Board — not scoped to one column/status the way fetchClosedTasksInRange/
+// fetchOpenTasksInRange above are individually. Closed/completed tasks are matched by
+// completed_at (when the work was actually finished — due_date doesn't reflect that); every other
+// status (todo/in_progress/edit/blocked) is matched by due_date. A literal filter, by design: a
+// still-open task whose due_date falls outside [fromIso, toIso] — including a future due_date
+// past toIso — is excluded, same as any other row outside the range (owner-confirmed: this is a
+// review/report-style filter, not a "never hide active work" guarantee; loadData()'s own default
+// window already keeps every task assigned to the current employee loaded regardless of date,
+// independent of this control — see fetchTasksWindowed's assignedTaskIds).
+export async function fetchTasksInDateRange<T>(
+  client: SupabaseClient,
+  fromIso: string,
+  toIso: string,
+  select: string = '*',
+  orderColumns: string[] = ['id']
+): Promise<{ data: T[] | null; error: { message?: string } | null }> {
+  return fetchPaginatedRows<T>(() => {
+    let query = client
+      .from('tasks')
+      .select(select)
+      .or(
+        `and(status.in.(closed,completed),completed_at.gte.${fromIso},completed_at.lte.${toIso}),` +
+          `and(status.not.in.(closed,completed),due_date.gte.${fromIso},due_date.lte.${toIso})`
+      );
+    for (const col of orderColumns) {
+      query = query.order(col, { ascending: true });
+    }
+    return query;
+  });
+}
+
 // Dev-only: expose supabase globally for browser verification and direct security testing
 if (viteEnv.DEV && typeof window !== 'undefined') {
   (window as any).supabase = supabase;

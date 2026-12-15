@@ -251,23 +251,16 @@ interface CrossTeamTaskBoardProps {
   // in App.tsx for the Brief Repository — passed through here unchanged, not re-fetched.
   briefs: BriefRecord[];
   briefFieldSchemas: Record<ServiceType, BriefFieldDef[]>;
-  // Closed column date range (2026-11-21, performance): `tasks` from App.tsx only ever carries
-  // CLOSED tasks from the last closedTasksDefaultWindowDays days by default — the Closed column
-  // only ever grows (a task never leaves it), so loading every closed task ever on every login
-  // was an unbounded, ever-worsening cost. onLoadClosedTasksInRange fetches closed tasks for an
-  // explicit [fromIso, toIso] the user picks here and merges them into App.tsx's `tasks` state;
-  // optional so this component still renders (just can't widen the Closed column's range) if a
-  // caller doesn't pass it.
-  onLoadClosedTasksInRange?: (fromIso: string, toIso: string) => Promise<void>;
-  closedTasksDefaultWindowDays?: number;
-  // Open-tasks window (2026-12-15, same performance reasoning as the Closed range above, but for
-  // OPEN tasks): `tasks` from App.tsx only carries open tasks whose due_date is on/after
-  // openTasksDefaultWindowDays days ago, PLUS every open task assigned to the current employee
-  // regardless of age. onLoadOpenTasksInRange widens that floor to an explicit fromIso and merges
-  // the result in, for anyone who needs to see an older open task that isn't their own (e.g. an
-  // overdue task assigned to someone else). Optional so this component still renders without it.
-  onLoadOpenTasksInRange?: (fromIso: string) => Promise<void>;
-  openTasksDefaultWindowDays?: number;
+  // Board-wide date range (2026-12-15, performance): `tasks` from App.tsx only carries a recent
+  // default window for every status by default (closed/completed tasks by completed_at, every
+  // other status by due_date, PLUS every task assigned to the current employee regardless of
+  // age) — loading every task ever, for every status, on every login was an unbounded,
+  // ever-worsening cost as the company grows. onLoadTasksInRange fetches every status for an
+  // explicit [fromIso, toIso] the user picks on the board (not scoped to one column/status) and
+  // merges the result into App.tsx's `tasks` state; optional so this component still renders
+  // (just can't widen the window) if a caller doesn't pass it.
+  onLoadTasksInRange?: (fromIso: string, toIso: string) => Promise<void>;
+  tasksDefaultWindowDays?: number;
 }
 
 // Which brief(s) an assignee's role points to, per the owner's explicit decision (2026-11-07,
@@ -577,55 +570,37 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
   inhouseOnly = false,
   briefs,
   briefFieldSchemas,
-  onLoadClosedTasksInRange,
-  closedTasksDefaultWindowDays,
-  onLoadOpenTasksInRange,
-  openTasksDefaultWindowDays,
+  onLoadTasksInRange,
+  tasksDefaultWindowDays,
 }) => {
   // View mode: Kanban board vs Table view
   const [viewMode, setViewMode] = useState<TaskViewMode>('kanban');
 
-  // Closed column date range (2026-11-21, performance) — `tasks` only arrives with the Closed
-  // column's default recent window already loaded (App.tsx); these two fields are purely the
-  // picker's own draft values, applied via onLoadClosedTasksInRange on demand. Defaulting to
-  // closedTasksDefaultWindowDays keeps the picker's shown range in sync with what's actually
-  // already loaded, so opening the board never implies more history is visible than really is.
-  const todayStrForClosedRange = useMemo(() => getTodayStr(), []);
-  const [closedRangeFrom, setClosedRangeFrom] = useState(
-    addReportDays(todayStrForClosedRange, -(closedTasksDefaultWindowDays || 10))
+  // Board-wide date range filter (2026-12-15, one unified control, replacing the earlier
+  // Closed-column-only picker and a separate open-tasks-only picker): `tasks` from App.tsx only
+  // arrives with a recent default window loaded (closed/completed tasks by completed_at, every
+  // other status by due_date — see onLoadTasksInRange's own comment in App.tsx), plus every task
+  // assigned to the current employee regardless of date. This single [from, to] picker applies to
+  // every status at once — todo, in_progress, edit, blocked, completed, closed — using whichever
+  // date field is meaningful for that status (completed_at for completed/closed, due_date for the
+  // rest), and is a plain, literal date filter: a still-open task whose due_date falls outside
+  // [from, to] (including a future due_date past "to") is excluded same as any other row outside
+  // the range, by design — this is a review/report-style filter, not a "don't hide active work"
+  // safety net (that's what the always-included assigned-to-me exception is for).
+  const todayStrForTaskRange = useMemo(() => getTodayStr(), []);
+  const [taskRangeFrom, setTaskRangeFrom] = useState(
+    addReportDays(todayStrForTaskRange, -(tasksDefaultWindowDays || 14))
   );
-  const [closedRangeTo, setClosedRangeTo] = useState(todayStrForClosedRange);
-  const [closedRangeLoading, setClosedRangeLoading] = useState(false);
-  const handleApplyClosedRange = async () => {
-    if (!onLoadClosedTasksInRange || closedRangeLoading) return;
-    if (closedRangeFrom > closedRangeTo) return;
-    setClosedRangeLoading(true);
+  const [taskRangeTo, setTaskRangeTo] = useState(todayStrForTaskRange);
+  const [taskRangeLoading, setTaskRangeLoading] = useState(false);
+  const handleApplyTaskRange = async () => {
+    if (!onLoadTasksInRange || taskRangeLoading) return;
+    if (taskRangeFrom > taskRangeTo) return;
+    setTaskRangeLoading(true);
     try {
-      await onLoadClosedTasksInRange(closedRangeFrom, closedRangeTo);
+      await onLoadTasksInRange(taskRangeFrom, taskRangeTo);
     } finally {
-      setClosedRangeLoading(false);
-    }
-  };
-
-  // Open-tasks window expand (2026-12-15, same pattern as the Closed range above): `tasks` from
-  // App.tsx only arrives with open tasks from the last openTasksDefaultWindowDays days by default
-  // (plus every task assigned to the current employee, unaffected by this picker either way — see
-  // App.tsx's assignedTaskIds comment). This picker lets anyone widen that floor to an explicit
-  // date they choose, same as the Closed column's — no upper bound to pick here (open tasks have
-  // no "completed_at" ceiling the way closed ones do), just how far back.
-  const todayStrForOpenRange = useMemo(() => getTodayStr(), []);
-  const [openRangeFrom, setOpenRangeFrom] = useState(
-    addReportDays(todayStrForOpenRange, -(openTasksDefaultWindowDays || 14))
-  );
-  const [openRangeLoading, setOpenRangeLoading] = useState(false);
-  const handleApplyOpenRange = async () => {
-    if (!onLoadOpenTasksInRange || openRangeLoading) return;
-    if (openRangeFrom > todayStrForOpenRange) return;
-    setOpenRangeLoading(true);
-    try {
-      await onLoadOpenTasksInRange(openRangeFrom);
-    } finally {
-      setOpenRangeLoading(false);
+      setTaskRangeLoading(false);
     }
   };
 
@@ -700,25 +675,25 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
     [dateRangeFilter]
   );
 
-  // Auto-backfill (Date Range Filter project, owner-confirmed): the Closed column only ever has a
-  // recent rolling window loaded (closedRangeFrom/closedRangeTo below, App.tsx's performance
+  // Auto-backfill (Date Range Filter project, owner-confirmed): `tasks` only ever has a recent
+  // rolling window loaded by default (taskRangeFrom/taskRangeTo below, App.tsx's performance
   // design) -- picking an older range here must never silently show incomplete/wrong counts, so
-  // widen the loaded window to cover it automatically, reusing the exact same
-  // onLoadClosedTasksInRange the Closed column's own manual picker already calls. Deliberately
-  // depends on resolvedDateRangeFilter alone (not closedRangeFrom/To, which this effect itself
-  // updates) -- including them would re-fire this on every load it triggers.
+  // widen the loaded window to cover it automatically, reusing the exact same onLoadTasksInRange
+  // the board's own manual date-range picker already calls. Deliberately depends on
+  // resolvedDateRangeFilter alone (not taskRangeFrom/To, which this effect itself updates) --
+  // including them would re-fire this on every load it triggers.
   useEffect(() => {
-    if (!resolvedDateRangeFilter || !onLoadClosedTasksInRange) return;
-    if (resolvedDateRangeFilter.start >= closedRangeFrom && resolvedDateRangeFilter.end <= closedRangeTo) return;
-    const widenedFrom = resolvedDateRangeFilter.start < closedRangeFrom ? resolvedDateRangeFilter.start : closedRangeFrom;
-    const widenedTo = resolvedDateRangeFilter.end > closedRangeTo ? resolvedDateRangeFilter.end : closedRangeTo;
-    setClosedRangeLoading(true);
-    onLoadClosedTasksInRange(widenedFrom, widenedTo)
+    if (!resolvedDateRangeFilter || !onLoadTasksInRange) return;
+    if (resolvedDateRangeFilter.start >= taskRangeFrom && resolvedDateRangeFilter.end <= taskRangeTo) return;
+    const widenedFrom = resolvedDateRangeFilter.start < taskRangeFrom ? resolvedDateRangeFilter.start : taskRangeFrom;
+    const widenedTo = resolvedDateRangeFilter.end > taskRangeTo ? resolvedDateRangeFilter.end : taskRangeTo;
+    setTaskRangeLoading(true);
+    onLoadTasksInRange(widenedFrom, widenedTo)
       .then(() => {
-        setClosedRangeFrom(widenedFrom);
-        setClosedRangeTo(widenedTo);
+        setTaskRangeFrom(widenedFrom);
+        setTaskRangeTo(widenedTo);
       })
-      .finally(() => setClosedRangeLoading(false));
+      .finally(() => setTaskRangeLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resolvedDateRangeFilter]);
   // Populated whenever selectedTeam is a real department (not 'all', not marketing_manager's
@@ -3152,34 +3127,44 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
             </div>
           </div>
 
-          {/* Open-tasks window (2026-12-15) — see handleApplyOpenRange's own comment above.
-              Same shape as the Closed-column picker: a "from" date plus Apply, not a one-shot
-              toggle, so anyone can repeatedly widen (or re-narrow their own search by re-applying
-              a more recent date — the fetch always merges in, never removes, so re-narrowing here
-              only changes what this picker asks for next, not what's already in state) exactly as
-              far back as they need. */}
-          {onLoadOpenTasksInRange && (
+          {/* Board-wide date range (2026-12-15) — see handleApplyTaskRange's own comment above.
+              Applies to every status at once (todo/in_progress/edit/blocked/completed/closed),
+              not scoped to one column — a literal [from, to] filter on whichever date field is
+              meaningful per status, same as handleApplyTaskRange documents. The fetch always
+              merges in, never removes, so re-narrowing here only changes what this picker asks
+              for next, not what's already in state. */}
+          {onLoadTasksInRange && (
             <div>
               <label className="text-[11px] font-semibold block mb-1 text-stone-400">
-                Open tasks from:
+                Date range (all statuses):
               </label>
               <div className="flex items-center gap-1.5 text-[11px]" dir="ltr">
                 <input
                   type="date"
-                  value={openRangeFrom}
-                  onChange={(e) => setOpenRangeFrom(e.target.value)}
-                  max={todayStrForOpenRange}
+                  value={taskRangeFrom}
+                  onChange={(e) => setTaskRangeFrom(e.target.value)}
+                  max={taskRangeTo}
                   className="bg-transparent border border-stone-700 rounded px-1 py-0.5 text-stone-300 w-[108px]"
-                  aria-label="Open tasks range start"
-                  title={`By default, open tasks older than ${openTasksDefaultWindowDays ?? 14} days (that aren't your own) are hidden to keep the board fast. Pick an earlier date and apply to load them too.`}
+                  aria-label="Task date range start"
+                  title={`By default, only tasks from the last ${tasksDefaultWindowDays ?? 14} days (plus your own, whatever their date) are loaded. Pick a range and apply to load tasks from any status in that period too.`}
+                />
+                <span className="text-stone-500">–</span>
+                <input
+                  type="date"
+                  value={taskRangeTo}
+                  onChange={(e) => setTaskRangeTo(e.target.value)}
+                  min={taskRangeFrom}
+                  max={todayStrForTaskRange}
+                  className="bg-transparent border border-stone-700 rounded px-1 py-0.5 text-stone-300 w-[108px]"
+                  aria-label="Task date range end"
                 />
                 <button
                   type="button"
-                  onClick={handleApplyOpenRange}
-                  disabled={openRangeLoading || openRangeFrom > todayStrForOpenRange}
+                  onClick={handleApplyTaskRange}
+                  disabled={taskRangeLoading || taskRangeFrom > taskRangeTo}
                   className="px-2 py-0.5 rounded border border-stone-700 text-stone-300 hover:text-white hover:border-stone-500 disabled:opacity-50 whitespace-nowrap"
                 >
-                  {openRangeLoading ? '…' : 'Apply'}
+                  {taskRangeLoading ? '…' : 'Apply'}
                 </button>
               </div>
             </div>
@@ -3215,38 +3200,6 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                   onToggleTaskSelection={toggleTaskSelection}
                   canReorder={canReorderTasks}
                   onToggleColumnSelection={toggleColumnSelection}
-                  headerExtra={
-                    column.id === 'closed' && onLoadClosedTasksInRange ? (
-                      <div className="flex items-center gap-1.5 text-[11px]" dir="ltr">
-                        <input
-                          type="date"
-                          value={closedRangeFrom}
-                          onChange={(e) => setClosedRangeFrom(e.target.value)}
-                          max={closedRangeTo}
-                          className="bg-transparent border border-stone-700 rounded px-1 py-0.5 text-stone-300 w-[108px]"
-                          aria-label="Closed tasks range start"
-                        />
-                        <span className="text-stone-500">–</span>
-                        <input
-                          type="date"
-                          value={closedRangeTo}
-                          onChange={(e) => setClosedRangeTo(e.target.value)}
-                          min={closedRangeFrom}
-                          max={todayStrForClosedRange}
-                          className="bg-transparent border border-stone-700 rounded px-1 py-0.5 text-stone-300 w-[108px]"
-                          aria-label="Closed tasks range end"
-                        />
-                        <button
-                          type="button"
-                          onClick={handleApplyClosedRange}
-                          disabled={closedRangeLoading}
-                          className="px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 hover:bg-purple-500/30 disabled:opacity-50"
-                        >
-                          {closedRangeLoading ? '...' : 'Load'}
-                        </button>
-                      </div>
-                    ) : undefined
-                  }
                 />
               );
             })}
