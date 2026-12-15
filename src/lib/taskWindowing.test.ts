@@ -17,11 +17,21 @@ type CapturedQuery = {
   or: string[];
   neq: [string, unknown][];
   gte: [string, unknown][];
+  gt: [string, unknown][];
   order: [string, { ascending: boolean }][];
 };
 
+// 2026-12-15: terminal method switched from `.range(from, to)` (OFFSET pagination) to `.limit(n)`
+// plus a `.gt(col, cursor)` keyset filter for every page after the first — see
+// fetchPaginatedRows/applyKeysetCursor in supabase.ts for why. This fake tracks "how many rows of
+// `rows` have already been served" across pages via closure (standing in for what a real `.gt(id,
+// <last served id>)` filter achieves against a real, id-ordered Postgres table) rather than parsing
+// cursor values itself — these tests exist to check filter CONSTRUCTION (captured.or/neq/gte) and
+// that pagination still reaches every row, not the cursor value-matching logic itself (that's
+// covered directly in paginationHelper.test.ts).
 function makeFakeClient(rows: unknown[]): { client: SupabaseClient; captured: CapturedQuery } {
-  const captured: CapturedQuery = { table: '', select: '', or: [], neq: [], gte: [], order: [] };
+  const captured: CapturedQuery = { table: '', select: '', or: [], neq: [], gte: [], gt: [], order: [] };
+  let served = 0;
   const client = {
     from(table: string) {
       captured.table = table;
@@ -41,12 +51,18 @@ function makeFakeClient(rows: unknown[]): { client: SupabaseClient; captured: Ca
               captured.gte.push([col, val]);
               return builder;
             },
+            gt(col: string, val: unknown) {
+              captured.gt.push([col, val]);
+              return builder;
+            },
             order(col: string, opts: { ascending: boolean }) {
               captured.order.push([col, opts]);
               return builder;
             },
-            range(from: number, to: number) {
-              return Promise.resolve({ data: rows.slice(from, to + 1), error: null });
+            limit(n: number) {
+              const page = rows.slice(served, served + n);
+              served += page.length;
+              return Promise.resolve({ data: page, error: null });
             },
           };
           return builder;
