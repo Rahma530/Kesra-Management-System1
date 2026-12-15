@@ -48,7 +48,7 @@ function rolesWhereNoneAllowedExceptExecutiveBypass(modules: AppModuleId[]): str
 }
 
 describe('loadData() role-gating facts (src/App.tsx shouldLoad*Module flags)', () => {
-  it('shouldLoadDailyActivityModule (daily_logs/extra_notes): excludes only sales', () => {
+  it('shouldLoadDailyActivityModule (daily_logs): excludes only sales', () => {
     const modules: AppModuleId[] = [
       'my_work',
       'daily_operations',
@@ -59,6 +59,24 @@ describe('loadData() role-gating facts (src/App.tsx shouldLoad*Module flags)', (
       'service_briefs',
     ];
     expect(rolesWhereNoneAllowed(modules)).toEqual(['sales']);
+  });
+
+  it('shouldLoadExtraNotesModule (extra_notes): isModuleAllowed() alone would exclude executive, sales, head_of_sales', () => {
+    // 2026-12-15 correction: the owner asked why head_of_sales would see extra_notes. Direct grep
+    // of every component extraNotes reaches found it's genuinely rendered in exactly two places —
+    // MyWorkHub.tsx ('my_work') and DailyOperationsModule.tsx ('daily_operations') — everywhere
+    // else (including ClientDashboard, reachable from 'client_overview') it's forwarded but never
+    // read. So unlike daily_logs, head_of_sales (client_overview-only) is correctly excluded here.
+    // 'executive' also lacks both modules per AGENCY_ROLES, same as for daily_log_attachments
+    // above — the next test confirms the bypass still covers it at runtime.
+    expect(rolesWhereNoneAllowed(['my_work', 'daily_operations'])).toEqual(['executive', 'head_of_sales', 'sales']);
+  });
+
+  it("shouldLoadModule()'s real runtime behavior for extra_notes: the executive bypass means only sales/head_of_sales are actually excluded", () => {
+    expect(rolesWhereNoneAllowedExceptExecutiveBypass(['my_work', 'daily_operations'])).toEqual([
+      'head_of_sales',
+      'sales',
+    ]);
   });
 
   it('shouldLoadCapacityLogsModule (capacity_logs): excludes exactly sales and head_of_sales', () => {

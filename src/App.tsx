@@ -4411,9 +4411,15 @@ export default function App() {
   // that union is already all 21 roles, so gating those would never actually exclude anyone and
   // isn't worth the extra branching; they stay unconditional.
   //
-  // daily_logs/extra_notes: every module except 'onboarding' reads them somewhere (my_work,
-  // daily_operations, capacity, client_overview, reports, campaigns, service_briefs) — only a role
-  // whose allowedModules is onboarding-only (the built-in 'sales' role today) is excluded.
+  // daily_logs: genuinely rendered under several different modules — directly in ReportsHub
+  // ("Activity Log" section, dailyLogs.map/.some) for 'reports', directly in MyWorkHub/
+  // DailyOperationsModule for 'my_work'/'daily_operations', and via ClientDashboard's own
+  // "Activity Logs" tab (clientLogs = dailyLogs.filter(... client.id)) for every screen that can
+  // open a client's dashboard — 'client_overview' (Head of Sales), 'campaigns', 'service_briefs'.
+  // 'capacity' is included too though CapacityManagement.tsx doesn't itself read dailyLogs
+  // (confirmed by direct grep) — harmless/redundant rather than wrong, since every built-in role
+  // with 'capacity' also carries 'my_work'. Only a role whose allowedModules is onboarding-only
+  // (the built-in 'sales' role today) is excluded.
   const shouldLoadDailyActivityModule =
     shouldLoadModule('my_work') ||
     shouldLoadModule('daily_operations') ||
@@ -4422,6 +4428,17 @@ export default function App() {
     shouldLoadModule('reports') ||
     shouldLoadModule('campaigns') ||
     shouldLoadModule('service_briefs');
+  // extra_notes: NOT the same consumer set as daily_logs above, despite looking like a natural
+  // pair — 2026-12-15 correction after the owner asked why Head of Sales would see it. Direct grep
+  // of every component extraNotes reaches confirms it is genuinely filtered+rendered in EXACTLY
+  // two places: MyWorkHub.tsx (myRecentExtraNotes, 'my_work') and DailyOperationsModule.tsx
+  // (relevantExtraNotes, 'daily_operations'). Every other place it's passed —
+  // CampaignManagementModule, ServiceBriefsRoutingView, AMQueue, SalesPortalView, ReportsHub,
+  // and ClientDashboard itself (reached from 'client_overview'/'campaigns'/'service_briefs') —
+  // only forwards the prop onward or destructures it; none of them ever call .filter/.map/.some on
+  // it. So unlike daily_logs, this one gate should NOT include capacity/client_overview/reports/
+  // campaigns/service_briefs at all.
+  const shouldLoadExtraNotesModule = shouldLoadModule('my_work') || shouldLoadModule('daily_operations');
   // capacity_logs: only read under 'my_work' or 'capacity' (excludes sales and head_of_sales,
   // neither of which carries either module).
   const shouldLoadCapacityLogsModule = shouldLoadModule('my_work') || shouldLoadModule('capacity');
@@ -4877,10 +4894,11 @@ export default function App() {
             dailyLogsWindowStartRef.current = recentWindowStart;
           }
         }),
-        // Extra_notes — same windowed load, same ReportsHub backfill-on-demand treatment. Same
-        // shouldLoadDailyActivityModule gate, same reasoning.
+        // Extra_notes — same windowed load, same ReportsHub backfill-on-demand treatment. Its own,
+        // tighter shouldLoadExtraNotesModule gate (see that flag's own comment — NOT the same
+        // module set as daily_logs' gate, despite the superficial resemblance).
         runTask('extra notes', async () => {
-          if (!shouldLoadDailyActivityModule) {
+          if (!shouldLoadExtraNotesModule) {
             setExtraNotes([]);
             return;
           }
