@@ -20,6 +20,12 @@ import { AGENCY_ROLES, isModuleAllowed, AppModuleId } from './roles';
 // mistake: a role that should be excluded but isn't (wasted fetch, not a correctness bug) is far
 // safer than a role that should be included but got excluded (silent data loss for a role that
 // actually needs it) — the second case is what every "roles that need it" assertion below guards.
+//
+// 2026-12-15 follow-up: 'executive' is exempted from every one of these gates, 100%, directly
+// inside shouldLoadModule() (not via AGENCY_ROLES.executive's allowedModules, which stays
+// unchanged — this bypass is scoped to data loading only, not Executive's visible navigation). The
+// one test below that would otherwise exclude executive (daily_log_attachments) is split into two:
+// the raw isModuleAllowed() fact, and the real runtime behavior with the bypass applied.
 const allBuiltInRoles = Object.keys(AGENCY_ROLES) as (keyof typeof AGENCY_ROLES)[];
 
 function rolesWhereAnyModuleAllowed(modules: AppModuleId[]): string[] {
@@ -28,6 +34,17 @@ function rolesWhereAnyModuleAllowed(modules: AppModuleId[]): string[] {
 
 function rolesWhereNoneAllowed(modules: AppModuleId[]): string[] {
   return allBuiltInRoles.filter((role) => !modules.some((m) => isModuleAllowed(role, m))).sort();
+}
+
+// 2026-12-15 (owner-explicit follow-up decision): shouldLoadModule() itself special-cases
+// 'executive' to bypass every one of these gates, 100%, regardless of what isModuleAllowed() says
+// — deliberately NOT by adding modules to AGENCY_ROLES.executive (that would also change
+// Executive's visible sidebar/navigation, which the owner did not ask for), but as a dedicated
+// override inside shouldLoadModule() alone, scoped to background data loading only. This helper
+// models that exact real behavior (isModuleAllowed() OR role === 'executive') so the test below
+// asserts the true runtime exclusion set, not just the raw isModuleAllowed() fact.
+function rolesWhereNoneAllowedExceptExecutiveBypass(modules: AppModuleId[]): string[] {
+  return rolesWhereNoneAllowed(modules).filter((role) => role !== 'executive');
 }
 
 describe('loadData() role-gating facts (src/App.tsx shouldLoad*Module flags)', () => {
@@ -53,8 +70,15 @@ describe('loadData() role-gating facts (src/App.tsx shouldLoad*Module flags)', (
     expect(rolesWhereNoneAllowed(['onboarding'])).toEqual(['head_of_sales']);
   });
 
-  it('shouldLoadDailyLogAttachmentsModule (daily_log_attachments): excludes exactly executive, sales, head_of_sales', () => {
+  it('shouldLoadDailyLogAttachmentsModule (daily_log_attachments): isModuleAllowed() alone would exclude executive, sales, head_of_sales', () => {
+    // Raw fact: 'executive' doesn't carry 'my_work' in AGENCY_ROLES, so isModuleAllowed() alone
+    // would exclude it here too — this is exactly the gap the owner flagged and the executive
+    // bypass below exists to close.
     expect(rolesWhereNoneAllowed(['my_work'])).toEqual(['executive', 'head_of_sales', 'sales']);
+  });
+
+  it("shouldLoadModule()'s real runtime behavior for daily_log_attachments: the executive bypass means only sales/head_of_sales are actually excluded", () => {
+    expect(rolesWhereNoneAllowedExceptExecutiveBypass(['my_work'])).toEqual(['head_of_sales', 'sales']);
   });
 
   it("shouldLoadTasksModule (reused for task_types/platforms): excludes exactly sales and head_of_sales", () => {

@@ -4377,6 +4377,17 @@ export default function App() {
     (moduleId: AppModuleId): boolean => {
       const role = authenticatedUser?.role as UserRole | undefined;
       if (!role) return true;
+      // 2026-12-15 (owner-explicit decision): Executive is exempted from every data-loading gate
+      // this function backs, 100% — regardless of which AppModuleIds 'executive' actually carries
+      // in AGENCY_ROLES (src/data/roles.ts). This is deliberately scoped to shouldLoadModule()
+      // alone, i.e. background data loading only: it does NOT touch AGENCY_ROLES.executive's
+      // allowedModules itself, so Executive's sidebar/navigation/visible screens are completely
+      // unchanged — they still only see the tabs their allowedModules list grants. The one
+      // concrete gap this closed: daily_log_attachments (shouldLoadDailyLogAttachmentsModule,
+      // gated on 'my_work', which 'executive' doesn't carry) was the only one of the new
+      // 2026-12-15 gates that excluded Executive; this bypass is the general fix for that and for
+      // any future gate, rather than special-casing each flag one at a time.
+      if (role === 'executive') return true;
       if (!isBuiltInRole(role) && !customRolesLoaded) return true;
       return isModuleAllowed(role, moduleId);
     },
