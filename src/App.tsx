@@ -4433,6 +4433,17 @@ export default function App() {
     (moduleId: AppModuleId): boolean => {
       const role = authenticatedUser?.role as UserRole | undefined;
       if (!role) return true;
+      // 2026-12-15 (owner-explicit decision): Executive is exempted from every data-loading gate
+      // this function backs, 100% — regardless of which AppModuleIds 'executive' actually carries
+      // in AGENCY_ROLES (src/data/roles.ts). This is deliberately scoped to shouldLoadModule()
+      // alone, i.e. background data loading only: it does NOT touch AGENCY_ROLES.executive's
+      // allowedModules itself, so Executive's sidebar/navigation/visible screens are completely
+      // unchanged — they still only see the tabs their allowedModules list grants. The one
+      // concrete gap this closed: daily_log_attachments (shouldLoadDailyLogAttachmentsModule,
+      // gated on 'my_work', which 'executive' doesn't carry) was the only one of the new
+      // 2026-12-15 gates that excluded Executive; this bypass is the general fix for that and for
+      // any future gate, rather than special-casing each flag one at a time.
+      if (role === 'executive') return true;
       if (!isBuiltInRole(role) && !customRolesLoaded) return true;
       return isModuleAllowed(role, moduleId);
     },
@@ -4445,6 +4456,55 @@ export default function App() {
   // configured that way, so this checks both rather than assuming the current roster is exhaustive).
   const shouldLoadTasksModule = shouldLoadModule('tasks') || shouldLoadModule('inhouse');
   const shouldLoadRenewalsModule = shouldLoadModule('renewals');
+  // 2026-12-15 (owner-requested extension of the same role-gating work above, this time driven by
+  // access-control intent rather than just load — "a role should only ever fetch what it's
+  // actually allowed to see", not merely "don't fetch what's expensive"): one flag per table below
+  // that a role-consumption audit confirmed at least one real role never reads, grouped by the
+  // exact set of modules that table's consuming screens are rendered under (grep of every
+  // `<...Module>` block in the activeTab render switch further down this file). Every other table
+  // loadData() fetches was found to be read by a screen reachable from BOTH 'onboarding' (allowed
+  // to every role except head_of_sales) and 'client_overview' (allowed to ONLY head_of_sales) —
+  // that union is already all 21 roles, so gating those would never actually exclude anyone and
+  // isn't worth the extra branching; they stay unconditional.
+  //
+  // daily_logs: genuinely rendered under several different modules — directly in ReportsHub
+  // ("Activity Log" section, dailyLogs.map/.some) for 'reports', directly in MyWorkHub/
+  // DailyOperationsModule for 'my_work'/'daily_operations', and via ClientDashboard's own
+  // "Activity Logs" tab (clientLogs = dailyLogs.filter(... client.id)) for every screen that can
+  // open a client's dashboard — 'client_overview' (Head of Sales), 'campaigns', 'service_briefs'.
+  // 'capacity' is included too though CapacityManagement.tsx doesn't itself read dailyLogs
+  // (confirmed by direct grep) — harmless/redundant rather than wrong, since every built-in role
+  // with 'capacity' also carries 'my_work'. Only a role whose allowedModules is onboarding-only
+  // (the built-in 'sales' role today) is excluded.
+  const shouldLoadDailyActivityModule =
+    shouldLoadModule('my_work') ||
+    shouldLoadModule('daily_operations') ||
+    shouldLoadModule('capacity') ||
+    shouldLoadModule('client_overview') ||
+    shouldLoadModule('reports') ||
+    shouldLoadModule('campaigns') ||
+    shouldLoadModule('service_briefs');
+  // extra_notes: NOT the same consumer set as daily_logs above, despite looking like a natural
+  // pair — 2026-12-15 correction after the owner asked why Head of Sales would see it. Direct grep
+  // of every component extraNotes reaches confirms it is genuinely filtered+rendered in EXACTLY
+  // two places: MyWorkHub.tsx (myRecentExtraNotes, 'my_work') and DailyOperationsModule.tsx
+  // (relevantExtraNotes, 'daily_operations'). Every other place it's passed —
+  // CampaignManagementModule, ServiceBriefsRoutingView, AMQueue, SalesPortalView, ReportsHub,
+  // and ClientDashboard itself (reached from 'client_overview'/'campaigns'/'service_briefs') —
+  // only forwards the prop onward or destructures it; none of them ever call .filter/.map/.some on
+  // it. So unlike daily_logs, this one gate should NOT include capacity/client_overview/reports/
+  // campaigns/service_briefs at all.
+  const shouldLoadExtraNotesModule = shouldLoadModule('my_work') || shouldLoadModule('daily_operations');
+  // capacity_logs: only read under 'my_work' or 'capacity' (excludes sales and head_of_sales,
+  // neither of which carries either module).
+  const shouldLoadCapacityLogsModule = shouldLoadModule('my_work') || shouldLoadModule('capacity');
+  // client_portal_users: only read under 'onboarding' (excludes head_of_sales specifically, the
+  // one role that doesn't carry 'onboarding').
+  const shouldLoadClientPortalUsersModule = shouldLoadModule('onboarding');
+  // daily_log_attachments: only read under 'my_work' (every 'daily_operations' role also carries
+  // 'my_work', so this alone is already a superset gate) — excludes executive, sales, and
+  // head_of_sales.
+  const shouldLoadDailyLogAttachmentsModule = shouldLoadModule('my_work');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -4676,8 +4736,15 @@ export default function App() {
           setBriefAttachments([]);
         }),
         // daily_log_attachments — paginated (fetchAllRows), same proportional-growth reasoning as
-        // daily_logs itself (grows with headcount * days logged).
+        // daily_logs itself (grows with headcount * days logged). Gated by
+        // shouldLoadDailyLogAttachmentsModule (2026-12-15, owner-requested access-control
+        // extension — see that flag's own comment): only read under 'my_work', so excludes
+        // executive/sales/head_of_sales.
         runTask('daily log attachments', async () => {
+          if (!shouldLoadDailyLogAttachmentsModule) {
+            setDailyLogAttachments([]);
+            return;
+          }
           const { data: dailyLogAttachmentData, error: dailyLogAttachmentErr } = await fetchAllRows<DailyLogAttachmentRecord>(
             supabase,
             'daily_log_attachments'
@@ -4803,15 +4870,27 @@ export default function App() {
           }
         }),
         // Task types (all rows, including inactive — an existing task may still reference a
-        // deactivated type and needs it resolvable for display/editing)
+        // deactivated type and needs it resolvable for display/editing). Gated by the same
+        // shouldLoadTasksModule flag as task_assignees/task_platform_links above (2026-12-15,
+        // owner-requested access-control extension) — this is a tasks-form lookup table, so a
+        // role with no tasks/inhouse access has no screen that would ever render it.
         runTask('task types', async () => {
+          if (!shouldLoadTasksModule) {
+            setTaskTypes([]);
+            return;
+          }
           const { data: taskTypeData, error: taskTypeErr } = await supabase.from('task_types').select('*');
           if (!taskTypeErr && taskTypeData) {
             setTaskTypes(taskTypeData as TaskTypeRecord[]);
           }
         }),
-        // Platforms (all rows, including inactive — same reasoning as task types above)
+        // Platforms (all rows, including inactive — same reasoning as task types above). Same
+        // shouldLoadTasksModule gate, same reasoning.
         runTask('platforms', async () => {
+          if (!shouldLoadTasksModule) {
+            setPlatforms([]);
+            return;
+          }
           const { data: platformData, error: platformErr } = await supabaseRaw.from('platforms').select('*');
           if (!platformErr && platformData) {
             setPlatforms(platformData as PlatformRecord[]);
@@ -4857,8 +4936,15 @@ export default function App() {
         }),
         // Capacity_logs — windowed to the last RECENT_DATA_WINDOW_DAYS (see that constant's
         // comment above): every current consumer (CapacityManagement, etc.) only ever shows
-        // recent/current capacity, never a custom historical range.
+        // recent/current capacity, never a custom historical range. Gated by
+        // shouldLoadCapacityLogsModule (2026-12-15, owner-requested access-control extension —
+        // see that flag's own comment): only read under 'my_work'/'capacity', so excludes sales
+        // and head_of_sales.
         runTask('capacity logs', async () => {
+          if (!shouldLoadCapacityLogsModule) {
+            setCapacityLogs([]);
+            return;
+          }
           const { data: capData, error: capErr } = await fetchRowsSince<CapacityLogRecord>(
             supabase, 'capacity_logs', 'date', recentWindowStart
           );
@@ -4872,8 +4958,15 @@ export default function App() {
         }),
         // Daily_logs — same windowed load. ReportsHub backfills whatever falls outside this
         // window on demand (ensureDailyLogsSince/ensureAllDailyLogsLoaded below) when a report's
-        // period or the Activity tab's "all dates" toggle actually needs it.
+        // period or the Activity tab's "all dates" toggle actually needs it. Gated by
+        // shouldLoadDailyActivityModule (2026-12-15, owner-requested access-control extension —
+        // see that flag's own comment): every module except 'onboarding' reads this somewhere, so
+        // this excludes only an onboarding-only role (sales, today).
         runTask('daily logs', async () => {
+          if (!shouldLoadDailyActivityModule) {
+            setDailyLogs([]);
+            return;
+          }
           const { data: logData, error: logErr } = await fetchRowsSince<DailyLogRecord>(
             supabase, 'daily_logs', 'date', recentWindowStart
           );
@@ -4885,8 +4978,14 @@ export default function App() {
             dailyLogsWindowStartRef.current = recentWindowStart;
           }
         }),
-        // Extra_notes — same windowed load, same ReportsHub backfill-on-demand treatment.
+        // Extra_notes — same windowed load, same ReportsHub backfill-on-demand treatment. Its own,
+        // tighter shouldLoadExtraNotesModule gate (see that flag's own comment — NOT the same
+        // module set as daily_logs' gate, despite the superficial resemblance).
         runTask('extra notes', async () => {
+          if (!shouldLoadExtraNotesModule) {
+            setExtraNotes([]);
+            return;
+          }
           const { data: noteData, error: noteErr } = await fetchRowsSince<ExtraNoteRecord>(
             supabase, 'extra_notes', 'date', recentWindowStart
           );
@@ -4962,7 +5061,14 @@ export default function App() {
             clientComparisonsWindowStartRef.current = recentWindowStart;
           }
         }),
+        // Gated by shouldLoadClientPortalUsersModule (2026-12-15, owner-requested access-control
+        // extension — see that flag's own comment): only read under 'onboarding', so excludes
+        // only head_of_sales (the one role without 'onboarding').
         runTask('client portal users', async () => {
+          if (!shouldLoadClientPortalUsersModule) {
+            setClientPortalUsers([]);
+            return;
+          }
           const { data: portalUserData, error: portalUserErr } = await supabase
             .from('client_portal_users')
             .select('*');
