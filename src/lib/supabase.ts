@@ -1636,13 +1636,20 @@ export async function fetchClosedTasksInRange<T>(
 // above into one control): fetches EVERY status at once for an explicit [fromIso, toIso] the user
 // picks on the Task Board — not scoped to one column/status the way fetchClosedTasksInRange/
 // fetchOpenTasksInRange above are individually. Closed/completed tasks are matched by
-// completed_at (when the work was actually finished — due_date doesn't reflect that); every other
-// status (todo/in_progress/edit/blocked) is matched by due_date. A literal filter, by design: a
-// still-open task whose due_date falls outside [fromIso, toIso] — including a future due_date
-// past toIso — is excluded, same as any other row outside the range (owner-confirmed: this is a
-// review/report-style filter, not a "never hide active work" guarantee; loadData()'s own default
-// window already keeps every task assigned to the current employee loaded regardless of date,
-// independent of this control — see fetchTasksWindowed's assignedTaskIds).
+// completed_at (when the work was actually finished). Every other status (todo/in_progress/edit/
+// blocked) is matched by created_at, NOT due_date (owner-flagged 2026-12-15): the task-creation
+// form (CrossTeamTaskBoard's newDueDate state) pre-fills due_date to "today + 3 days" as a raw
+// placeholder, which many employees leave untouched — so due_date is often not a deliberately-set,
+// meaningful deadline at all, and filtering by it would silently exclude/include rows based on a
+// default nobody chose. created_at is a `not null default now()` DB column (canonical_schema_v2),
+// set once at insert time and never editable afterward, so it reliably reflects "when this task
+// actually entered the system" regardless of what the due_date field happens to hold. A literal
+// filter, by design: a still-open task created outside [fromIso, toIso] — including one created
+// before fromIso that is still being worked on — is excluded, same as any other row outside the
+// range (owner-confirmed: this is a review/report-style filter, not a "never hide active work"
+// guarantee; loadData()'s own default window already keeps every task assigned to the current
+// employee loaded regardless of date, independent of this control — see fetchTasksWindowed's
+// assignedTaskIds).
 export async function fetchTasksInDateRange<T>(
   client: SupabaseClient,
   fromIso: string,
@@ -1656,7 +1663,7 @@ export async function fetchTasksInDateRange<T>(
       .select(select)
       .or(
         `and(status.in.(closed,completed),completed_at.gte.${fromIso},completed_at.lte.${toIso}),` +
-          `and(status.not.in.(closed,completed),due_date.gte.${fromIso},due_date.lte.${toIso})`
+          `and(status.not.in.(closed,completed),created_at.gte.${fromIso},created_at.lte.${toIso})`
       );
     for (const col of orderColumns) {
       query = query.order(col, { ascending: true });

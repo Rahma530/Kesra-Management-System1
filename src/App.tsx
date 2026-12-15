@@ -2538,12 +2538,25 @@ export default function App() {
   // lib/supabase.ts and CrossTeamTaskBoard's single date-range control, which applies to every
   // status at once rather than one column/status at a time). Fetches exactly the
   // [fromIso, toIso] range requested, across every status, and merges it into state rather than
-  // replacing it, so nothing already loaded is ever dropped. Moves BOTH closedTasksWindowStartRef
-  // and openTasksWindowStartRef back to fromIso when it's earlier than what's already covered for
-  // each, so a later refreshTasks()/realtime poll keeps covering this range too instead of
-  // narrowing back — fromIso is a single value applied to both the completed_at-keyed
-  // (closed/completed) and due_date-keyed (everything else) halves of the fetch, so widening one
-  // ref's floor to it is always correct for the other too.
+  // replacing it, so nothing already loaded is ever dropped.
+  //
+  // Only closedTasksWindowStartRef is widened here — NOT openTasksWindowStartRef. Both fetches
+  // used to key off the same columns (completed_at for closed, due_date for open), so widening one
+  // shared pair of refs after either fetch was safe. That stopped being true the same day
+  // (owner-flagged): this function's open-task half now matches by created_at (see
+  // fetchTasksInDateRange's comment — due_date is an easy-to-leave-as-default placeholder, not a
+  // reliable signal), while fetchTasksWindowed's login-window open-task floor (consumed below by
+  // refreshTasks(), and by loadData()) is deliberately still due_date-based — that floor exists to
+  // keep "due soon/overdue" tasks visible by default, which is a different question from "was this
+  // created recently," and switching it to created_at would have undone that original, separately-
+  // negotiated design. With two different columns now behind one open-task floor, there is no
+  // single value that correctly represents "coverage" for both, so this function no longer claims
+  // one: openTasksWindowStartRef keeps meaning only what fetchTasksWindowed/loadData() give it.
+  // Residual edge case worth knowing about: if this control pulls in an open task whose due_date
+  // falls before openTasksWindowStartRef, and a realtime-poll-fallback refreshTasks() runs
+  // afterward in the same session (it replaces `tasks` wholesale, windowed by due_date), that task
+  // can disappear again until next login — closed/completed tasks aren't affected, since those stay
+  // on the one column (completed_at) both paths already agree on.
   const ensureTasksInDateRange = useCallback(async (fromIso: string, toIso: string): Promise<void> => {
     if (!isSupabaseConfigured()) return;
     const { data, error } = await fetchTasksInDateRange<TaskRecord>(supabaseRaw, fromIso, toIso);
@@ -2559,9 +2572,6 @@ export default function App() {
     });
     if (!closedTasksWindowStartRef.current || fromIso < closedTasksWindowStartRef.current) {
       closedTasksWindowStartRef.current = fromIso;
-    }
-    if (!openTasksWindowStartRef.current || fromIso < openTasksWindowStartRef.current) {
-      openTasksWindowStartRef.current = fromIso;
     }
   }, []);
 

@@ -118,17 +118,19 @@ describe('fetchTasksInDateRange()', () => {
   // 2026-12-15: the board-wide date-range control (CrossTeamTaskBoard's single picker, replacing
   // the earlier Closed-column-only and open-tasks-only backfills) must cover every status —
   // closed/completed matched by completed_at (when the work finished), every other status
-  // (todo/in_progress/edit/blocked) matched by due_date — in one query, as a literal [from, to]
+  // (todo/in_progress/edit/blocked) matched by created_at — in one query, as a literal [from, to]
   // filter with no "always show my own"/"always show future" exception (that exception lives only
   // in fetchTasksWindowed's default-login window, not here — owner-confirmed this control is a
-  // plain date filter).
-  it('builds one OR filter covering closed/completed (by completed_at) and every other status (by due_date)', async () => {
+  // plain date filter). created_at, not due_date: owner-flagged same day that due_date is just a
+  // "today + 3 days" placeholder on the create-task form that's commonly left unedited, so it's
+  // not a reliable "when is this relevant" signal the way a DB-set, never-edited created_at is.
+  it('builds one OR filter covering closed/completed (by completed_at) and every other status (by created_at)', async () => {
     const { client, captured } = makeFakeClient([]);
     const { error } = await fetchTasksInDateRange(client, '2026-11-01', '2026-11-30');
     expect(error).toBeNull();
     expect(captured.or).toEqual([
       'and(status.in.(closed,completed),completed_at.gte.2026-11-01,completed_at.lte.2026-11-30),' +
-        'and(status.not.in.(closed,completed),due_date.gte.2026-11-01,due_date.lte.2026-11-30)',
+        'and(status.not.in.(closed,completed),created_at.gte.2026-11-01,created_at.lte.2026-11-30)',
     ]);
   });
 

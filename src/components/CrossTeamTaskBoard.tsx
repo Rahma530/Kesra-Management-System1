@@ -579,14 +579,17 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
   // Board-wide date range filter (2026-12-15, one unified control, replacing the earlier
   // Closed-column-only picker and a separate open-tasks-only picker): `tasks` from App.tsx only
   // arrives with a recent default window loaded (closed/completed tasks by completed_at, every
-  // other status by due_date — see onLoadTasksInRange's own comment in App.tsx), plus every task
+  // other status by created_at — see onLoadTasksInRange's own comment in App.tsx), plus every task
   // assigned to the current employee regardless of date. This single [from, to] picker applies to
   // every status at once — todo, in_progress, edit, blocked, completed, closed — using whichever
-  // date field is meaningful for that status (completed_at for completed/closed, due_date for the
-  // rest), and is a plain, literal date filter: a still-open task whose due_date falls outside
-  // [from, to] (including a future due_date past "to") is excluded same as any other row outside
-  // the range, by design — this is a review/report-style filter, not a "don't hide active work"
-  // safety net (that's what the always-included assigned-to-me exception is for).
+  // date field is meaningful for that status: completed_at for completed/closed (the work actually
+  // finished then); created_at — not due_date — for the rest, because due_date is just a raw
+  // "today + 3 days" placeholder on the create-task form that many employees never bother to
+  // change, so it isn't a reliable signal of anything, while created_at is a DB-set, never-edited
+  // timestamp (owner-flagged 2026-12-15). It's a plain, literal date filter: a still-open task
+  // created outside [from, to] is excluded same as any other row outside the range, by design —
+  // this is a review/report-style filter, not a "don't hide active work" safety net (that's what
+  // the always-included assigned-to-me exception is for).
   const todayStrForTaskRange = useMemo(() => getTodayStr(), []);
   const [taskRangeFrom, setTaskRangeFrom] = useState(
     addReportDays(todayStrForTaskRange, -(tasksDefaultWindowDays || 14))
@@ -3129,10 +3132,11 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
 
           {/* Board-wide date range (2026-12-15) — see handleApplyTaskRange's own comment above.
               Applies to every status at once (todo/in_progress/edit/blocked/completed/closed),
-              not scoped to one column — a literal [from, to] filter on whichever date field is
-              meaningful per status, same as handleApplyTaskRange documents. The fetch always
-              merges in, never removes, so re-narrowing here only changes what this picker asks
-              for next, not what's already in state. */}
+              not scoped to one column — a literal [from, to] filter on completed_at (closed/
+              completed) or created_at (everything else, not due_date — see that comment for why),
+              same as handleApplyTaskRange documents. The fetch always merges in, never removes,
+              so re-narrowing here only changes what this picker asks for next, not what's already
+              in state. */}
           {onLoadTasksInRange && (
             <div>
               <label className="text-[11px] font-semibold block mb-1 text-stone-400">
@@ -3146,7 +3150,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                   max={taskRangeTo}
                   className="bg-transparent border border-stone-700 rounded px-1 py-0.5 text-stone-300 w-[108px]"
                   aria-label="Task date range start"
-                  title={`By default, only tasks from the last ${tasksDefaultWindowDays ?? 14} days (plus your own, whatever their date) are loaded. Pick a range and apply to load tasks from any status in that period too.`}
+                  title={`By default, only tasks from the last ${tasksDefaultWindowDays ?? 14} days (plus your own, whatever their date) are loaded. Pick a range and apply to load tasks from any status in that period too (by when each task was created, or completed for closed/completed ones).`}
                 />
                 <span className="text-stone-500">–</span>
                 <input
