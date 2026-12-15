@@ -607,22 +607,23 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
     }
   };
 
-  // Open-tasks window expand (2026-12-15, same reasoning as the Closed range above, but simpler:
-  // open tasks have no upper date bound to pick, just "how far back". Single button, not a
-  // from/to picker — this is a safety valve for the rare case of needing to see an old OPEN task
-  // that isn't one's own (own tasks are never affected by the window — see App.tsx's
-  // shouldLoadTasksModule/assignedTaskIds comment), not a routine navigation control, so it
-  // doesn't need the same UI weight as the Closed-column picker.
-  const [openRangeExpanded, setOpenRangeExpanded] = useState(false);
+  // Open-tasks window expand (2026-12-15, same pattern as the Closed range above): `tasks` from
+  // App.tsx only arrives with open tasks from the last openTasksDefaultWindowDays days by default
+  // (plus every task assigned to the current employee, unaffected by this picker either way — see
+  // App.tsx's assignedTaskIds comment). This picker lets anyone widen that floor to an explicit
+  // date they choose, same as the Closed column's — no upper bound to pick here (open tasks have
+  // no "completed_at" ceiling the way closed ones do), just how far back.
+  const todayStrForOpenRange = useMemo(() => getTodayStr(), []);
+  const [openRangeFrom, setOpenRangeFrom] = useState(
+    addReportDays(todayStrForOpenRange, -(openTasksDefaultWindowDays || 14))
+  );
   const [openRangeLoading, setOpenRangeLoading] = useState(false);
-  const handleShowOlderOpenTasks = async () => {
+  const handleApplyOpenRange = async () => {
     if (!onLoadOpenTasksInRange || openRangeLoading) return;
+    if (openRangeFrom > todayStrForOpenRange) return;
     setOpenRangeLoading(true);
     try {
-      // 10 years back is effectively "no floor" without special-casing a null/unbounded query path
-      // on the frontend — fetchOpenTasksInRange always takes a concrete fromIso.
-      await onLoadOpenTasksInRange(addReportDays(getTodayStr(), -3650));
-      setOpenRangeExpanded(true);
+      await onLoadOpenTasksInRange(openRangeFrom);
     } finally {
       setOpenRangeLoading(false);
     }
@@ -3151,19 +3152,36 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
             </div>
           </div>
 
-          {/* Open-tasks window expand (2026-12-15) — see handleShowOlderOpenTasks's own comment
-              above. Hidden once clicked: a single one-shot widen, not a toggle back and forth. */}
-          {onLoadOpenTasksInRange && !openRangeExpanded && (
-            <div className="flex items-end">
-              <button
-                type="button"
-                onClick={handleShowOlderOpenTasks}
-                disabled={openRangeLoading}
-                className="text-[11px] px-2.5 py-1.5 rounded-xl border border-stone-700 text-stone-400 hover:text-white hover:border-stone-500 disabled:opacity-50 whitespace-nowrap"
-                title={`By default, open tasks older than ${openTasksDefaultWindowDays ?? 14} days (that aren't your own) are hidden to keep the board fast. Click to load them too.`}
-              >
-                {openRangeLoading ? 'جارٍ التحميل…' : 'عرض المهام الأقدم'}
-              </button>
+          {/* Open-tasks window (2026-12-15) — see handleApplyOpenRange's own comment above.
+              Same shape as the Closed-column picker: a "from" date plus Apply, not a one-shot
+              toggle, so anyone can repeatedly widen (or re-narrow their own search by re-applying
+              a more recent date — the fetch always merges in, never removes, so re-narrowing here
+              only changes what this picker asks for next, not what's already in state) exactly as
+              far back as they need. */}
+          {onLoadOpenTasksInRange && (
+            <div>
+              <label className="text-[11px] font-semibold block mb-1 text-stone-400">
+                Open tasks from:
+              </label>
+              <div className="flex items-center gap-1.5 text-[11px]" dir="ltr">
+                <input
+                  type="date"
+                  value={openRangeFrom}
+                  onChange={(e) => setOpenRangeFrom(e.target.value)}
+                  max={todayStrForOpenRange}
+                  className="bg-transparent border border-stone-700 rounded px-1 py-0.5 text-stone-300 w-[108px]"
+                  aria-label="Open tasks range start"
+                  title={`By default, open tasks older than ${openTasksDefaultWindowDays ?? 14} days (that aren't your own) are hidden to keep the board fast. Pick an earlier date and apply to load them too.`}
+                />
+                <button
+                  type="button"
+                  onClick={handleApplyOpenRange}
+                  disabled={openRangeLoading || openRangeFrom > todayStrForOpenRange}
+                  className="px-2 py-0.5 rounded border border-stone-700 text-stone-300 hover:text-white hover:border-stone-500 disabled:opacity-50 whitespace-nowrap"
+                >
+                  {openRangeLoading ? '…' : 'Apply'}
+                </button>
+              </div>
             </div>
           )}
         </div>
