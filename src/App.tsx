@@ -4667,6 +4667,24 @@ export default function App() {
             setUpsellServiceOptions(upsellOptionData as UpsellServiceOption[]);
           }
         }),
+        // client_percentage_agreements (2026-12-16) — same renewals-only consumer as
+        // client_upsell_events above.
+        //
+        // 2026-12-16 bug fix: this fetch was missing entirely from loadData() when the Percentage
+        // tab shipped (PR #503) — the table was only ever populated by this session's own
+        // optimistic update right after recording an agreement, or by a realtime event arriving
+        // while the tab happened to be open. Any fresh load (page refresh, new login, another AM's
+        // session) started from an empty array and never pulled the real rows from Supabase, so an
+        // agreement that was actually saved correctly in the database appeared to "disappear" from
+        // the tab. Fixed by fetching it here via the already-existing refreshClientPercentageAgreements,
+        // same as every sibling table in this batch.
+        runTask('client percentage agreements', async () => {
+          if (!shouldLoadRenewalsModule) {
+            setClientPercentageAgreements([]);
+            return;
+          }
+          await refreshClientPercentageAgreements();
+        }),
       ]);
 
       // Batch 3 — remaining renewal/attachment/connection tables (split out of Batch 2, see its
