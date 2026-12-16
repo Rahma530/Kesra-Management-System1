@@ -6,3 +6,4 @@ coverage/
 *.log
 .env*
 !.env.example
+TESTING_LOG.md
