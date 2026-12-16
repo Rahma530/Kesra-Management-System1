@@ -36,6 +36,7 @@ import {
   buildMeetingRecordingStoragePath,
   buildClientContractStoragePath,
   buildClientRenewalPaymentStoragePath,
+  buildClientPercentageAgreementStoragePath,
   buildBriefAttachmentStoragePath,
   buildClientAccessAttachmentStoragePath,
   buildDailyLogAttachmentStoragePath,
@@ -136,6 +137,7 @@ import {
   ClientLifecyclePeriodRecord,
   ClientRenewalEventRecord,
   ClientUpsellEventRecord,
+  ClientPercentageAgreementRecord,
   NON_SENSITIVE_CLIENT_COLUMNS,
   DepartmentRecord,
   CustomRoleRecord,
@@ -816,6 +818,9 @@ export default function App() {
   // client_upsell_events (2026-12-03) — the Upsell tab's own history list in ClientRenewalsPage.tsx,
   // distinct from the renewal timeline; see 20270229000000_client_upsell_events.sql.
   const [clientUpsellEvents, setClientUpsellEvents] = useState<ClientUpsellEventRecord[]>([]);
+  // client_percentage_agreements (2026-12-16) — the "Percentage" tab's own history list in
+  // ClientRenewalsPage.tsx; see 20270260000000_client_percentage_agreements.sql.
+  const [clientPercentageAgreements, setClientPercentageAgreements] = useState<ClientPercentageAgreementRecord[]>([]);
   // upsell_service_options (2026-12-03) — admin-managed catalog of extra Upsell labels beyond
   // ServiceType (e.g. "Moderation"); see 20270217000000_upsell_service_catalog.sql.
   const [upsellServiceOptions, setUpsellServiceOptions] = useState<UpsellServiceOption[]>([]);
@@ -4261,6 +4266,60 @@ export default function App() {
     [refreshClientUpsellEvents]
   );
 
+  // client_percentage_agreements (2026-12-16) — the "Percentage" tab's own history, same
+  // immutable-rows-only shape as client_upsell_events above (only
+  // record_client_percentage_agreement ever writes this table).
+  const refreshClientPercentageAgreements = useCallback(async (): Promise<void> => {
+    if (!isSupabaseConfigured()) {
+      setClientPercentageAgreements([]);
+      return;
+    }
+    const { data, error } = await supabaseRaw
+      .from('client_percentage_agreements')
+      .select('*')
+      .order('created_at', { ascending: true });
+    if (error) {
+      console.error('Failed to refresh client percentage agreements from Supabase:', error);
+      return;
+    }
+    setClientPercentageAgreements((data as ClientPercentageAgreementRecord[]) || []);
+  }, []);
+
+  const applyClientPercentageAgreementRealtimeChange = useCallback(
+    async (payload: RealtimePostgresChangesPayload<Record<string, unknown>>): Promise<void> => {
+      if (!isSupabaseConfigured()) return;
+      const deletedId = (payload.old as { id?: string } | null)?.id;
+      const changedId = (payload.new as { id?: string } | null)?.id ?? deletedId;
+      if (!changedId) return;
+      if (payload.eventType === 'DELETE') {
+        setClientPercentageAgreements((prev) => (prev.some((r) => r.id === deletedId) ? prev.filter((r) => r.id !== deletedId) : prev));
+        return;
+      }
+      const { data, error } = await supabaseRaw
+        .from('client_percentage_agreements')
+        .select('*')
+        .eq('id', changedId)
+        .maybeSingle();
+      if (error) {
+        console.error('Failed to fetch the changed client percentage agreement; falling back to a full refresh:', error);
+        void refreshClientPercentageAgreements();
+        return;
+      }
+      setClientPercentageAgreements((prev) => {
+        const idx = prev.findIndex((r) => r.id === changedId);
+        const withoutRow = idx === -1 ? prev : prev.slice(0, idx).concat(prev.slice(idx + 1));
+        if (!data) return withoutRow;
+        const row = data as ClientPercentageAgreementRecord;
+        const insertAt = withoutRow.findIndex((r) => r.created_at > row.created_at);
+        const next = withoutRow.slice();
+        if (insertAt === -1) next.push(row);
+        else next.splice(insertAt, 0, row);
+        return next;
+      });
+    },
+    [refreshClientPercentageAgreements]
+  );
+
   // Fetch initial data directly from Supabase (or fallback to initial state)
   //
   // Does NOT clear `clients` to [] before refetching (it used to) — that premature wipe
@@ -5210,6 +5269,7 @@ export default function App() {
       { table: 'client_lifecycle_periods', refresh: refreshClientLifecyclePeriods, onPayload: applyClientLifecyclePeriodRealtimeChange },
       { table: 'client_renewal_events', refresh: refreshClientRenewalEvents, onPayload: applyClientRenewalEventRealtimeChange },
       { table: 'client_upsell_events', refresh: refreshClientUpsellEvents, onPayload: applyClientUpsellEventRealtimeChange },
+      { table: 'client_percentage_agreements', refresh: refreshClientPercentageAgreements, onPayload: applyClientPercentageAgreementRealtimeChange },
       // Custom roles & departments — the five tables feeding registerCustomRoleData()'s in-memory
       // permissions cache. Any change to any of them re-runs the SAME combined fetch
       // loadCustomRolesAndDepartments() already does on login, rather than patching the cache
@@ -8941,6 +9001,90 @@ export default function App() {
     showNotification('Upsell recorded — remember to also update the contract/services via Edit Client if this is being applied now.');
   };
 
+  // "Percentage" tab (2026-12-16 owner request) — client+AM agree on a revenue target over a
+  // period; once the AM manually confirms it was hit, this records the commission (recording it
+  // IS the confirmation, same spirit as Record Payment) plus payment proof. Same upload-then-RPC
+  // pattern as handleRecordRenewalPayment above; commission_amount is recomputed/validated
+  // server-side by record_client_percentage_agreement, never trusted from the frontend as sent.
+  const handleRecordPercentageAgreement = async (
+    clientId: string,
+    input: {
+      targetValue: number;
+      agreementStartDate: string;
+      agreementEndDate: string | null;
+      durationMonths: number | null;
+      calculationMode: 'percentage' | 'fixed_amount';
+      percentageRate: number | null;
+      commissionAmount: number | null;
+      paymentChannel: RenewalPaymentChannel;
+      transferScreenshot: File;
+      contractId: string | null;
+    }
+  ) => {
+    if (!supabaseActive) {
+      showNotification('Recording a Percentage agreement requires a connected Supabase backend.', 'info');
+      return;
+    }
+
+    const agreementId = `pctagr-${Date.now().toString().slice(-6)}`;
+    const screenshotPath = buildClientPercentageAgreementStoragePath(
+      clientId,
+      agreementId,
+      input.transferScreenshot.name
+    );
+
+    const { error: screenshotUploadError } = await withResultRetry(() =>
+      supabase.storage
+        .from('client-percentage-agreements')
+        .upload(screenshotPath, input.transferScreenshot, { contentType: input.transferScreenshot.type })
+    );
+    if (screenshotUploadError) {
+      console.error('Supabase percentage-agreement screenshot upload error:', screenshotUploadError);
+      throw screenshotUploadError;
+    }
+
+    const { data: rpcResult, error: rpcError } = await supabase.rpc('record_client_percentage_agreement', {
+      p_client_id: clientId,
+      p_target_value: input.targetValue,
+      p_agreement_start_date: input.agreementStartDate,
+      p_agreement_end_date: input.agreementEndDate,
+      p_duration_months: input.durationMonths,
+      p_calculation_mode: input.calculationMode,
+      p_percentage_rate: input.percentageRate,
+      p_commission_amount: input.commissionAmount,
+      p_payment_channel: input.paymentChannel,
+      p_transfer_screenshot_path: screenshotPath,
+      p_contract_id: input.contractId,
+    });
+    if (rpcError) {
+      console.error('record_client_percentage_agreement error:', rpcError);
+      await supabase.storage.from('client-percentage-agreements').remove([screenshotPath]);
+      throw rpcError;
+    }
+
+    const result = (rpcResult as { event_id: string; commission_amount: number; agreement_end_date: string } | null) ?? null;
+    if (result?.event_id) {
+      const newEvent: ClientPercentageAgreementRecord = {
+        id: result.event_id,
+        client_id: clientId,
+        target_value: input.targetValue,
+        agreement_start_date: input.agreementStartDate,
+        agreement_end_date: result.agreement_end_date,
+        duration_months: input.durationMonths,
+        calculation_mode: input.calculationMode,
+        percentage_rate: input.calculationMode === 'percentage' ? input.percentageRate : null,
+        commission_amount: result.commission_amount,
+        payment_channel: input.paymentChannel,
+        transfer_screenshot_path: screenshotPath,
+        contract_id: input.contractId,
+        recorded_by: authenticatedUser?.id || '',
+        created_at: new Date().toISOString(),
+      };
+      setClientPercentageAgreements((prev) => [...prev, newEvent]);
+    }
+    showNotification('Percentage agreement recorded — credited to Team Performance/Achievements.');
+  };
+
   // Owner's 2026-12-05 request: edit/undo an Upsell, open to anyone who can see this page (no
   // ownership check — see 20270232000000_upsell_edit_delete_and_new_client_undo.sql for why).
   // Owner's 2026-12-05 decision (the decisive one): an Upsell edit NEVER touches the client's
@@ -10938,6 +11082,7 @@ export default function App() {
                   onUploadClientContract={handleUploadClientContract}
                   clientRenewalPayments={clientRenewalPayments}
                   clientUpsellEvents={clientUpsellEvents}
+                  clientPercentageAgreements={clientPercentageAgreements}
                   clientRenewalEventsByClientId={clientRenewalEventsByClientId}
                   renewalEmployeeTargets={renewalEmployeeTargets}
                   renewalOverallTargets={renewalOverallTargets}
@@ -10951,6 +11096,7 @@ export default function App() {
                   onRecordUpsell={handleRecordRenewalUpsell}
                   onUpdateUpsellEvent={handleUpdateClientUpsellEvent}
                   onDeleteUpsellEvent={handleDeleteClientUpsellEvent}
+                  onRecordPercentageAgreement={handleRecordPercentageAgreement}
                   onUndoClientRenewalRegistration={handleUndoClientRenewalRegistration}
                   onUpdateRenewalEvent={handleUpdateClientRenewalEvent}
                   onDeleteRenewalEvent={handleDeleteClientRenewalEvent}

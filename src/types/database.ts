@@ -847,6 +847,36 @@ export interface ClientUpsellEventRecord {
   payment_channel: RenewalPaymentChannel | null;
 }
 
+// client_percentage_agreements — owner's 2026-12-16 request, a 4th ClientRenewalsPage.tsx tab
+// ("Percentage"/"نسبة") distinct from Renewal/New Client/Upsell: the client and their AM agree on
+// a revenue target over a period (a month, 3 months, or whatever was agreed), and once the AM
+// manually confirms the target was actually hit, the client pays a commission on it — either a %
+// of the target (calculation_mode: 'percentage', percentage_rate set) or a flat agreed amount
+// (calculation_mode: 'fixed_amount', percentage_rate null). commission_amount is always computed/
+// validated server-side by record_client_percentage_agreement, never trusted from the client.
+// agreement_end_date is always set (either hand-typed or computed from duration_months); see
+// 20270260000000_client_percentage_agreements.sql.
+export interface ClientPercentageAgreementRecord {
+  id: string;
+  client_id: string;
+  target_value: number;
+  agreement_start_date: string;
+  agreement_end_date: string;
+  // Only set when the AM chose "duration in months" entry instead of hand-typing an end date —
+  // purely for display, agreement_end_date is always the authoritative figure either way.
+  duration_months: number | null;
+  calculation_mode: 'percentage' | 'fixed_amount';
+  percentage_rate: number | null;
+  commission_amount: number;
+  payment_channel: RenewalPaymentChannel;
+  transfer_screenshot_path: string;
+  // Optional pointer to whichever client_contracts row was shown for reference when this was
+  // recorded (Client Dashboard's own latest-contract) — informational only, never enforced.
+  contract_id: string | null;
+  recorded_by: string;
+  created_at: string;
+}
+
 // upsell_service_options — 2026-12-03, see 20270217000000_upsell_service_catalog.sql. A small
 // admin-managed catalog of extra labels the AM Renewal screen's Upsell "Add Service" dropdown
 // can offer beyond the closed ServiceType enum (e.g. "Moderation") — added to a client's package

@@ -635,6 +635,18 @@ export function buildClientRenewalPaymentStoragePath(
   return `${clientId}/${paymentId}-${kind}-${sanitizeAttachmentFilename(rawFilename)}`;
 }
 
+// Same convention, for the 'client-percentage-agreements' bucket (ClientRenewalsPage.tsx's
+// "Percentage"/"نسبة" tab, 2026-12-16). First path segment MUST be the client's own id — the
+// storage.objects RLS policies (20270260000000_client_percentage_agreements.sql) read
+// (storage.foldername(name))[1] as the client_id to re-derive visibility from public.clients.
+export function buildClientPercentageAgreementStoragePath(
+  clientId: string,
+  agreementId: string,
+  rawFilename: string
+): string {
+  return `${clientId}/${agreementId}-screenshot-${sanitizeAttachmentFilename(rawFilename)}`;
+}
+
 // Same convention, for the 'brief-attachments' bucket. First path segment MUST be the brief's own
 // id — the storage.objects RLS policies (20261130000000_brief_attachments.sql) read
 // (storage.foldername(name))[1] as the brief_id to re-derive visibility from public.briefs.

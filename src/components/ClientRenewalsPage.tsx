@@ -33,6 +33,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ChevronDown, Clock, FileSignature, Pencil, Search, Trash2, Upload, Users as UsersIcon, X } from 'lucide-react';
 import {
   ClientContractRecord,
+  ClientPercentageAgreementRecord,
   ClientRecord,
   ClientRenewalEventRecord,
   ClientRenewalPaymentRecord,
@@ -279,6 +280,11 @@ interface ClientRenewalsPageProps {
   // 20270229000000_client_upsell_events.sql. Unsorted; this page sorts/filters it per-client/tab
   // itself, same as clientRenewalPayments.
   clientUpsellEvents: ClientUpsellEventRecord[];
+  // The "Percentage" tab's own history (2026-12-16) — a client/AM target+commission agreement,
+  // recorded once the AM manually confirms the target was hit. See
+  // 20270260000000_client_percentage_agreements.sql. Unsorted; this page sorts/filters it per
+  // client/tab itself, same as clientUpsellEvents.
+  clientPercentageAgreements: ClientPercentageAgreementRecord[];
   renewalEmployeeTargets: RenewalEmployeeTargetRecord[];
   // Owner's 2026-12-02 request: one team-wide target per month, shown/edited next to "Achieved"
   // on this page's Due/Achievements header bar — separate from the per-employee breakdown above.
@@ -335,6 +341,25 @@ interface ClientRenewalsPageProps {
     }
   ) => Promise<void>;
   onDeleteUpsellEvent: (eventId: string) => Promise<void>;
+  // "Percentage" tab (2026-12-16): client+AM agree on a revenue target over a period; once the AM
+  // manually confirms it was hit, this records the commission — either a % of the target or a flat
+  // agreed amount — plus payment proof, same shape as a renewal payment. commission_amount is
+  // computed/validated server-side (record_client_percentage_agreement), never trusted as sent.
+  onRecordPercentageAgreement: (
+    clientId: string,
+    input: {
+      targetValue: number;
+      agreementStartDate: string;
+      agreementEndDate: string | null;
+      durationMonths: number | null;
+      calculationMode: 'percentage' | 'fixed_amount';
+      percentageRate: number | null;
+      commissionAmount: number | null;
+      paymentChannel: RenewalPaymentChannel;
+      transferScreenshot: File;
+      contractId: string | null;
+    }
+  ) => Promise<void>;
   // Clears am_renewal_registered_by only — does not delete the client. See the migration's header
   // comment for why a New Client "Undo" can't safely mean deleting the whole client record.
   onUndoClientRenewalRegistration: (clientId: string) => Promise<void>;
@@ -431,6 +456,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   onUploadClientContract,
   clientRenewalPayments,
   clientUpsellEvents,
+  clientPercentageAgreements,
   clientRenewalEventsByClientId,
   renewalEmployeeTargets,
   renewalOverallTargets,
@@ -444,6 +470,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   onRecordUpsell,
   onUpdateUpsellEvent,
   onDeleteUpsellEvent,
+  onRecordPercentageAgreement,
   onUndoClientRenewalRegistration,
   onOpenNewClientEvent,
   onUpdateRenewalEvent,
@@ -495,7 +522,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   // showing who performed it, per her explicit request that Achievements become comprehensive
   // rather than renewal-only.
   const [activeSubTab, setActiveSubTab] = useState<
-    'achievements' | 'all_achievements' | 'due' | 'new_client' | 'upsell' | 'performance'
+    'achievements' | 'all_achievements' | 'due' | 'new_client' | 'upsell' | 'percentage' | 'performance'
   >('due');
   // Owner's 2026-12-04 report: Achievements got noticeably slower than every other tab, to the
   // point of out-loading even the historically-heaviest Task Board page. Root cause: unlike Due
@@ -513,12 +540,14 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   const [isEventMenuOpen, setIsEventMenuOpen] = useState(false);
   const [renewalSearchOpen, setRenewalSearchOpen] = useState(false);
   const [upsellSearchOpen, setUpsellSearchOpen] = useState(false);
+  const [percentageSearchOpen, setPercentageSearchOpen] = useState(false);
   const [paymentClientId, setPaymentClientId] = useState<string | null>(null);
   // Separate from paymentClientId — "Add Payment" (an installment toward an already-confirmed
   // renewal) opens a much smaller popover than "Record Payment" (starting/confirming a renewal),
   // see onAddRenewalInstallment's own note on why these are two different actions.
   const [installmentClientId, setInstallmentClientId] = useState<string | null>(null);
   const [upsellClientId, setUpsellClientId] = useState<string | null>(null);
+  const [percentageClientId, setPercentageClientId] = useState<string | null>(null);
   const [historyClientId, setHistoryClientId] = useState<string | null>(null);
   // Owner's 2026-12-03 request: a NEW, separate view opened by clicking the client's name —
   // every past renewal (merged from both client_renewal_events and client_renewal_payments) with
@@ -633,6 +662,21 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
       .slice()
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
   }, [clientUpsellEvents, amRenewalClients, dueDateFrom, dueDateTo]);
+
+  // Percentage tab (2026-12-16) — same visibility scope and date-range convention as the Upsell
+  // list above, matched against each agreement's own created_at.
+  const amRenewalPercentageAgreements = useMemo(() => {
+    const visibleClientIds = new Set(amRenewalClients.map((c) => c.id));
+    return clientPercentageAgreements
+      .filter(
+        (e) =>
+          visibleClientIds.has(e.client_id) &&
+          (!dueDateFrom || e.created_at.slice(0, 10) >= dueDateFrom) &&
+          (!dueDateTo || e.created_at.slice(0, 10) <= dueDateTo)
+      )
+      .slice()
+      .sort((a, b) => b.created_at.localeCompare(a.created_at));
+  }, [clientPercentageAgreements, amRenewalClients, dueDateFrom, dueDateTo]);
 
   // New Client tab (2026-12-03 owner request): each of the 3 "Register Event" actions gets its
   // own tab showing only the events it created — Renewal → Achievements/Due, Upsell → Upsell
@@ -945,7 +989,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   // Achievements-tab-specific pagination.
   type CombinedAchievementRow = {
     key: string;
-    type: 'Renewal' | 'Upsell' | 'New Client';
+    type: 'Renewal' | 'Upsell' | 'New Client' | 'Percentage';
     date: string;
     client: ClientRecord;
     detail: string;
@@ -994,8 +1038,24 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
       value: client.contract_value ?? null,
       recordedByUserId: client.am_renewal_registered_by ?? null,
     }));
-    return [...renewalRows, ...upsellRows, ...newClientRows].sort((a, b) => b.date.localeCompare(a.date));
-  }, [achievedClients, amRenewalUpsellEvents, amRenewalNewClientEvents, clients, paymentsByClientId, clientRenewalEventsByClientId]);
+    const percentageRows: CombinedAchievementRow[] = amRenewalPercentageAgreements.map((event) => {
+      const client = clients.find((c) => c.id === event.client_id);
+      const modeLabel =
+        event.calculation_mode === 'percentage'
+          ? `${event.percentage_rate}% of ${event.target_value.toLocaleString()}`
+          : `Fixed amount on ${event.target_value.toLocaleString()} target`;
+      return {
+        key: `percentage-${event.id}`,
+        type: 'Percentage',
+        date: event.created_at.slice(0, 10),
+        client: client || ({ id: event.client_id, name: event.client_id } as ClientRecord),
+        detail: modeLabel,
+        value: event.commission_amount,
+        recordedByUserId: event.recorded_by,
+      };
+    });
+    return [...renewalRows, ...upsellRows, ...newClientRows, ...percentageRows].sort((a, b) => b.date.localeCompare(a.date));
+  }, [achievedClients, amRenewalUpsellEvents, amRenewalNewClientEvents, amRenewalPercentageAgreements, clients, paymentsByClientId, clientRenewalEventsByClientId]);
 
   // Service filter stats: of every AM-Renewal client this viewer can see, how many currently
   // carry the selected service (whether they started with it or an Upsell event added it) —
@@ -1094,6 +1154,22 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
         }
       });
 
+    // Owner's 2026-12-16 request: a Percentage agreement's own commission_amount counts toward the
+    // recording AM's "Achieved" figure too, same as a renewal payment/Upsell/New Client — all four
+    // are a financial result credited to the AM the same way. Same date range (matched against the
+    // agreement's own created_at, same field amRenewalPercentageAgreements already uses) and the
+    // same visibility scoping as every source above.
+    clientPercentageAgreements
+      .filter(
+        (e) =>
+          (!dueDateFrom || e.created_at.slice(0, 10) >= dueDateFrom) &&
+          (!dueDateTo || e.created_at.slice(0, 10) <= dueDateTo) &&
+          (!visibleAgentIds || visibleAgentIds.has(e.recorded_by))
+      )
+      .forEach((e) => {
+        achievedByEmployee.set(e.recorded_by, (achievedByEmployee.get(e.recorded_by) || 0) + e.commission_amount);
+      });
+
     // When an Agent filter is set, show ONLY that agent — not that agent plus every other
     // employee who happens to have a target set for this month (the earlier bug: Farah kept
     // showing up alongside Malak because the target-holder list was merged in unconditionally,
@@ -1130,7 +1206,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
     // Team Leads listed first (owner's request — e.g. Shahd, as team lead, should appear at the
     // top with a "(TL)" tag), everyone else keeps their existing relative order after that.
     return rows.sort((a, b) => Number(b.isTeamLead) - Number(a.isTeamLead));
-  }, [clientRenewalPayments, clientUpsellEvents, clients, renewalEmployeeTargets, users, targetRangeStartMonth, targetRangeEndMonth, dueDateFrom, dueDateTo, visibleAgentIds, agentOptions, agentFilter]);
+  }, [clientRenewalPayments, clientUpsellEvents, clientPercentageAgreements, clients, renewalEmployeeTargets, users, targetRangeStartMonth, targetRangeEndMonth, dueDateFrom, dueDateTo, visibleAgentIds, agentOptions, agentFilter]);
 
   // Quick Target/Achieved summary shown on the Due and Achievements tabs (not just buried inside
   // the separate Team Performance tab) — owner's 2026-11-19 request, then 2026-12-02 request to
@@ -1153,6 +1229,16 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   const paymentClient = paymentClientId ? clients.find((c) => c.id === paymentClientId) : null;
   const installmentClient = installmentClientId ? clients.find((c) => c.id === installmentClientId) : null;
   const upsellClient = upsellClientId ? clients.find((c) => c.id === upsellClientId) : null;
+  const percentageClient = percentageClientId ? clients.find((c) => c.id === percentageClientId) : null;
+  // The client's latest uploaded contract (Client Dashboard / client_contracts, newest first) —
+  // shown for reference on the Percentage recording popover, same source ClientDashboard itself
+  // reads from. Purely informational; recording never requires one to exist.
+  const percentageClientLatestContract = useMemo(() => {
+    if (!percentageClientId) return null;
+    const matches = clientContracts.filter((c) => c.client_id === percentageClientId);
+    if (matches.length === 0) return null;
+    return matches.reduce((latest, c) => (c.uploaded_at > latest.uploaded_at ? c : latest), matches[0]);
+  }, [clientContracts, percentageClientId]);
   const historyClient = historyClientId ? clients.find((c) => c.id === historyClientId) : null;
   const paymentHistoryClient = paymentHistoryClientId ? clients.find((c) => c.id === paymentHistoryClientId) : null;
   const detailsClient = detailsClientId ? clients.find((c) => c.id === detailsClientId) : null;
@@ -1357,7 +1443,8 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
           {(activeSubTab === 'due' ||
             activeSubTab === 'achievements' ||
             activeSubTab === 'new_client' ||
-            activeSubTab === 'upsell') && (
+            activeSubTab === 'upsell' ||
+            activeSubTab === 'percentage') && (
             <>
               <label className="flex flex-col text-[10px] text-stone-500">
                 From
@@ -1428,6 +1515,16 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                 <span className="block text-xs font-bold text-stone-100">Upsell</span>
                 <span className="block text-[11px] text-stone-400">Add a service to a client's package</span>
               </button>
+              <button
+                onClick={() => {
+                  setIsEventMenuOpen(false);
+                  setPercentageSearchOpen(true);
+                }}
+                className="w-full text-left px-3.5 py-2.5 hover:bg-purple-900/20 transition-colors"
+              >
+                <span className="block text-xs font-bold text-stone-100">Percentage</span>
+                <span className="block text-[11px] text-stone-400">Record a target/commission agreement payout</span>
+              </button>
             </div>
           )}
         </div>
@@ -1444,7 +1541,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
             }`}
             title="Every event together: renewals, Upsells and new clients registered here"
           >
-            Achievements ({achievedClients.length + amRenewalUpsellEvents.length + amRenewalNewClientEvents.length})
+            Achievements ({achievedClients.length + amRenewalUpsellEvents.length + amRenewalNewClientEvents.length + amRenewalPercentageAgreements.length})
           </button>
           <button
             onClick={() => setActiveSubTab('due')}
@@ -1478,6 +1575,14 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
             }`}
           >
             Upsell ({amRenewalUpsellEvents.length})
+          </button>
+          <button
+            onClick={() => setActiveSubTab('percentage')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition-colors ${
+              activeSubTab === 'percentage' ? 'bg-purple-600 text-white shadow-sm' : 'text-stone-400 hover:text-stone-200'
+            }`}
+          >
+            Percentage ({amRenewalPercentageAgreements.length})
           </button>
           {(isManagement || isTeamLead) && (
             <button
@@ -2344,6 +2449,116 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
         </div>
       )}
 
+      {/* Percentage tab (2026-12-16) — read-only list for now; Edit/Delete can follow the same
+          pattern Upsell already has (saveUpsellEdit/deleteUpsellEvent) if/when the owner asks for
+          it, same as this tab's own recording popover below. */}
+      {activeSubTab === 'percentage' && (
+        <div className="hidden md:block rounded-2xl border border-stone-800/60 bg-stone-900/60 shadow-lg overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-[11px] uppercase tracking-wider text-stone-400 border-b border-stone-800/60 bg-stone-900/40">
+                <th className="p-3.5">Client</th>
+                <th className="p-3.5">Date</th>
+                <th className="p-3.5">Period</th>
+                <th className="p-3.5">Target</th>
+                <th className="p-3.5">Calculation</th>
+                <th className="p-3.5">Commission</th>
+                <th className="p-3.5">Paid To</th>
+                <th className="p-3.5">Proof</th>
+                <th className="p-3.5">Recorded By</th>
+              </tr>
+            </thead>
+            <tbody>
+              {amRenewalPercentageAgreements.map((event) => {
+                const client = clients.find((c) => c.id === event.client_id);
+                const recordedByUser = users.find((u) => u.id === event.recorded_by);
+                const calcLabel =
+                  event.calculation_mode === 'percentage'
+                    ? `${event.percentage_rate}%`
+                    : 'Fixed amount';
+                return (
+                  <tr key={event.id} className="border-b border-stone-800/40 hover:bg-stone-800/20 transition-colors">
+                    <td className="p-3.5 font-bold text-stone-200">
+                      {client ? (
+                        <button
+                          onClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setPopoverAnchor({ x: rect.left, y: rect.bottom + 6 });
+                            setDetailsClientId(client.id);
+                          }}
+                          className="underline decoration-dotted underline-offset-2 hover:text-purple-300 text-left"
+                        >
+                          {client.name}
+                        </button>
+                      ) : (
+                        event.client_id
+                      )}
+                    </td>
+                    <td className="p-3.5 text-stone-300 font-mono text-xs">{event.created_at.slice(0, 10)}</td>
+                    <td className="p-3.5 text-stone-300 font-mono text-xs">
+                      {event.agreement_start_date} → {event.agreement_end_date}
+                      {event.duration_months ? ` (${event.duration_months}m)` : ''}
+                    </td>
+                    <td className="p-3.5 text-stone-200 font-mono">{event.target_value.toLocaleString()}</td>
+                    <td className="p-3.5 text-stone-300 text-xs">{calcLabel}</td>
+                    <td className="p-3.5 text-emerald-400 font-mono">{event.commission_amount.toLocaleString()}</td>
+                    <td className="p-3.5 text-stone-200 whitespace-nowrap">{PAYMENT_CHANNEL_LABELS[event.payment_channel]}</td>
+                    <td className="p-3.5">
+                      <button
+                        onClick={async () => {
+                          const { data } = await supabase.storage
+                            .from('client-percentage-agreements')
+                            .createSignedUrl(event.transfer_screenshot_path, 60);
+                          if (data?.signedUrl) window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
+                        }}
+                        className="px-2 py-1 rounded-lg text-xs text-purple-300 bg-purple-950/40 hover:bg-purple-900/50"
+                      >
+                        View
+                      </button>
+                    </td>
+                    <td className="p-3.5 text-stone-300 text-xs">{recordedByUser?.name || event.recorded_by}</td>
+                  </tr>
+                );
+              })}
+              {amRenewalPercentageAgreements.length === 0 && (
+                <tr>
+                  <td colSpan={9} className="p-6 text-center text-stone-500 text-xs">
+                    No Percentage agreements recorded yet.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      )}
+
+      {activeSubTab === 'percentage' && (
+        <div className="md:hidden space-y-2.5">
+          {amRenewalPercentageAgreements.map((event) => {
+            const client = clients.find((c) => c.id === event.client_id);
+            const recordedByUser = users.find((u) => u.id === event.recorded_by);
+            const calcLabel = event.calculation_mode === 'percentage' ? `${event.percentage_rate}%` : 'Fixed amount';
+            return (
+              <div key={event.id} className="rounded-xl border border-stone-800/60 bg-stone-900/60 p-3.5">
+                <div className="flex items-center justify-between">
+                  <span className="font-bold text-stone-200 text-sm">{client?.name || event.client_id}</span>
+                  <span className="text-emerald-400 font-mono text-sm">{event.commission_amount.toLocaleString()}</span>
+                </div>
+                <div className="mt-1 text-xs text-stone-400">
+                  {event.agreement_start_date} → {event.agreement_end_date} · {calcLabel} · Target {event.target_value.toLocaleString()}
+                </div>
+                <div className="mt-1 text-xs text-stone-400">
+                  {PAYMENT_CHANNEL_LABELS[event.payment_channel]} · Recorded by {recordedByUser?.name || event.recorded_by}
+                </div>
+              </div>
+            );
+          })}
+          {amRenewalPercentageAgreements.length === 0 && (
+            <p className="text-center text-stone-500 text-xs py-6">No Percentage agreements recorded yet.</p>
+          )}
+        </div>
+      )}
+
       {/* Achievements — the NEW combined feed (owner's 2026-12-05 request): Renewal + Upsell +
           New Client together, each row tagged by type and showing who did it. The pure
           cycle-renewal list (the old "Achievements" tab) lives on under the "Renewal" button
@@ -2369,7 +2584,9 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                     ? 'bg-emerald-700/60 text-emerald-200'
                     : row.type === 'Upsell'
                       ? 'bg-amber-700/60 text-amber-200'
-                      : 'bg-purple-700/60 text-purple-200';
+                      : row.type === 'Percentage'
+                        ? 'bg-sky-700/60 text-sky-200'
+                        : 'bg-purple-700/60 text-purple-200';
                 return (
                   <tr key={row.key} className="border-b border-stone-800/40 hover:bg-stone-800/20 transition-colors">
                     <td className="p-3.5">
@@ -2421,7 +2638,9 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                 ? 'bg-emerald-700/60 text-emerald-200'
                 : row.type === 'Upsell'
                   ? 'bg-amber-700/60 text-amber-200'
-                  : 'bg-purple-700/60 text-purple-200';
+                  : row.type === 'Percentage'
+                    ? 'bg-sky-700/60 text-sky-200'
+                    : 'bg-purple-700/60 text-purple-200';
             return (
               <div key={row.key} className="rounded-2xl border border-stone-800/60 bg-stone-900/60 shadow-lg p-3.5 space-y-2.5">
                 <div className="flex items-start justify-between gap-2">
@@ -2567,6 +2786,19 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
         />
       )}
 
+      {percentageSearchOpen && (
+        <ClientSearchModal
+          title="Select a client for a Percentage agreement"
+          clients={amRenewalClients}
+          onClose={() => setPercentageSearchOpen(false)}
+          onSelect={(id) => {
+            setPercentageSearchOpen(false);
+            setPopoverAnchor(defaultPopoverAnchor());
+            setPercentageClientId(id);
+          }}
+        />
+      )}
+
       {paymentClient && (
         <RecordPaymentPopover
           client={paymentClient}
@@ -2668,6 +2900,19 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
           canDeleteCatalogOption={isManagement || isTeamLead}
           onAddCatalogOption={onAddUpsellServiceOption}
           onDeleteCatalogOption={onDeleteUpsellServiceOption}
+        />
+      )}
+
+      {percentageClient && (
+        <PercentageAgreementPopover
+          client={percentageClient}
+          latestContract={percentageClientLatestContract}
+          anchor={popoverAnchor}
+          onClose={() => setPercentageClientId(null)}
+          onSubmit={async (input) => {
+            await onRecordPercentageAgreement(percentageClient.id, input);
+            setPercentageClientId(null);
+          }}
         />
       )}
     </div>
@@ -4413,6 +4658,286 @@ const UpsellPopover: React.FC<{
             {isSaving ? '...' : 'Add Upsell'}
           </button>
         </div>
+    </AnchoredPopover>
+  );
+};
+
+// PercentageAgreementPopover — the "Percentage"/"نسبة" tab's recording form (2026-12-16 owner
+// request). Owner confirmed, via explicit follow-up questions, all three of: (1) BOTH calculation
+// modes are needed — a % of the agreed target, or a flat hand-typed amount; (2) target achievement
+// is confirmed manually by the AM (no automated check against any other revenue figure — recording
+// this IS the confirmation, same as Upsell/Renewal Payment recording); (3) BOTH period-entry modes
+// are needed — hand-typed start/end dates, or a start date + a duration in months. commission_amount
+// is always recomputed/validated server-side by record_client_percentage_agreement — the value
+// shown here before submit is a client-side preview only.
+const PercentageAgreementPopover: React.FC<{
+  client: ClientRecord;
+  latestContract: ClientContractRecord | null;
+  anchor: { x: number; y: number };
+  onClose: () => void;
+  onSubmit: (input: {
+    targetValue: number;
+    agreementStartDate: string;
+    agreementEndDate: string | null;
+    durationMonths: number | null;
+    calculationMode: 'percentage' | 'fixed_amount';
+    percentageRate: number | null;
+    commissionAmount: number | null;
+    paymentChannel: RenewalPaymentChannel;
+    transferScreenshot: File;
+    contractId: string | null;
+  }) => Promise<void>;
+}> = ({ client, latestContract, anchor, onClose, onSubmit }) => {
+  const [targetValue, setTargetValue] = useState('');
+  const [startDate, setStartDate] = useState(new Date().toISOString().slice(0, 10));
+  const [periodEntryMode, setPeriodEntryMode] = useState<'dates' | 'duration'>('duration');
+  const [endDate, setEndDate] = useState('');
+  const [durationMonths, setDurationMonths] = useState('1');
+  const [calculationMode, setCalculationMode] = useState<'percentage' | 'fixed_amount'>('percentage');
+  const [percentageRate, setPercentageRate] = useState('');
+  const [fixedAmount, setFixedAmount] = useState('');
+  const [paymentChannel, setPaymentChannel] = useState<RenewalPaymentChannel>('mahdy');
+  const [screenshot, setScreenshot] = useState<File | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [contractUrl, setContractUrl] = useState<string | null>(null);
+
+  const screenshotPreviewUrl = useMemo(
+    () => (screenshot ? URL.createObjectURL(screenshot) : ''),
+    [screenshot]
+  );
+  useEffect(() => {
+    return () => {
+      if (screenshotPreviewUrl) URL.revokeObjectURL(screenshotPreviewUrl);
+    };
+  }, [screenshotPreviewUrl]);
+
+  const targetValueNum = Number(targetValue);
+  const percentageRateNum = Number(percentageRate);
+  const fixedAmountNum = Number(fixedAmount);
+  // Client-side preview only — the backend recomputes/validates this itself and is the real
+  // source of truth for what actually gets stored.
+  const previewCommission =
+    calculationMode === 'percentage'
+      ? targetValueNum > 0 && percentageRateNum > 0
+        ? Math.round(((targetValueNum * percentageRateNum) / 100) * 100) / 100
+        : null
+      : fixedAmountNum > 0
+        ? fixedAmountNum
+        : null;
+
+  const handleViewContract = async () => {
+    if (!latestContract) return;
+    const { data } = await supabase.storage
+      .from('client-contracts')
+      .createSignedUrl(latestContract.storage_path, 60);
+    if (data?.signedUrl) setContractUrl(data.signedUrl);
+  };
+
+  const handleSubmit = async () => {
+    if (!targetValue || Number.isNaN(targetValueNum) || targetValueNum <= 0) {
+      setError('Enter a positive target value.');
+      return;
+    }
+    if (!startDate) {
+      setError('Enter the agreement start date.');
+      return;
+    }
+    if (periodEntryMode === 'dates' && !endDate) {
+      setError('Enter the agreement end date.');
+      return;
+    }
+    if (periodEntryMode === 'duration' && (!durationMonths || Number(durationMonths) <= 0)) {
+      setError('Enter the agreement duration in months.');
+      return;
+    }
+    if (periodEntryMode === 'dates' && endDate < startDate) {
+      setError('The end date cannot be before the start date.');
+      return;
+    }
+    if (calculationMode === 'percentage' && (!percentageRate || Number.isNaN(percentageRateNum) || percentageRateNum <= 0 || percentageRateNum > 100)) {
+      setError('Enter a percentage rate between 0 and 100.');
+      return;
+    }
+    if (calculationMode === 'fixed_amount' && (!fixedAmount || Number.isNaN(fixedAmountNum) || fixedAmountNum <= 0)) {
+      setError('Enter a positive commission amount.');
+      return;
+    }
+    if (!screenshot) {
+      setError('Upload the transfer proof screenshot.');
+      return;
+    }
+    setError('');
+    setIsSaving(true);
+    try {
+      await onSubmit({
+        targetValue: targetValueNum,
+        agreementStartDate: startDate,
+        agreementEndDate: periodEntryMode === 'dates' ? endDate : null,
+        durationMonths: periodEntryMode === 'duration' ? Number(durationMonths) : null,
+        calculationMode,
+        percentageRate: calculationMode === 'percentage' ? percentageRateNum : null,
+        commissionAmount: calculationMode === 'fixed_amount' ? fixedAmountNum : null,
+        paymentChannel,
+        transferScreenshot: screenshot,
+        contractId: latestContract?.id ?? null,
+      });
+    } catch (err) {
+      setError(getErrorMessage(err, 'Something went wrong while recording this Percentage agreement.'));
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  return (
+    <AnchoredPopover anchor={anchor} width={380} title={`Percentage Agreement — ${client.name}`} onClose={onClose}>
+      <p className="text-[11px] text-amber-400/90 bg-amber-950/20 border border-amber-900/40 rounded-lg px-2.5 py-1.5">
+        Record this only once the target has actually been hit and the client has paid the
+        commission — recording it here IS the confirmation, same as a Renewal Payment.
+      </p>
+
+      <div>
+        <p className="text-xs text-stone-400 mb-1 flex items-center gap-1">
+          <FileSignature className="w-3.5 h-3.5" /> Contract on file
+        </p>
+        {latestContract ? (
+          <div className="flex items-center gap-2">
+            <span className="text-[11px] text-stone-400">{latestContract.filename}</span>
+            <button onClick={handleViewContract} className="px-2 py-0.5 rounded-lg text-[11px] text-purple-300 bg-purple-950/40 hover:bg-purple-900/50">
+              View
+            </button>
+          </div>
+        ) : (
+          <p className="text-[11px] text-amber-400/90">No contract is on file for this client yet on Client Dashboard.</p>
+        )}
+        {contractUrl && (
+          <a href={contractUrl} target="_blank" rel="noopener noreferrer" className="block mt-1 text-[11px] text-purple-300 underline">
+            Open contract in a new tab
+          </a>
+        )}
+      </div>
+
+      <label className="block text-xs text-stone-400">
+        Target Value
+        <input
+          type="number"
+          value={targetValue}
+          onChange={(e) => setTargetValue(e.target.value)}
+          placeholder="e.g. 50000"
+          className="w-full mt-1 px-2 py-1.5 rounded-lg text-sm bg-stone-900/60 border border-stone-700/50 text-stone-200"
+        />
+      </label>
+
+      <label className="block text-xs text-stone-400">
+        Agreement Start Date
+        <input
+          type="date"
+          value={startDate}
+          onChange={(e) => setStartDate(e.target.value)}
+          className="w-full mt-1 px-2 py-1.5 rounded-lg text-sm bg-stone-900/60 border border-stone-700/50 text-stone-200"
+        />
+      </label>
+
+      <div className="flex items-center gap-4 text-xs text-stone-300">
+        <label className="flex items-center gap-1.5">
+          <input type="radio" checked={periodEntryMode === 'duration'} onChange={() => setPeriodEntryMode('duration')} />
+          Duration (months)
+        </label>
+        <label className="flex items-center gap-1.5">
+          <input type="radio" checked={periodEntryMode === 'dates'} onChange={() => setPeriodEntryMode('dates')} />
+          Exact end date
+        </label>
+      </div>
+      {periodEntryMode === 'duration' ? (
+        <input
+          type="number"
+          min={1}
+          value={durationMonths}
+          onChange={(e) => setDurationMonths(e.target.value)}
+          className="w-full px-2 py-1.5 rounded-lg text-sm bg-stone-900/60 border border-stone-700/50 text-stone-200"
+        />
+      ) : (
+        <input
+          type="date"
+          value={endDate}
+          onChange={(e) => setEndDate(e.target.value)}
+          className="w-full px-2 py-1.5 rounded-lg text-sm bg-stone-900/60 border border-stone-700/50 text-stone-200"
+        />
+      )}
+
+      <div className="flex items-center gap-4 text-xs text-stone-300">
+        <label className="flex items-center gap-1.5">
+          <input type="radio" checked={calculationMode === 'percentage'} onChange={() => setCalculationMode('percentage')} />
+          % of target
+        </label>
+        <label className="flex items-center gap-1.5">
+          <input type="radio" checked={calculationMode === 'fixed_amount'} onChange={() => setCalculationMode('fixed_amount')} />
+          Fixed amount
+        </label>
+      </div>
+      {calculationMode === 'percentage' ? (
+        <input
+          type="number"
+          value={percentageRate}
+          onChange={(e) => setPercentageRate(e.target.value)}
+          placeholder="e.g. 10"
+          className="w-full px-2 py-1.5 rounded-lg text-sm bg-stone-900/60 border border-stone-700/50 text-stone-200"
+        />
+      ) : (
+        <input
+          type="number"
+          value={fixedAmount}
+          onChange={(e) => setFixedAmount(e.target.value)}
+          placeholder="e.g. 3000"
+          className="w-full px-2 py-1.5 rounded-lg text-sm bg-stone-900/60 border border-stone-700/50 text-stone-200"
+        />
+      )}
+      {previewCommission !== null && (
+        <p className="text-[11px] text-emerald-400">Commission (preview): {previewCommission.toLocaleString()}</p>
+      )}
+
+      <label className="block text-xs text-stone-400">
+        Paid To
+        <select
+          value={paymentChannel}
+          onChange={(e) => setPaymentChannel(e.target.value as RenewalPaymentChannel)}
+          className="w-full mt-1 px-2 py-1.5 rounded-lg text-sm bg-stone-900/60 border border-stone-700/50 text-stone-200"
+        >
+          {PAYMENT_CHANNEL_OPTIONS.map((c) => (
+            <option key={c} value={c}>
+              {PAYMENT_CHANNEL_LABELS[c]}
+            </option>
+          ))}
+        </select>
+      </label>
+
+      <label className="block text-xs text-stone-400">
+        Transfer Screenshot (required)
+        <input
+          type="file"
+          accept="image/*"
+          onChange={(e) => setScreenshot(e.target.files?.[0] || null)}
+          className="w-full mt-1 text-xs text-stone-300"
+        />
+      </label>
+      {screenshot && (
+        <InlineFilePreview url={screenshotPreviewUrl} mimeType={screenshot.type} alt="Transfer screenshot preview" size={72} />
+      )}
+
+      {error && <p className="text-xs text-rose-400">{error}</p>}
+
+      <div className="flex items-center justify-end gap-2 pt-2">
+        <button onClick={onClose} className="px-3 py-1.5 rounded-lg text-xs text-stone-300 bg-stone-800/60">
+          Cancel
+        </button>
+        <button
+          onClick={handleSubmit}
+          disabled={isSaving}
+          className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-purple-700 hover:bg-purple-600 disabled:opacity-50"
+        >
+          {isSaving ? '...' : 'Record Agreement'}
+        </button>
+      </div>
     </AnchoredPopover>
   );
 };
