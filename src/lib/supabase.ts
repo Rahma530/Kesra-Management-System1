@@ -88,6 +88,38 @@ const inMemoryCampaigns: CampaignRecord[] = [...INITIAL_CAMPAIGNS];
 const inMemoryTasks: TaskRecord[] = [...INITIAL_TASKS];
 const inMemoryAssignments: AssignmentRecord[] = [...INITIAL_ASSIGNMENTS];
 
+// Replaces the contents of the in-memory stores above with caller-supplied fixture data, in
+// place (so every closure that already captured one of these `const` array references — e.g.
+// isClientAccessibleUnderRLS/isCampaignAccessibleUnderRLS/isTaskAccessibleUnderRLS below — sees
+// the swap immediately). Exported only for unit tests to isolate scenarios (same convention as
+// resetCustomRoleDataForTesting in data/customRoles.ts) — never called from app code. An omitted
+// key leaves that store untouched.
+export function __setInMemoryDataForTesting(data: {
+  users?: UserRecord[];
+  clients?: ClientRecord[];
+  campaigns?: CampaignRecord[];
+  tasks?: TaskRecord[];
+  assignments?: AssignmentRecord[];
+}): void {
+  if (data.users) inMemoryUsers.splice(0, inMemoryUsers.length, ...data.users);
+  if (data.clients) inMemoryClients.splice(0, inMemoryClients.length, ...data.clients);
+  if (data.campaigns) inMemoryCampaigns.splice(0, inMemoryCampaigns.length, ...data.campaigns);
+  if (data.tasks) inMemoryTasks.splice(0, inMemoryTasks.length, ...data.tasks);
+  if (data.assignments) inMemoryAssignments.splice(0, inMemoryAssignments.length, ...data.assignments);
+}
+
+// Restores every in-memory store to the real app seed data (INITIAL_USERS etc.) — call in
+// afterEach so one test's fixture data never leaks into the next.
+export function __resetInMemoryDataForTesting(): void {
+  __setInMemoryDataForTesting({
+    users: [...INITIAL_USERS],
+    clients: [...INITIAL_CLIENTS],
+    campaigns: [...INITIAL_CAMPAIGNS],
+    tasks: [...INITIAL_TASKS],
+    assignments: [...INITIAL_ASSIGNMENTS],
+  });
+}
+
 // Active authenticated session user for RLS evaluation
 let currentSessionUser: UserRecord | null = (() => {
   try {

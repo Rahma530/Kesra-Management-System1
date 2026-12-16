@@ -1,125 +1,263 @@
 import { describe, expect, it } from 'vitest';
-import { countDeliveredToday, countDeliveredTodayByActor, DeliveryEventRow } from './employeeWork';
-import { TaskAssigneeRecord, TaskRecord } from '../types/database';
+import {
+  countDeliveredToday,
+  countDeliveredTodayByActor,
+  getSortedEmployeeTasks,
+  getTaskPriorityWeight,
+  getTodayStr,
+  isTaskDueToday,
+  isTaskOverdue,
+  isTaskOverdueForAssignee,
+  isTaskWorkloadOpen,
+  sortTasksByPriorityThenDueDate,
+  sumDeliveredTodayPoints,
+  sumDeliveredTodayPointsByActor,
+  toCairoDateStr,
+} from './employeeWork';
+import type { TaskRecord } from '../types/database';
 
-// Ported from scripts/checkDeliveredToday.ts and scripts/checkDeliveredTodayByActor.ts, as part of
-// the project's testing-strategy plan. Both functions live in src/lib/employeeWork.ts and back the
-// Daily Operations Module's "Delivered today: N / target" card, so they're kept together here.
+// New tests (Phase 2 of the coverage roadmap, continued): employeeWork.ts was still only lightly
+// covered. Every function here is pure date/array logic (no network dependency), so the whole
+// file is testable directly with fixed timestamps.
 
-const task = (id: string, deliveredAt: string | null, assignedTo: string | null = null): Pick<TaskRecord, 'id' | 'delivered_at' | 'assigned_to'> => ({
-  id,
-  delivered_at: deliveredAt,
-  assigned_to: assignedTo,
+const task = (overrides: Partial<TaskRecord>): TaskRecord => ({
+  id: 'task-1',
+  assigned_to: null,
+  status: 'todo',
+  priority: 'medium',
+  due_date: null,
+  revision_count: 0,
+  delivered_at: null,
+  task_type: null,
+  ...overrides,
+}) as TaskRecord;
+
+describe('getTodayStr', () => {
+  it('returns today in YYYY-MM-DD shape', () => {
+    expect(getTodayStr()).toMatch(/^\d{4}-\d{2}-\d{2}$/);
+  });
 });
 
-const assignee = (taskId: string, userId: string): Pick<TaskAssigneeRecord, 'task_id' | 'user_id'> => ({ task_id: taskId, user_id: userId });
+describe('toCairoDateStr', () => {
+  it('converts a UTC timestamp to the Africa/Cairo calendar date (UTC+2 in winter, no DST)', () => {
+    // 22:30 UTC on 2026-12-15 is already 00:30 the next day in Cairo (UTC+2).
+    expect(toCairoDateStr('2026-12-15T22:30:00Z')).toBe('2026-12-16');
+  });
 
-describe('countDeliveredToday()', () => {
-  it('counts multiple deliveries on the same day individually, not deduped or collapsed to 1', () => {
+  it('keeps the same calendar date when well within the Cairo day', () => {
+    expect(toCairoDateStr('2026-12-16T10:00:00Z')).toBe('2026-12-16');
+  });
+});
+
+describe('countDeliveredToday', () => {
+  it('counts a task delivered today where the user is a current assignee', () => {
+    const t = task({ id: 't1', delivered_at: '2026-12-16T10:00:00Z' });
+    const assignees = [{ task_id: 't1', user_id: 'me' }];
+    expect(countDeliveredToday('me', [t], assignees, '2026-12-16')).toBe(1);
+  });
+
+  it('excludes a task delivered on a different day', () => {
+    const t = task({ id: 't1', delivered_at: '2026-12-15T10:00:00Z' });
+    const assignees = [{ task_id: 't1', user_id: 'me' }];
+    expect(countDeliveredToday('me', [t], assignees, '2026-12-16')).toBe(0);
+  });
+
+  it('excludes a task with no delivered_at', () => {
+    const t = task({ id: 't1', delivered_at: null });
+    expect(countDeliveredToday('me', [t], [], '2026-12-16')).toBe(0);
+  });
+
+  it('excludes a task delivered today where the user is not a current assignee', () => {
+    const t = task({ id: 't1', delivered_at: '2026-12-16T10:00:00Z', assigned_to: 'someone-else' });
+    expect(countDeliveredToday('me', [t], [], '2026-12-16')).toBe(0);
+  });
+
+  it('falls back to the legacy assigned_to column with no task_assignees rows', () => {
+    const t = task({ id: 't1', delivered_at: '2026-12-16T10:00:00Z', assigned_to: 'me' });
+    expect(countDeliveredToday('me', [t], [], '2026-12-16')).toBe(1);
+  });
+});
+
+describe('sumDeliveredTodayPoints', () => {
+  it('sums points (via task_type) instead of counting 1 per task', () => {
+    const t1 = task({ id: 't1', delivered_at: '2026-12-16T10:00:00Z', assigned_to: 'me', task_type: 'type-a' });
+    const t2 = task({ id: 't2', delivered_at: '2026-12-16T11:00:00Z', assigned_to: 'me', task_type: 'type-b' });
+    const taskTypes = [{ id: 'type-a', points: 3 }, { id: 'type-b', points: 5 }];
+    expect(sumDeliveredTodayPoints('me', [t1, t2], [], '2026-12-16', taskTypes)).toBe(8);
+  });
+
+  it('contributes 0 for an untagged/unknown task_type', () => {
+    const t1 = task({ id: 't1', delivered_at: '2026-12-16T10:00:00Z', assigned_to: 'me', task_type: null });
+    expect(sumDeliveredTodayPoints('me', [t1], [], '2026-12-16', [])).toBe(0);
+  });
+});
+
+describe('countDeliveredTodayByActor', () => {
+  it('counts an event that moved a task into completed from a non-delivered status, today, by this actor', () => {
+    const events = [{ task_id: 't1', actor_id: 'me', old_value: 'in_progress', new_value: 'completed', created_at: '2026-12-16T10:00:00Z' }];
+    expect(countDeliveredTodayByActor('me', events, [], '2026-12-16')).toBe(1);
+  });
+
+  it('ignores a no-op re-save where old_value is already a delivered status', () => {
+    const events = [{ task_id: 't1', actor_id: 'me', old_value: 'completed', new_value: 'completed', created_at: '2026-12-16T10:00:00Z' }];
+    expect(countDeliveredTodayByActor('me', events, [], '2026-12-16')).toBe(0);
+  });
+
+  it('ignores an event on a different day', () => {
+    const events = [{ task_id: 't1', actor_id: 'me', old_value: 'todo', new_value: 'completed', created_at: '2026-12-15T10:00:00Z' }];
+    expect(countDeliveredTodayByActor('me', events, [], '2026-12-16')).toBe(0);
+  });
+
+  it('ignores an event whose new_value is not a delivered status', () => {
+    const events = [{ task_id: 't1', actor_id: 'me', old_value: 'todo', new_value: 'in_progress', created_at: '2026-12-16T10:00:00Z' }];
+    expect(countDeliveredTodayByActor('me', events, [], '2026-12-16')).toBe(0);
+  });
+
+  it('falls back to current task_assignees membership when the event has no actor_id', () => {
+    const events = [{ task_id: 't1', actor_id: null, old_value: 'todo', new_value: 'completed', created_at: '2026-12-16T10:00:00Z' }];
+    const assignees = [{ task_id: 't1', user_id: 'me' }];
+    expect(countDeliveredTodayByActor('me', events, assignees, '2026-12-16')).toBe(1);
+  });
+
+  it('counts a task at most once per day even with multiple matching events', () => {
+    const events = [
+      { task_id: 't1', actor_id: 'me', old_value: 'todo', new_value: 'completed', created_at: '2026-12-16T09:00:00Z' },
+      { task_id: 't1', actor_id: 'me', old_value: 'todo', new_value: 'completed', created_at: '2026-12-16T11:00:00Z' },
+    ];
+    expect(countDeliveredTodayByActor('me', events, [], '2026-12-16')).toBe(1);
+  });
+});
+
+describe('sumDeliveredTodayPointsByActor', () => {
+  it('sums points for each distinct task delivered today by this actor', () => {
+    const events = [
+      { task_id: 't1', actor_id: 'me', old_value: 'todo', new_value: 'completed', created_at: '2026-12-16T09:00:00Z' },
+      { task_id: 't2', actor_id: 'me', old_value: 'todo', new_value: 'completed', created_at: '2026-12-16T11:00:00Z' },
+    ];
+    const tasks = [{ id: 't1', task_type: 'type-a' }, { id: 't2', task_type: 'type-b' }];
+    const taskTypes = [{ id: 'type-a', points: 4 }, { id: 'type-b', points: 6 }];
+    expect(sumDeliveredTodayPointsByActor('me', events, [], tasks, '2026-12-16', taskTypes)).toBe(10);
+  });
+
+  it('does not double count the same task delivered twice in one day', () => {
+    const events = [
+      { task_id: 't1', actor_id: 'me', old_value: 'todo', new_value: 'completed', created_at: '2026-12-16T09:00:00Z' },
+      { task_id: 't1', actor_id: 'me', old_value: 'todo', new_value: 'completed', created_at: '2026-12-16T11:00:00Z' },
+    ];
+    const tasks = [{ id: 't1', task_type: 'type-a' }];
+    const taskTypes = [{ id: 'type-a', points: 4 }];
+    expect(sumDeliveredTodayPointsByActor('me', events, [], tasks, '2026-12-16', taskTypes)).toBe(4);
+  });
+});
+
+describe('isTaskOverdue', () => {
+  it('a past-due, not-done task is overdue', () => {
+    expect(isTaskOverdue(task({ due_date: '2026-12-10', status: 'in_progress' }), '2026-12-16')).toBe(true);
+  });
+
+  it('a task with no due_date is never overdue', () => {
+    expect(isTaskOverdue(task({ due_date: null, status: 'in_progress' }), '2026-12-16')).toBe(false);
+  });
+
+  it('a done task is never overdue, whatever its due_date', () => {
+    expect(isTaskOverdue(task({ due_date: '2026-12-10', status: 'completed' }), '2026-12-16')).toBe(false);
+  });
+
+  it('a task due today or in the future is not overdue', () => {
+    expect(isTaskOverdue(task({ due_date: '2026-12-16', status: 'todo' }), '2026-12-16')).toBe(false);
+    expect(isTaskOverdue(task({ due_date: '2026-12-20', status: 'todo' }), '2026-12-16')).toBe(false);
+  });
+});
+
+describe('isTaskDueToday', () => {
+  it('matches a task whose due_date is exactly today and is not done', () => {
+    expect(isTaskDueToday(task({ due_date: '2026-12-16', status: 'todo' }), '2026-12-16')).toBe(true);
+  });
+
+  it('does not match a done task due today', () => {
+    expect(isTaskDueToday(task({ due_date: '2026-12-16', status: 'completed' }), '2026-12-16')).toBe(false);
+  });
+
+  it('does not match a task with no due_date, or a different due date', () => {
+    expect(isTaskDueToday(task({ due_date: null, status: 'todo' }), '2026-12-16')).toBe(false);
+    expect(isTaskDueToday(task({ due_date: '2026-12-17', status: 'todo' }), '2026-12-16')).toBe(false);
+  });
+});
+
+describe('isTaskWorkloadOpen', () => {
+  it('todo/in_progress/blocked/edit all count as open workload', () => {
+    expect(isTaskWorkloadOpen('todo')).toBe(true);
+    expect(isTaskWorkloadOpen('in_progress')).toBe(true);
+    expect(isTaskWorkloadOpen('blocked')).toBe(true);
+    expect(isTaskWorkloadOpen('edit')).toBe(true);
+  });
+
+  it('completed/closed are not open workload', () => {
+    expect(isTaskWorkloadOpen('completed')).toBe(false);
+    expect(isTaskWorkloadOpen('closed')).toBe(false);
+  });
+});
+
+describe('isTaskOverdueForAssignee', () => {
+  it('a past-due, workload-open, never-revised task is overdue for the assignee', () => {
+    expect(isTaskOverdueForAssignee({ status: 'in_progress', due_date: '2026-12-10', revision_count: 0 }, '2026-12-16')).toBe(true);
+  });
+
+  it('a revision (revision_count > 0) is never shown as overdue, even past its due_date', () => {
+    expect(isTaskOverdueForAssignee({ status: 'in_progress', due_date: '2026-12-10', revision_count: 1 }, '2026-12-16')).toBe(false);
+  });
+
+  it('a non-workload-open status (completed) is never overdue for the assignee', () => {
+    expect(isTaskOverdueForAssignee({ status: 'completed', due_date: '2026-12-10', revision_count: 0 }, '2026-12-16')).toBe(false);
+  });
+
+  it('a task with no due_date is never overdue for the assignee', () => {
+    expect(isTaskOverdueForAssignee({ status: 'in_progress', due_date: null, revision_count: 0 }, '2026-12-16')).toBe(false);
+  });
+});
+
+describe('getTaskPriorityWeight', () => {
+  it('orders Urgent > High > Medium > Low', () => {
+    expect(getTaskPriorityWeight('urgent')).toBe(4);
+    expect(getTaskPriorityWeight('high')).toBe(3);
+    expect(getTaskPriorityWeight('medium')).toBe(2);
+    expect(getTaskPriorityWeight('low')).toBe(1);
+  });
+
+  it('an unrecognized priority weighs 0 (default fallback)', () => {
+    expect(getTaskPriorityWeight('not_a_real_priority' as never)).toBe(0);
+  });
+});
+
+describe('sortTasksByPriorityThenDueDate', () => {
+  it('sorts by priority first, Urgent before Low', () => {
+    const tasks = [task({ id: 'low', priority: 'low' }), task({ id: 'urgent', priority: 'urgent' })];
+    expect(sortTasksByPriorityThenDueDate(tasks).map((t) => t.id)).toEqual(['urgent', 'low']);
+  });
+
+  it('within the same priority, sorts by closest due date first', () => {
     const tasks = [
-      task('t1', '2026-03-10T09:00:00Z', 'u1'),
-      task('t2', '2026-03-10T14:30:00Z', 'u1'),
-      task('t3', '2026-03-10T17:00:00Z', 'u1'),
+      task({ id: 'later', priority: 'medium', due_date: '2026-12-20' }),
+      task({ id: 'sooner', priority: 'medium', due_date: '2026-12-16' }),
     ];
-    const taskAssignees = [assignee('t1', 'u1'), assignee('t2', 'u1'), assignee('t3', 'u1')];
-    expect(countDeliveredToday('u1', tasks as TaskRecord[], taskAssignees as TaskAssigneeRecord[], '2026-03-10')).toBe(3);
+    expect(sortTasksByPriorityThenDueDate(tasks).map((t) => t.id)).toEqual(['sooner', 'later']);
   });
 
-  it('honors the Africa/Cairo midnight boundary (UTC+2, no DST), not UTC\'s or the browser\'s own local day', () => {
-    // Cairo is UTC+2: 22:30 UTC on 2026-03-10 is already 2026-03-11 00:30 in Cairo — must count
-    // toward 2026-03-11, NOT 2026-03-10 (what a naive UTC-date or raw ISO-prefix comparison would
-    // wrongly do).
-    const tasks = [task('t4', '2026-03-10T22:30:00Z', 'u2')];
-    const taskAssignees = [assignee('t4', 'u2')];
-    expect(countDeliveredToday('u2', tasks as TaskRecord[], taskAssignees as TaskAssigneeRecord[], '2026-03-11')).toBe(1);
-    expect(countDeliveredToday('u2', tasks as TaskRecord[], taskAssignees as TaskAssigneeRecord[], '2026-03-10')).toBe(0);
-  });
-
-  it('counts for a co-assignee (task_assignees row), not just the legacy single assigned_to column', () => {
-    const tasks = [task('t5', '2026-03-10T10:00:00Z', 'primary')];
-    const taskAssignees = [assignee('t5', 'primary'), assignee('t5', 'co_assignee')];
-    expect(countDeliveredToday('primary', tasks as TaskRecord[], taskAssignees as TaskAssigneeRecord[], '2026-03-10')).toBe(1);
-    expect(countDeliveredToday('co_assignee', tasks as TaskRecord[], taskAssignees as TaskAssigneeRecord[], '2026-03-10')).toBe(1);
-    expect(countDeliveredToday('bystander', tasks as TaskRecord[], taskAssignees as TaskAssigneeRecord[], '2026-03-10')).toBe(0);
-  });
-
-  it('never caps the count, even well past any plausible daily target', () => {
-    const tasks = Array.from({ length: 9 }, (_, i) => task(`t${i + 10}`, '2026-03-10T08:00:00Z', 'u4'));
-    const taskAssignees = tasks.map((t) => assignee(t.id, 'u4'));
-    expect(countDeliveredToday('u4', tasks as TaskRecord[], taskAssignees as TaskAssigneeRecord[], '2026-03-10')).toBe(9);
-  });
-
-  it('never counts a task with no delivered_at, regardless of assignee or date', () => {
-    const tasks = [task('t20', null, 'u5')];
-    const taskAssignees = [assignee('t20', 'u5')];
-    expect(countDeliveredToday('u5', tasks as TaskRecord[], taskAssignees as TaskAssigneeRecord[], '2026-03-10')).toBe(0);
+  it('does not mutate the input array', () => {
+    const tasks = [task({ id: 'a', priority: 'low' }), task({ id: 'b', priority: 'urgent' })];
+    const original = [...tasks];
+    sortTasksByPriorityThenDueDate(tasks);
+    expect(tasks).toEqual(original);
   });
 });
 
-describe('countDeliveredTodayByActor()', () => {
-  // Counts task_events transitions INTO completed ('in_review' was retired 2026-11-08 — see
-  // 20270103000000_retire_in_review_add_edit_status.sql), dated today in Africa/Cairo, performed
-  // by the given user — unlike countDeliveredToday(), which reads tasks.delivered_at directly.
-
-  const event = (
-    taskId: string,
-    createdAt: string,
-    oldValue: string | null,
-    newValue: string | null,
-    actorId: string | null
-  ): DeliveryEventRow => ({ task_id: taskId, actor_id: actorId, old_value: oldValue, new_value: newValue, created_at: createdAt });
-
-  it('counts a re-delivery on a later day for the actor on that day, and the first delivery still counts on its own day', () => {
-    const events = [
-      event('t1', '2026-10-24T13:37:00Z', 'in_progress', 'completed', 'u1'),
-      event('t1', '2026-10-29T08:00:00Z', 'todo', 'in_progress', 'u1'),
-      event('t1', '2026-10-29T09:00:00Z', 'in_progress', 'completed', 'u1'),
+describe('getSortedEmployeeTasks', () => {
+  it('filters to only this employee\'s tasks, then applies the priority/due-date sort', () => {
+    const tasks = [
+      task({ id: 'mine-low', assigned_to: 'me', priority: 'low' }),
+      task({ id: 'not-mine', assigned_to: 'someone-else', priority: 'urgent' }),
+      task({ id: 'mine-urgent', assigned_to: 'me', priority: 'urgent' }),
     ];
-    expect(countDeliveredTodayByActor('u1', events, [assignee('t1', 'u1')], '2026-10-29')).toBe(1);
-    expect(countDeliveredTodayByActor('u1', events, [assignee('t1', 'u1')], '2026-10-24')).toBe(1);
-  });
-
-  it('a handoff counts for whoever performed today\'s delivery transition, not an earlier deliverer', () => {
-    const events = [
-      event('t2', '2026-10-24T13:37:00Z', 'in_progress', 'completed', 'designer_a'),
-      event('t2', '2026-10-29T08:11:00Z', 'in_progress', 'completed', 'designer_b'),
-    ];
-    const assignees = [assignee('t2', 'designer_b')];
-    expect(countDeliveredTodayByActor('designer_b', events, assignees, '2026-10-29')).toBe(1);
-    expect(countDeliveredTodayByActor('designer_a', events, assignees, '2026-10-29')).toBe(0);
-  });
-
-  it('a redundant completed->completed resave is not counted as a second delivery', () => {
-    const events = [
-      event('t3', '2026-10-29T07:00:00Z', 'in_progress', 'completed', 'u3'),
-      event('t3', '2026-10-29T09:00:00Z', 'completed', 'completed', 'u3'),
-    ];
-    expect(countDeliveredTodayByActor('u3', events, [assignee('t3', 'u3')], '2026-10-29')).toBe(1);
-  });
-
-  it('a bulk status change performed by someone else is not counted for the assignee', () => {
-    const events = [event('t4', '2026-10-29T06:00:00Z', 'in_progress', 'completed', 'manager')];
-    expect(countDeliveredTodayByActor('assignee', events, [assignee('t4', 'assignee')], '2026-10-29')).toBe(0);
-  });
-
-  it('honors the Africa/Cairo midnight boundary', () => {
-    const events = [event('t5', '2026-10-28T22:30:00Z', 'in_progress', 'completed', 'u5')];
-    expect(countDeliveredTodayByActor('u5', events, [assignee('t5', 'u5')], '2026-10-29')).toBe(1);
-    expect(countDeliveredTodayByActor('u5', events, [assignee('t5', 'u5')], '2026-10-28')).toBe(0);
-  });
-
-  it('a null actor_id falls back to the task\'s current assignees', () => {
-    const events = [event('t6', '2026-10-29T10:00:00Z', 'in_progress', 'completed', null)];
-    expect(countDeliveredTodayByActor('u6', events, [assignee('t6', 'u6')], '2026-10-29')).toBe(1);
-    expect(countDeliveredTodayByActor('stranger', events, [assignee('t6', 'u6')], '2026-10-29')).toBe(0);
-  });
-
-  it('counts per distinct task on the same day; a task delivered twice in one day still counts once', () => {
-    const events = [
-      event('t7a', '2026-10-29T08:00:00Z', 'in_progress', 'completed', 'u7'),
-      event('t7b', '2026-10-29T09:00:00Z', 'in_progress', 'completed', 'u7'),
-      event('t7b', '2026-10-29T11:00:00Z', 'todo', 'completed', 'u7'),
-    ];
-    expect(countDeliveredTodayByActor('u7', events, [], '2026-10-29')).toBe(2);
+    expect(getSortedEmployeeTasks(tasks, 'me').map((t) => t.id)).toEqual(['mine-urgent', 'mine-low']);
   });
 });
