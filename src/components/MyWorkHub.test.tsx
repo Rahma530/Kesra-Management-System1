@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { MyWorkHub } from './MyWorkHub';
-import type { UserRecord, ClientRecord, TaskRecord, AssignmentRecord } from '../types/database';
+import type { UserRecord, ClientRecord, TaskRecord, AssignmentRecord, DailyLogRecord, ExtraNoteRecord } from '../types/database';
 
 // New test: MyWorkHub.tsx (1427 lines) had no test at all. It's the "My Work" landing screen
 // nearly every role sees first, built almost entirely around one piece of business logic: which
@@ -201,5 +201,168 @@ describe('MyWorkHub — My Tasks & Deadlines summary', () => {
     renderHub({ currentUser: user('seo_agent'), tasks });
     expect(screen.getByText('Open task')).toBeInTheDocument();
     expect(screen.queryByText('Done task')).not.toBeInTheDocument();
+  });
+});
+
+function dailyLog(overrides: Partial<DailyLogRecord> = {}): DailyLogRecord {
+  return {
+    id: 'log1',
+    user_id: 'me',
+    date: '2026-12-10',
+    summary_text: 'Worked on the onboarding flow',
+    linked_task_ids: [],
+    client_id: null,
+    created_at: NOW.toISOString(),
+    ...overrides,
+  } as DailyLogRecord;
+}
+
+function extraNote(overrides: Partial<ExtraNoteRecord> = {}): ExtraNoteRecord {
+  return {
+    id: 'note1',
+    user_id: 'me',
+    date: '2026-12-10',
+    note_text: 'Helped onboard a new teammate',
+    category: 'initiative',
+    ...overrides,
+  } as ExtraNoteRecord;
+}
+
+describe('MyWorkHub — Daily Log form', () => {
+  it('opens the create form when "Log Today\'s Activity" is clicked', () => {
+    renderHub({ currentUser: user('seo_agent') });
+    expect(screen.queryByPlaceholderText("What did you work on today?")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Log Today's Activity"));
+    expect(screen.getByPlaceholderText("What did you work on today?")).toBeInTheDocument();
+  });
+
+  it('disables Save Log until a non-whitespace summary is entered', () => {
+    renderHub({ currentUser: user('seo_agent') });
+    fireEvent.click(screen.getByText("Log Today's Activity"));
+    const saveButton = screen.getByText('Save Log');
+    expect(saveButton).toBeDisabled();
+    fireEvent.change(screen.getByPlaceholderText("What did you work on today?"), { target: { value: '   ' } });
+    expect(saveButton).toBeDisabled();
+    fireEvent.change(screen.getByPlaceholderText("What did you work on today?"), { target: { value: 'Did real work' } });
+    expect(saveButton).not.toBeDisabled();
+  });
+
+  it('submits one daily log with client_id null when no client is selected', async () => {
+    const onCreateDailyLog = vi.fn().mockResolvedValue('new-log-id');
+    renderHub({ currentUser: user('seo_agent'), onCreateDailyLog });
+    fireEvent.click(screen.getByText("Log Today's Activity"));
+    fireEvent.change(screen.getByPlaceholderText("What did you work on today?"), { target: { value: '  Fixed the thing  ' } });
+    fireEvent.click(screen.getByText('Save Log'));
+    await vi.waitFor(() =>
+      expect(onCreateDailyLog).toHaveBeenCalledWith(
+        expect.objectContaining({ user_id: 'me', summary_text: 'Fixed the thing', client_id: null })
+      )
+    );
+  });
+
+  it('closes the form and clears the summary when Cancel is clicked', () => {
+    renderHub({ currentUser: user('seo_agent') });
+    fireEvent.click(screen.getByText("Log Today's Activity"));
+    fireEvent.change(screen.getByPlaceholderText("What did you work on today?"), { target: { value: 'Draft text' } });
+    fireEvent.click(screen.getByText('Cancel'));
+    expect(screen.queryByPlaceholderText("What did you work on today?")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Log Today's Activity"));
+    expect(screen.getByPlaceholderText("What did you work on today?")).toHaveValue('');
+  });
+
+  it('prompts to pick a date range before showing any logs, then lists logs within the selected range', () => {
+    const logs = [dailyLog({ id: 'l1', date: '2026-12-10', summary_text: 'In range' })];
+    renderHub({ currentUser: user('seo_agent'), dailyLogs: logs });
+    expect(screen.getByText('Select a date or date range above to view your daily logs.')).toBeInTheDocument();
+    fireEvent.click(screen.getAllByText('Select Date / Range')[0]);
+    expect(screen.getByText('In range')).toBeInTheDocument();
+  });
+
+  it('shows edit/delete controls on a recent own log, and deletes it after confirming', () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const onDeleteDailyLog = vi.fn().mockResolvedValue(undefined);
+    const logs = [dailyLog({ id: 'l1', created_at: NOW.toISOString() })];
+    renderHub({ currentUser: user('seo_agent'), dailyLogs: logs, onDeleteDailyLog });
+    fireEvent.click(screen.getAllByText('Select Date / Range')[0]);
+    fireEvent.click(screen.getByTitle('Delete this log'));
+    expect(window.confirm).toHaveBeenCalled();
+    expect(onDeleteDailyLog).toHaveBeenCalledWith('l1');
+  });
+
+  it('does not delete when the confirm dialog is declined', () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const onDeleteDailyLog = vi.fn();
+    const logs = [dailyLog({ id: 'l1', created_at: NOW.toISOString() })];
+    renderHub({ currentUser: user('seo_agent'), dailyLogs: logs, onDeleteDailyLog });
+    fireEvent.click(screen.getAllByText('Select Date / Range')[0]);
+    fireEvent.click(screen.getByTitle('Delete this log'));
+    expect(onDeleteDailyLog).not.toHaveBeenCalled();
+  });
+
+  it('hides edit/delete controls once the log is past the edit window', () => {
+    const oldDate = new Date(NOW.getTime() - 8 * 24 * 60 * 60 * 1000).toISOString(); // 8 days ago
+    const logs = [dailyLog({ id: 'l1', created_at: oldDate })];
+    renderHub({ currentUser: user('seo_agent'), dailyLogs: logs });
+    fireEvent.click(screen.getAllByText('Select Date / Range')[0]);
+    expect(screen.queryByTitle('Edit this log')).not.toBeInTheDocument();
+    expect(screen.queryByTitle('Delete this log')).not.toBeInTheDocument();
+  });
+});
+
+describe('MyWorkHub — Extra Effort form and notes', () => {
+  it('opens the Log Extra Effort form and submits with category "initiative"', async () => {
+    const onCreateExtraNote = vi.fn().mockResolvedValue(undefined);
+    renderHub({ currentUser: user('seo_agent'), onCreateExtraNote });
+    fireEvent.click(screen.getByRole('button', { name: 'Log Extra Effort' }));
+    fireEvent.change(
+      screen.getByPlaceholderText('Describe the initiative or effort beyond your normal scope...'),
+      { target: { value: '  Covered a teammate shift  ' } }
+    );
+    fireEvent.click(screen.getByText('Save'));
+    await vi.waitFor(() =>
+      expect(onCreateExtraNote).toHaveBeenCalledWith(
+        expect.objectContaining({ user_id: 'me', note_text: 'Covered a teammate shift', category: 'initiative' })
+      )
+    );
+  });
+
+  it('lists extra-effort notes once a date range is selected', () => {
+    const notes = [extraNote({ id: 'n1', note_text: 'Picked up an extra client' })];
+    renderHub({ currentUser: user('seo_agent'), extraNotes: notes });
+    expect(screen.getByText('Select a date or date range above to view your Extra Effort notes.')).toBeInTheDocument();
+    fireEvent.click(screen.getAllByText('Select Date / Range')[0]);
+    expect(screen.getByText('Picked up an extra client')).toBeInTheDocument();
+  });
+
+  it('edits an extra-effort note and saves the trimmed text', async () => {
+    const onUpdateExtraNote = vi.fn().mockResolvedValue(undefined);
+    const notes = [extraNote({ id: 'n1', note_text: 'Original text' })];
+    renderHub({ currentUser: user('seo_agent'), extraNotes: notes, onUpdateExtraNote });
+    fireEvent.click(screen.getAllByText('Select Date / Range')[0]);
+    fireEvent.click(screen.getByTitle('Edit this note'));
+    const textarea = screen.getByDisplayValue('Original text');
+    fireEvent.change(textarea, { target: { value: '  Updated text  ' } });
+    fireEvent.click(screen.getByText('Save'));
+    await vi.waitFor(() =>
+      expect(onUpdateExtraNote).toHaveBeenCalledWith('n1', expect.objectContaining({ note_text: 'Updated text' }))
+    );
+  });
+
+  it('deletes an extra-effort note after confirming', () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const onDeleteExtraNote = vi.fn().mockResolvedValue(undefined);
+    const notes = [extraNote({ id: 'n1' })];
+    renderHub({ currentUser: user('seo_agent'), extraNotes: notes, onDeleteExtraNote });
+    fireEvent.click(screen.getAllByText('Select Date / Range')[0]);
+    fireEvent.click(screen.getByTitle('Delete this note'));
+    expect(onDeleteExtraNote).toHaveBeenCalledWith('n1');
+  });
+
+  it('does not show edit/delete controls on notes when the handlers are not provided', () => {
+    const notes = [extraNote({ id: 'n1' })];
+    renderHub({ currentUser: user('seo_agent'), extraNotes: notes });
+    fireEvent.click(screen.getAllByText('Select Date / Range')[0]);
+    expect(screen.queryByTitle('Edit this note')).not.toBeInTheDocument();
+    expect(screen.queryByTitle('Delete this note')).not.toBeInTheDocument();
   });
 });
