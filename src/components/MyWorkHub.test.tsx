@@ -5,6 +5,18 @@ import { render, screen, fireEvent } from '@testing-library/react';
 import { MyWorkHub } from './MyWorkHub';
 import type { UserRecord, ClientRecord, TaskRecord, AssignmentRecord, DailyLogRecord, ExtraNoteRecord } from '../types/database';
 
+// EmployeePerformancePage is a large, separately-built page in its own right (deserves its own
+// dedicated test file later) — mocked here so the My Performance button test only checks what
+// MyWorkHub itself is responsible for: opening it with the right employee.
+vi.mock('./EmployeePerformancePage', () => ({
+  EmployeePerformancePage: (props: { employee: UserRecord; onClose: () => void }) => (
+    <div data-testid="performance-page">
+      Performance for {props.employee.name}
+      <button onClick={props.onClose}>Close performance</button>
+    </div>
+  ),
+}));
+
 // New test: MyWorkHub.tsx (1427 lines) had no test at all. It's the "My Work" landing screen
 // nearly every role sees first, built almost entirely around one piece of business logic: which
 // clients/tasks a given role's "myClients"/task-summary computation shows them. Given the file's
@@ -364,5 +376,61 @@ describe('MyWorkHub — Extra Effort form and notes', () => {
     fireEvent.click(screen.getAllByText('Select Date / Range')[0]);
     expect(screen.queryByTitle('Edit this note')).not.toBeInTheDocument();
     expect(screen.queryByTitle('Delete this note')).not.toBeInTheDocument();
+  });
+});
+
+describe('MyWorkHub — Hard Delete (task permanent delete)', () => {
+  it('never shows the delete-task button for a role other than executive/head_of_technical, even with the handler wired', () => {
+    const tasks = [task({ id: 't1', assigned_to: 'me', status: 'todo' })];
+    renderHub({ currentUser: user('seo_agent'), tasks, onHardDeleteTasks: vi.fn() });
+    expect(screen.queryByTitle('Delete Task')).not.toBeInTheDocument();
+  });
+
+  it('never shows the delete-task button for executive when the handler is not passed', () => {
+    const tasks = [task({ id: 't1', assigned_to: 'me', status: 'todo' })];
+    renderHub({ currentUser: user('executive'), tasks });
+    expect(screen.queryByTitle('Delete Task')).not.toBeInTheDocument();
+  });
+
+  it('shows the delete-task button for executive with the handler wired, and opens the confirm modal naming the task', () => {
+    const tasks = [task({ id: 't1', assigned_to: 'me', status: 'todo', title: 'Fix the footer' })];
+    renderHub({ currentUser: user('executive'), tasks, onHardDeleteTasks: vi.fn() });
+    fireEvent.click(screen.getByTitle('Delete Task'));
+    expect(screen.getByText('Delete task permanently?')).toBeInTheDocument();
+    expect(screen.getByText('Fix the footer', { selector: 'p' })).toBeInTheDocument();
+  });
+
+  it('keeps the confirm button disabled until the literal word DELETE is typed, then calls onHardDeleteTasks', async () => {
+    const onHardDeleteTasks = vi.fn().mockResolvedValue(undefined);
+    const tasks = [task({ id: 't1', assigned_to: 'me', status: 'todo' })];
+    renderHub({ currentUser: user('head_of_technical'), tasks, onHardDeleteTasks });
+    fireEvent.click(screen.getByTitle('Delete Task'));
+    const confirmButton = screen.getByText('Delete Permanently');
+    expect(confirmButton).toBeDisabled();
+    fireEvent.change(screen.getByPlaceholderText('DELETE'), { target: { value: 'DELETE' } });
+    expect(confirmButton).not.toBeDisabled();
+    fireEvent.click(confirmButton);
+    await vi.waitFor(() => expect(onHardDeleteTasks).toHaveBeenCalledWith(['t1']));
+  });
+
+  it('closes the confirm modal without deleting when Cancel is clicked', () => {
+    const onHardDeleteTasks = vi.fn();
+    const tasks = [task({ id: 't1', assigned_to: 'me', status: 'todo' })];
+    renderHub({ currentUser: user('executive'), tasks, onHardDeleteTasks });
+    fireEvent.click(screen.getByTitle('Delete Task'));
+    fireEvent.click(screen.getByText('Cancel'));
+    expect(screen.queryByText('Delete task permanently?')).not.toBeInTheDocument();
+    expect(onHardDeleteTasks).not.toHaveBeenCalled();
+  });
+});
+
+describe('MyWorkHub — My Performance', () => {
+  it('opens the performance page for the current user when "My Performance" is clicked, and closes it', () => {
+    renderHub({ currentUser: user('seo_agent') });
+    expect(screen.queryByTestId('performance-page')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('My Performance'));
+    expect(screen.getByTestId('performance-page')).toHaveTextContent('Performance for Sara Ahmed');
+    fireEvent.click(screen.getByText('Close performance'));
+    expect(screen.queryByTestId('performance-page')).not.toBeInTheDocument();
   });
 });
