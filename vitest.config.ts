@@ -16,10 +16,17 @@ export default defineConfig({
   resolve: {
     alias: {
       '@': path.resolve(__dirname, '.'),
+      // Edge Functions import the Supabase client via a Deno npm: specifier, which Node/Vite
+      // doesn't understand. This redirects it to the identical package already in
+      // package.json's own dependencies, so those modules can be imported for unit testing — the
+      // deployed Deno code is unaffected (Deno resolves the npm: specifier itself; this alias is
+      // read only by Vite/Vitest's own resolver).
+      'npm:@supabase/supabase-js@2.114.0': '@supabase/supabase-js',
     },
   },
   test: {
     environment: 'node',
+    setupFiles: ['./vitest.setup.ts'],
     include: ['src/**/*.test.ts', 'supabase/functions/**/*.test.ts'],
     coverage: {
       provider: 'v8',
