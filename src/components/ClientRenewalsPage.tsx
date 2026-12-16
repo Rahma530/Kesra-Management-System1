@@ -360,6 +360,26 @@ interface ClientRenewalsPageProps {
       contractId: string | null;
     }
   ) => Promise<void>;
+  // Edit/Delete for a recorded Percentage agreement (owner's 2026-12-16 follow-up request) — same
+  // role scope as recording one (executive/head_of_technical/am_team_lead, or the client's own
+  // am_agent; see 20270261000000_client_percentage_agreements_edit_delete.sql). A new screenshot
+  // is optional on edit — omitting it keeps the existing proof unchanged.
+  onUpdatePercentageAgreement: (
+    eventId: string,
+    input: {
+      targetValue: number;
+      agreementStartDate: string;
+      agreementEndDate: string | null;
+      durationMonths: number | null;
+      calculationMode: 'percentage' | 'fixed_amount';
+      percentageRate: number | null;
+      commissionAmount: number | null;
+      paymentChannel: RenewalPaymentChannel;
+      transferScreenshot?: File | null;
+      contractId: string | null;
+    }
+  ) => Promise<void>;
+  onDeletePercentageAgreement: (eventId: string) => Promise<void>;
   // Clears am_renewal_registered_by only — does not delete the client. See the migration's header
   // comment for why a New Client "Undo" can't safely mean deleting the whole client record.
   onUndoClientRenewalRegistration: (clientId: string) => Promise<void>;
@@ -471,6 +491,8 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   onUpdateUpsellEvent,
   onDeleteUpsellEvent,
   onRecordPercentageAgreement,
+  onUpdatePercentageAgreement,
+  onDeletePercentageAgreement,
   onUndoClientRenewalRegistration,
   onOpenNewClientEvent,
   onUpdateRenewalEvent,
@@ -548,6 +570,12 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   const [installmentClientId, setInstallmentClientId] = useState<string | null>(null);
   const [upsellClientId, setUpsellClientId] = useState<string | null>(null);
   const [percentageClientId, setPercentageClientId] = useState<string | null>(null);
+  // Edit for a Percentage agreement (owner's 2026-12-16 follow-up) opens the SAME recording
+  // popover, pre-filled — its form has too many fields (target, period, calc mode, channel,
+  // contract) for a cramped inline table-row edit like Upsell's simpler 2-field one.
+  const [editingPercentageAgreement, setEditingPercentageAgreement] = useState<ClientPercentageAgreementRecord | null>(null);
+  const [percentageAgreementBusyId, setPercentageAgreementBusyId] = useState<string | null>(null);
+  const [percentageAgreementRowError, setPercentageAgreementRowError] = useState<{ id: string; message: string } | null>(null);
   const [historyClientId, setHistoryClientId] = useState<string | null>(null);
   // Owner's 2026-12-03 request: a NEW, separate view opened by clicking the client's name —
   // every past renewal (merged from both client_renewal_events and client_renewal_payments) with
@@ -885,6 +913,19 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
       setUpsellRowError({ id: event.id, message: getErrorMessage(err, 'Could not delete this Upsell.') });
     } finally {
       setUpsellBusyId(null);
+    }
+  };
+
+  const deletePercentageAgreement = async (event: ClientPercentageAgreementRecord, clientName: string) => {
+    if (!window.confirm(`Delete this Percentage agreement (${event.commission_amount.toLocaleString()}) for "${clientName}"? This cannot be undone.`)) return;
+    setPercentageAgreementBusyId(event.id);
+    setPercentageAgreementRowError(null);
+    try {
+      await onDeletePercentageAgreement(event.id);
+    } catch (err) {
+      setPercentageAgreementRowError({ id: event.id, message: getErrorMessage(err, 'Could not delete this Percentage agreement.') });
+    } finally {
+      setPercentageAgreementBusyId(null);
     }
   };
 
@@ -2449,9 +2490,8 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
         </div>
       )}
 
-      {/* Percentage tab (2026-12-16) — read-only list for now; Edit/Delete can follow the same
-          pattern Upsell already has (saveUpsellEdit/deleteUpsellEvent) if/when the owner asks for
-          it, same as this tab's own recording popover below. */}
+      {/* Percentage tab (2026-12-16). Edit opens the same recording popover, pre-filled — its form
+          has too many fields for a cramped inline table-row edit like Upsell's simpler one. */}
       {activeSubTab === 'percentage' && (
         <div className="hidden md:block rounded-2xl border border-stone-800/60 bg-stone-900/60 shadow-lg overflow-x-auto">
           <table className="w-full text-sm">
@@ -2466,6 +2506,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                 <th className="p-3.5">Paid To</th>
                 <th className="p-3.5">Proof</th>
                 <th className="p-3.5">Recorded By</th>
+                <th className="p-3.5">Actions</th>
               </tr>
             </thead>
             <tbody>
@@ -2476,6 +2517,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                   event.calculation_mode === 'percentage'
                     ? `${event.percentage_rate}%`
                     : 'Fixed amount';
+                const rowError = percentageAgreementRowError?.id === event.id ? percentageAgreementRowError.message : null;
                 return (
                   <tr key={event.id} className="border-b border-stone-800/40 hover:bg-stone-800/20 transition-colors">
                     <td className="p-3.5 font-bold text-stone-200">
@@ -2517,12 +2559,34 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                       </button>
                     </td>
                     <td className="p-3.5 text-stone-300 text-xs">{recordedByUser?.name || event.recorded_by}</td>
+                    <td className="p-3.5">
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          onClick={(e) => {
+                            const rect = e.currentTarget.getBoundingClientRect();
+                            setPopoverAnchor({ x: rect.left, y: rect.bottom + 6 });
+                            setEditingPercentageAgreement(event);
+                          }}
+                          className="px-2 py-1 rounded-lg text-xs text-stone-300 bg-stone-800/60 hover:bg-stone-700/60"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          disabled={percentageAgreementBusyId === event.id}
+                          onClick={() => deletePercentageAgreement(event, client?.name || event.client_id)}
+                          className="px-2 py-1 rounded-lg text-xs text-rose-300 bg-rose-950/40 hover:bg-rose-900/50 disabled:opacity-30"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                      {rowError && <p className="text-[11px] text-rose-400 mt-1">{rowError}</p>}
+                    </td>
                   </tr>
                 );
               })}
               {amRenewalPercentageAgreements.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="p-6 text-center text-stone-500 text-xs">
+                  <td colSpan={10} className="p-6 text-center text-stone-500 text-xs">
                     No Percentage agreements recorded yet.
                   </td>
                 </tr>
@@ -2538,6 +2602,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
             const client = clients.find((c) => c.id === event.client_id);
             const recordedByUser = users.find((u) => u.id === event.recorded_by);
             const calcLabel = event.calculation_mode === 'percentage' ? `${event.percentage_rate}%` : 'Fixed amount';
+            const rowError = percentageAgreementRowError?.id === event.id ? percentageAgreementRowError.message : null;
             return (
               <div key={event.id} className="rounded-xl border border-stone-800/60 bg-stone-900/60 p-3.5">
                 <div className="flex items-center justify-between">
@@ -2550,6 +2615,25 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                 <div className="mt-1 text-xs text-stone-400">
                   {PAYMENT_CHANNEL_LABELS[event.payment_channel]} · Recorded by {recordedByUser?.name || event.recorded_by}
                 </div>
+                <div className="mt-2 flex items-center gap-1.5">
+                  <button
+                    onClick={() => {
+                      setPopoverAnchor(defaultPopoverAnchor());
+                      setEditingPercentageAgreement(event);
+                    }}
+                    className="px-2 py-1 rounded-lg text-xs text-stone-300 bg-stone-800/60 hover:bg-stone-700/60"
+                  >
+                    Edit
+                  </button>
+                  <button
+                    disabled={percentageAgreementBusyId === event.id}
+                    onClick={() => deletePercentageAgreement(event, client?.name || event.client_id)}
+                    className="px-2 py-1 rounded-lg text-xs text-rose-300 bg-rose-950/40 hover:bg-rose-900/50 disabled:opacity-30"
+                  >
+                    Delete
+                  </button>
+                </div>
+                {rowError && <p className="text-[11px] text-rose-400 mt-1">{rowError}</p>}
               </div>
             );
           })}
@@ -2912,6 +2996,31 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
           onSubmit={async (input) => {
             await onRecordPercentageAgreement(percentageClient.id, input);
             setPercentageClientId(null);
+          }}
+        />
+      )}
+
+      {editingPercentageAgreement && (
+        <PercentageAgreementPopover
+          client={
+            clients.find((c) => c.id === editingPercentageAgreement.client_id) ||
+            ({ id: editingPercentageAgreement.client_id, name: editingPercentageAgreement.client_id } as ClientRecord)
+          }
+          latestContract={(() => {
+            const matches = clientContracts.filter((c) => c.client_id === editingPercentageAgreement.client_id);
+            if (matches.length === 0) return null;
+            return matches.reduce((latest, c) => (c.uploaded_at > latest.uploaded_at ? c : latest), matches[0]);
+          })()}
+          anchor={popoverAnchor}
+          existingAgreement={editingPercentageAgreement}
+          onClose={() => setEditingPercentageAgreement(null)}
+          onSubmit={async () => {
+            // Unused in edit mode (onUpdate below handles submission instead) — present only to
+            // satisfy the shared prop type.
+          }}
+          onUpdate={async (eventId, input) => {
+            await onUpdatePercentageAgreement(eventId, input);
+            setEditingPercentageAgreement(null);
           }}
         />
       )}
@@ -4675,6 +4784,10 @@ const PercentageAgreementPopover: React.FC<{
   latestContract: ClientContractRecord | null;
   anchor: { x: number; y: number };
   onClose: () => void;
+  // Present only when editing an existing agreement (owner's 2026-12-16 follow-up) — pre-fills
+  // every field, makes the screenshot optional (a new upload replaces the existing proof; leaving
+  // it empty keeps it unchanged), and routes submission to onUpdate instead of onSubmit.
+  existingAgreement?: ClientPercentageAgreementRecord | null;
   onSubmit: (input: {
     targetValue: number;
     agreementStartDate: string;
@@ -4687,16 +4800,36 @@ const PercentageAgreementPopover: React.FC<{
     transferScreenshot: File;
     contractId: string | null;
   }) => Promise<void>;
-}> = ({ client, latestContract, anchor, onClose, onSubmit }) => {
-  const [targetValue, setTargetValue] = useState('');
-  const [startDate, setStartDate] = useState(new Date().toISOString().slice(0, 10));
-  const [periodEntryMode, setPeriodEntryMode] = useState<'dates' | 'duration'>('duration');
-  const [endDate, setEndDate] = useState('');
-  const [durationMonths, setDurationMonths] = useState('1');
-  const [calculationMode, setCalculationMode] = useState<'percentage' | 'fixed_amount'>('percentage');
-  const [percentageRate, setPercentageRate] = useState('');
-  const [fixedAmount, setFixedAmount] = useState('');
-  const [paymentChannel, setPaymentChannel] = useState<RenewalPaymentChannel>('mahdy');
+  onUpdate?: (
+    eventId: string,
+    input: {
+      targetValue: number;
+      agreementStartDate: string;
+      agreementEndDate: string | null;
+      durationMonths: number | null;
+      calculationMode: 'percentage' | 'fixed_amount';
+      percentageRate: number | null;
+      commissionAmount: number | null;
+      paymentChannel: RenewalPaymentChannel;
+      transferScreenshot?: File | null;
+      contractId: string | null;
+    }
+  ) => Promise<void>;
+}> = ({ client, latestContract, anchor, onClose, existingAgreement, onSubmit, onUpdate }) => {
+  const isEditing = !!existingAgreement;
+  const [targetValue, setTargetValue] = useState(existingAgreement ? String(existingAgreement.target_value) : '');
+  const [startDate, setStartDate] = useState(existingAgreement?.agreement_start_date ?? new Date().toISOString().slice(0, 10));
+  const [periodEntryMode, setPeriodEntryMode] = useState<'dates' | 'duration'>(
+    existingAgreement?.duration_months ? 'duration' : existingAgreement ? 'dates' : 'duration'
+  );
+  const [endDate, setEndDate] = useState(existingAgreement?.agreement_end_date ?? '');
+  const [durationMonths, setDurationMonths] = useState(existingAgreement?.duration_months ? String(existingAgreement.duration_months) : '1');
+  const [calculationMode, setCalculationMode] = useState<'percentage' | 'fixed_amount'>(existingAgreement?.calculation_mode ?? 'percentage');
+  const [percentageRate, setPercentageRate] = useState(existingAgreement?.percentage_rate ? String(existingAgreement.percentage_rate) : '');
+  const [fixedAmount, setFixedAmount] = useState(
+    existingAgreement && existingAgreement.calculation_mode === 'fixed_amount' ? String(existingAgreement.commission_amount) : ''
+  );
+  const [paymentChannel, setPaymentChannel] = useState<RenewalPaymentChannel>(existingAgreement?.payment_channel ?? 'mahdy');
   const [screenshot, setScreenshot] = useState<File | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
@@ -4763,14 +4896,16 @@ const PercentageAgreementPopover: React.FC<{
       setError('Enter a positive commission amount.');
       return;
     }
-    if (!screenshot) {
+    // Screenshot is required when recording new, optional when editing (omitting it keeps the
+    // existing proof unchanged — see onUpdate's own comment).
+    if (!isEditing && !screenshot) {
       setError('Upload the transfer proof screenshot.');
       return;
     }
     setError('');
     setIsSaving(true);
     try {
-      await onSubmit({
+      const sharedInput = {
         targetValue: targetValueNum,
         agreementStartDate: startDate,
         agreementEndDate: periodEntryMode === 'dates' ? endDate : null,
@@ -4779,9 +4914,13 @@ const PercentageAgreementPopover: React.FC<{
         percentageRate: calculationMode === 'percentage' ? percentageRateNum : null,
         commissionAmount: calculationMode === 'fixed_amount' ? fixedAmountNum : null,
         paymentChannel,
-        transferScreenshot: screenshot,
-        contractId: latestContract?.id ?? null,
-      });
+        contractId: latestContract?.id ?? existingAgreement?.contract_id ?? null,
+      };
+      if (isEditing && existingAgreement && onUpdate) {
+        await onUpdate(existingAgreement.id, { ...sharedInput, transferScreenshot: screenshot });
+      } else {
+        await onSubmit({ ...sharedInput, transferScreenshot: screenshot as File });
+      }
     } catch (err) {
       setError(getErrorMessage(err, 'Something went wrong while recording this Percentage agreement.'));
     } finally {
@@ -4790,7 +4929,7 @@ const PercentageAgreementPopover: React.FC<{
   };
 
   return (
-    <AnchoredPopover anchor={anchor} width={380} title={`Percentage Agreement — ${client.name}`} onClose={onClose}>
+    <AnchoredPopover anchor={anchor} width={380} title={`${isEditing ? 'Edit Percentage Agreement' : 'Percentage Agreement'} — ${client.name}`} onClose={onClose}>
       <p className="text-[11px] text-amber-400/90 bg-amber-950/20 border border-amber-900/40 rounded-lg px-2.5 py-1.5">
         Record this only once the target has actually been hit and the client has paid the
         commission — recording it here IS the confirmation, same as a Renewal Payment.
@@ -4912,7 +5051,7 @@ const PercentageAgreementPopover: React.FC<{
       </label>
 
       <label className="block text-xs text-stone-400">
-        Transfer Screenshot (required)
+        Transfer Screenshot {isEditing ? '(leave empty to keep the existing proof)' : '(required)'}
         <input
           type="file"
           accept="image/*"
@@ -4935,7 +5074,7 @@ const PercentageAgreementPopover: React.FC<{
           disabled={isSaving}
           className="px-3 py-1.5 rounded-lg text-xs font-bold text-white bg-purple-700 hover:bg-purple-600 disabled:opacity-50"
         >
-          {isSaving ? '...' : 'Record Agreement'}
+          {isSaving ? '...' : isEditing ? 'Save Changes' : 'Record Agreement'}
         </button>
       </div>
     </AnchoredPopover>

@@ -9085,6 +9085,123 @@ export default function App() {
     showNotification('Percentage agreement recorded — credited to Team Performance/Achievements.');
   };
 
+  // Owner's 2026-12-16 follow-up: Edit/Delete for a recorded Percentage agreement. A new
+  // screenshot is optional (undefined/null keeps the existing proof) — only uploaded and swapped
+  // in when the AM actually picked a replacement file. The old path is cleaned up from storage
+  // only after the RPC confirms the row was updated with the new one.
+  const handleUpdateClientPercentageAgreement = async (
+    eventId: string,
+    input: {
+      targetValue: number;
+      agreementStartDate: string;
+      agreementEndDate: string | null;
+      durationMonths: number | null;
+      calculationMode: 'percentage' | 'fixed_amount';
+      percentageRate: number | null;
+      commissionAmount: number | null;
+      paymentChannel: RenewalPaymentChannel;
+      transferScreenshot?: File | null;
+      contractId: string | null;
+    }
+  ) => {
+    if (!supabaseActive) {
+      showNotification('Editing a Percentage agreement requires a connected Supabase backend.', 'info');
+      return;
+    }
+
+    let newScreenshotPath: string | null = null;
+    if (input.transferScreenshot) {
+      const existing = clientPercentageAgreements.find((e) => e.id === eventId);
+      newScreenshotPath = buildClientPercentageAgreementStoragePath(
+        existing?.client_id || 'unknown',
+        eventId,
+        input.transferScreenshot.name
+      );
+      const { error: uploadError } = await withResultRetry(() =>
+        supabase.storage
+          .from('client-percentage-agreements')
+          .upload(newScreenshotPath as string, input.transferScreenshot as File, { contentType: (input.transferScreenshot as File).type })
+      );
+      if (uploadError) {
+        console.error('Supabase percentage-agreement edit screenshot upload error:', uploadError);
+        throw uploadError;
+      }
+    }
+
+    const { data: rpcResult, error: rpcError } = await supabase.rpc('update_client_percentage_agreement', {
+      p_event_id: eventId,
+      p_target_value: input.targetValue,
+      p_agreement_start_date: input.agreementStartDate,
+      p_agreement_end_date: input.agreementEndDate,
+      p_duration_months: input.durationMonths,
+      p_calculation_mode: input.calculationMode,
+      p_percentage_rate: input.percentageRate,
+      p_commission_amount: input.commissionAmount,
+      p_payment_channel: input.paymentChannel,
+      p_transfer_screenshot_path: newScreenshotPath,
+      p_contract_id: input.contractId,
+    });
+    if (rpcError) {
+      console.error('update_client_percentage_agreement error:', rpcError);
+      if (newScreenshotPath) {
+        await supabase.storage.from('client-percentage-agreements').remove([newScreenshotPath]);
+      }
+      throw rpcError;
+    }
+
+    const result = (rpcResult as {
+      event_id: string;
+      commission_amount: number;
+      agreement_end_date: string;
+      old_transfer_screenshot_path: string | null;
+    } | null) ?? null;
+
+    if (result?.old_transfer_screenshot_path) {
+      await supabase.storage.from('client-percentage-agreements').remove([result.old_transfer_screenshot_path]);
+    }
+
+    setClientPercentageAgreements((prev) =>
+      prev.map((e) =>
+        e.id === eventId
+          ? {
+              ...e,
+              target_value: input.targetValue,
+              agreement_start_date: input.agreementStartDate,
+              agreement_end_date: result?.agreement_end_date || e.agreement_end_date,
+              duration_months: input.durationMonths,
+              calculation_mode: input.calculationMode,
+              percentage_rate: input.calculationMode === 'percentage' ? input.percentageRate : null,
+              commission_amount: result?.commission_amount ?? e.commission_amount,
+              payment_channel: input.paymentChannel,
+              transfer_screenshot_path: newScreenshotPath || e.transfer_screenshot_path,
+              contract_id: input.contractId,
+            }
+          : e
+      )
+    );
+    showNotification('Percentage agreement updated.');
+  };
+
+  const handleDeleteClientPercentageAgreement = async (eventId: string) => {
+    if (!supabaseActive) {
+      showNotification('Deleting a Percentage agreement requires a connected Supabase backend.', 'info');
+      return;
+    }
+    const { data: rpcResult, error: rpcError } = await supabase.rpc('delete_client_percentage_agreement', {
+      p_event_id: eventId,
+    });
+    if (rpcError) {
+      console.error('delete_client_percentage_agreement error:', rpcError);
+      throw rpcError;
+    }
+    const result = (rpcResult as { client_id: string; transfer_screenshot_path: string } | null) ?? null;
+    if (result?.transfer_screenshot_path) {
+      await supabase.storage.from('client-percentage-agreements').remove([result.transfer_screenshot_path]);
+    }
+    setClientPercentageAgreements((prev) => prev.filter((e) => e.id !== eventId));
+    showNotification('Percentage agreement deleted.');
+  };
+
   // Owner's 2026-12-05 request: edit/undo an Upsell, open to anyone who can see this page (no
   // ownership check — see 20270232000000_upsell_edit_delete_and_new_client_undo.sql for why).
   // Owner's 2026-12-05 decision (the decisive one): an Upsell edit NEVER touches the client's
@@ -11097,6 +11214,8 @@ export default function App() {
                   onUpdateUpsellEvent={handleUpdateClientUpsellEvent}
                   onDeleteUpsellEvent={handleDeleteClientUpsellEvent}
                   onRecordPercentageAgreement={handleRecordPercentageAgreement}
+                  onUpdatePercentageAgreement={handleUpdateClientPercentageAgreement}
+                  onDeletePercentageAgreement={handleDeleteClientPercentageAgreement}
                   onUndoClientRenewalRegistration={handleUndoClientRenewalRegistration}
                   onUpdateRenewalEvent={handleUpdateClientRenewalEvent}
                   onDeleteRenewalEvent={handleDeleteClientRenewalEvent}
