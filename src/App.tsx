@@ -4532,6 +4532,11 @@ export default function App() {
 
       const recentWindowStart = isoDateDaysAgo(RECENT_DATA_WINDOW_DAYS);
       let activeTaskIds: string[] = [];
+      // Every task id loadData() actually fetched in the windowed tasks batch below (open + closed
+      // both — unlike activeTaskIds above, which excludes closed tasks). Used to scope the
+      // task_assignees/task_platform_links fetches right after it to just these tasks instead of
+      // the whole table (2026-12-16 CPU-load incident fix — see that batch's own comment).
+      let loadedTaskIds: string[] = [];
 
       // Batch 1 — clients + the two per-client history reads, and briefs + their two side tables.
       await Promise.all([
@@ -4805,21 +4810,40 @@ export default function App() {
         activeTaskIds = (taskData || [])
           .filter((t) => t.status !== 'completed' && t.status !== 'closed')
           .map((t) => t.id);
+        loadedTaskIds = (taskData || []).map((t) => t.id);
         loadedTaskThreadIdsRef.current = new Set(activeTaskIds);
       });
 
-      // Batch 4b — tasks' independent sibling tables (no shared compute pressure concern; small,
-      // cheap lookups), run together after tasks has already completed on its own.
+      // Batch 4b — tasks' independent sibling tables.
+      //
+      // 2026-12-16 CPU-load incident fix: these were previously fetched via fetchTaskAssignees()/
+      // fetchTaskPlatformLinks() — an UNBOUNDED full-table scan (paginated, but no WHERE clause at
+      // all), despite the comment that used to be here calling them "small, cheap lookups". Live
+      // pg_stat_statements on production proved otherwise: these two queries alone averaged ~8.0s
+      // and ~5.9s per call respectively and together accounted for ~29% of all DB time that day —
+      // bigger than the windowed `tasks` fetch itself (PR from 2026-12-15) and bigger than every
+      // other query on the page. The 2026-12-15 tasks window never got extended to these two
+      // "independent sibling" tables, so every login was still paying for every assignee/platform
+      // row ever created, unbounded, regardless of the tasks window.
+      //
+      // Fixed by scoping both to loadedTaskIds (every task id the windowed tasks batch above just
+      // fetched — open + closed) via the already-existing `.in('task_id', ...)` helpers
+      // (fetchTaskAssigneesForTasks/fetchTaskPlatformLinksForTasks — previously only used for
+      // small known-task-set refreshes elsewhere, e.g. handleCreateTask's post-save refresh).
+      // A task outside the window (older/other people's, not yet opened via the board's date-range
+      // control) correctly has no assignee/platform-link rows loaded yet either — exactly matching
+      // the same on-demand-backfill posture `tasks` itself already uses for everything outside its
+      // own window.
       await Promise.all([
         // Multi-assignee membership is independent from tasks.assigned_to. The latter remains a
         // compatibility mirror only; Create/Edit Task reads this table as the source of truth.
         runTask('task assignees', async () => {
-          if (!shouldLoadTasksModule) {
+          if (!shouldLoadTasksModule || loadedTaskIds.length === 0) {
             setTaskAssignees([]);
             return;
           }
           try {
-            setTaskAssignees(await fetchTaskAssignees());
+            setTaskAssignees(await fetchTaskAssigneesForTasks(loadedTaskIds));
           } catch (taskAssigneeError) {
             console.error('Failed to load task assignees from Supabase:', taskAssigneeError);
             setTaskAssignees([]);
@@ -4828,12 +4852,12 @@ export default function App() {
         // Task-platform links — same posture as task_assignees above: source of truth for the
         // Create/Edit Task forms and the board's chips/filter, independent of any other column.
         runTask('task platform links', async () => {
-          if (!shouldLoadTasksModule) {
+          if (!shouldLoadTasksModule || loadedTaskIds.length === 0) {
             setTaskPlatformLinks([]);
             return;
           }
           try {
-            setTaskPlatformLinks(await fetchTaskPlatformLinks());
+            setTaskPlatformLinks(await fetchTaskPlatformLinksForTasks(loadedTaskIds));
           } catch (taskPlatformLinkError) {
             console.error('Failed to load task platform links from Supabase:', taskPlatformLinkError);
             setTaskPlatformLinks([]);

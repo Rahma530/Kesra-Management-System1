@@ -265,6 +265,15 @@ export const fetchTaskPlatformLinks = async (): Promise<TaskPlatformLinkRecord[]
 // Scoped counterpart to fetchTaskPlatformLinks() above -- same reasoning as
 // fetchTaskAssigneesForTasks() above fetchTaskAssignees(): bounded by `.in('task_id', ...)`, no
 // pagination needed.
+//
+// 2026-12-16 CPU-load incident: this function already existed (for small known-task-set refresh
+// call sites) but loadData()'s own login-time fetch was still calling the unbounded
+// fetchTaskAssignees()/fetchTaskPlatformLinks() instead of these scoped versions. Live
+// pg_stat_statements on production showed those two unbounded calls averaging ~8.0s and ~5.9s per
+// call respectively and together accounting for ~29% of all DB time that day — bigger than the
+// windowed `tasks` fetch itself (2026-12-15 fix) and bigger than every other query on the page.
+// App.tsx's loadData() now calls fetchTaskAssigneesForTasks/fetchTaskPlatformLinksForTasks here
+// instead, scoped to the same windowed task id set the tasks fetch already loaded.
 export const fetchTaskPlatformLinksForTasks = async (taskIds: string[]): Promise<TaskPlatformLinkRecord[]> => {
   if (taskIds.length === 0) return [];
   const { data, error } = await supabaseRaw
