@@ -21,5 +21,18 @@ export default defineConfig({
   test: {
     environment: 'node',
     include: ['src/**/*.test.ts', 'supabase/functions/**/*.test.ts'],
+    coverage: {
+      provider: 'v8',
+      reporter: ['text', 'json-summary', 'html'],
+      // Scoped to the pure-logic layer this project actually unit-tests today (src/lib, src/data,
+      // and the ported Edge Function logic modules) -- NOT the whole src/ tree. App.tsx and the
+      // React UI components have no component-level tests yet (environment: 'node' above, no
+      // jsdom/React Testing Library configured), so including them would make the denominator
+      // mostly untested UI code and bury the real signal on the logic layer this coverage number
+      // is meant to track toward the 80% target. Widen this scope deliberately (not silently) once
+      // component tests are added.
+      include: ['src/lib/**/*.ts', 'src/data/**/*.ts', 'supabase/functions/**/*.ts'],
+      exclude: ['**/*.test.ts', '**/*.d.ts'],
+    },
   },
 });
