@@ -194,8 +194,6 @@ import { registerCustomRoleData } from './data/customRoles';
 import { EmployeeLogin } from './components/EmployeeLogin';
 import { EmployeeTestingMode, type GeneratedTestPassword, type TestAccountStatus } from './components/EmployeeTestingMode';
 import { EmployeeImpersonation } from './components/EmployeeImpersonation';
-import { TestIdentityLauncher } from './components/TestIdentityLauncher';
-import { OpenTestSessionsPanel } from './components/OpenTestSessionsPanel';
 import { SetPasswordScreen } from './components/SetPasswordScreen';
 import { ClientRegistrationModal } from './components/ClientRegistrationModal';
 import { BulkClientUploadModal } from './components/BulkClientUploadModal';
@@ -320,11 +318,6 @@ function readTestHandoff(): TestHandoff | null {
 // handoff below, for the same reason: easy to delete outright later, not entangled with anything
 // else.
 const EMPLOYEE_IMPERSONATION_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ENABLE_EMPLOYEE_IMPERSONATION === 'true';
-// Testing Portal (simplified flow) — see supabase/functions/test-identity-service/index.ts.
-// Same env-flag convention as EMPLOYEE_IMPERSONATION_ENABLED above: on in local dev, gated by a
-// build-time secret in production. UI-visibility only — the Edge Function independently re-checks
-// the caller's role server-side regardless of whether this button is shown.
-const TEST_IDENTITY_SERVICE_ENABLED = import.meta.env.DEV || import.meta.env.VITE_ENABLE_TEST_IDENTITY_SERVICE === 'true';
 const IMPERSONATION_SESSION_KEY = 'agency_employee_impersonation_handoff';
 type ImpersonationHandoff = { employeeId: string; authId: string; email: string; sessionId: string };
 
@@ -1033,19 +1026,11 @@ export default function App() {
   const [impersonationHandoff, setImpersonationHandoff] = useState<ImpersonationHandoff | null>(readImpersonationHandoff);
   const [verifiedImpersonationAuthId, setVerifiedImpersonationAuthId] = useState<string | null>(null);
 
-  // Testing Portal — same "verify against a fresh DB read, not cached/demo state" reasoning as
-  // verifiedImpersonatorId above. Shown to ai_engineer only (the Edge Function itself also
-  // accepts head_of_technical — this is a UI-visibility choice, not the real permission check).
-  const [verifiedTestIdentityLauncherId, setVerifiedTestIdentityLauncherId] = useState<string | null>(null);
-  const [isTestIdentityLauncherOpen, setIsTestIdentityLauncherOpen] = useState(false);
-
   // Current active user based on authenticated session
   const canAccessTestingMode = EMPLOYEE_TESTING_MODE_ENABLED && !testHandoff && !impersonationHandoff && !!authenticatedUser
     && verifiedTesterId === authenticatedUser.id && canUseEmployeeTestingMode(authenticatedUser.role);
   const canAccessImpersonation = EMPLOYEE_IMPERSONATION_ENABLED && !testHandoff && !impersonationHandoff && !!authenticatedUser
     && verifiedImpersonatorId === authenticatedUser.id && canImpersonateEmployees(authenticatedUser.role);
-  const canAccessTestIdentityLauncher = TEST_IDENTITY_SERVICE_ENABLED && !testHandoff && !impersonationHandoff && !!authenticatedUser
-    && verifiedTestIdentityLauncherId === authenticatedUser.id && authenticatedUser.role === 'ai_engineer';
   // Crash fix (2026-12-01 production incident): INITIAL_USERS is now a permanently empty array
   // (see its own comment at the top of this file), so INITIAL_USERS[0] here used to silently
   // evaluate to `undefined` on every single render where nobody is logged in yet AND `users`
@@ -1490,31 +1475,6 @@ export default function App() {
     return () => { cancelled = true; };
   }, [authenticatedUser?.id, authenticatedUser?.role]);
 
-  // Testing Portal — validates the real Supabase JWT and the linked public.users row before
-  // exposing the launcher button, same reasoning as the impersonation effect above.
-  useEffect(() => {
-    let cancelled = false;
-    setVerifiedTestIdentityLauncherId(null);
-    setIsTestIdentityLauncherOpen(false);
-    if (!TEST_IDENTITY_SERVICE_ENABLED || !authenticatedUser || !isSupabaseConfigured()
-      || authenticatedUser.role !== 'ai_engineer') {
-      return;
-    }
-    (async () => {
-      const { data: { user }, error: authError } = await supabaseRaw.auth.getUser();
-      if (cancelled || authError || !user) return;
-      const { data: requester, error } = await supabaseRaw.from('users')
-        .select('id, role, auth_id, deactivated_at')
-        .eq('auth_id', user.id)
-        .maybeSingle();
-      if (!cancelled && !error && requester && requester.id === authenticatedUser.id
-        && requester.role === 'ai_engineer' && !requester.deactivated_at) {
-        setVerifiedTestIdentityLauncherId(requester.id);
-      }
-    })().catch((err) => console.warn('Test identity authorization check failed:', err));
-    return () => { cancelled = true; };
-  }, [authenticatedUser?.id, authenticatedUser?.role]);
-
   // TEMPORARY TRANSITION FEATURE — confirms a restored impersonationHandoff (e.g. after a page
   // refresh) still matches a real, live employee Auth session and RLS identity, same reasoning as
   // the Testing Mode effect above. A stale or tampered sessionStorage marker with no matching
@@ -1725,61 +1685,6 @@ export default function App() {
       throw new Error('Unexpected impersonation response.');
     }
     return data as { sessionId: string; hashedToken: string; employeeAuthId: string; employeeEmail: string };
-  };
-
-  // Testing Portal — same error-shaping pattern as invokeImpersonation above, against the
-  // separate test-identity-service function. Unlike impersonation, this never touches the
-  // caller's own session: it only returns a link for a brand-new synthetic identity.
-  const invokeTestIdentityAction = async (
-    body: Record<string, unknown>
-  ): Promise<Record<string, unknown>> => {
-    const { data, error } = await supabaseRaw.functions.invoke('test-identity-service', { body });
-    if (error) {
-      const context = error.context;
-      const status = context instanceof Response ? context.status : undefined;
-      let detail: string | undefined;
-      if (context instanceof Response) {
-        try {
-          const responseBody: unknown = await context.clone().json();
-          if (responseBody && typeof responseBody === 'object') {
-            const value = (responseBody as Record<string, unknown>).error ?? (responseBody as Record<string, unknown>).message;
-            if (typeof value === 'string') detail = value;
-          }
-        } catch { /* A gateway error may not have a JSON body. */ }
-      }
-      console.error('Test identity service request failed:', {
-        status, detail, errorName: error.name, errorMessage: error.message,
-      });
-      throw new Error(status
-        ? `Request failed (HTTP ${status}): ${detail || error.message}`
-        : `Request failed before an HTTP response: ${error.message}`);
-    }
-    return (data || {}) as Record<string, unknown>;
-  };
-
-  const createTestIdentity = async (targetRole: string) => {
-    const data = await invokeTestIdentityAction({ action: 'create', targetRole });
-    if (!data.sessionId || !data.testLink || !data.expiresAt) {
-      throw new Error('Unexpected response from the test identity service.');
-    }
-    return data as { sessionId: string; testLink: string; expiresAt: string };
-  };
-
-  const closeTestIdentitySession = async (sessionId: string): Promise<void> => {
-    await invokeTestIdentityAction({ action: 'close', sessionId });
-  };
-
-  // Backs OpenTestSessionsPanel below — a direct, RLS-scoped read of still-open test_sessions
-  // rows (test_sessions_select_rls already limits this to the caller's own role), independent of
-  // TestIdentityLauncher's own local modal state. See that panel's own comment for why this exists.
-  const fetchOpenTestSessions = async () => {
-    const { data, error } = await supabaseRaw
-      .from('test_sessions')
-      .select('id, requested_by, target_role, created_at, expires_at')
-      .is('closed_at', null)
-      .order('created_at', { ascending: false });
-    if (error) throw new Error(error.message);
-    return (data || []) as { id: string; requested_by: string; target_role: string; created_at: string; expires_at: string }[];
   };
 
   // In-app replacement for manually running scripts/provisionAuthUsers.ts / resendRecoveryLink.ts.
@@ -3020,8 +2925,119 @@ export default function App() {
   // table every time the consolidated channel drops to its poll fallback (reconnects happen
   // routinely — network blips, laptop sleep/wake, a backgrounded tab regaining focus — so this
   // path runs far more often than "rarely").
+  // Role-gated login fetches (2026-12-14): isModuleAllowed() already decides, per-role, which
+  // modules an employee can even open — but until now that only hid the nav tab/screen; every
+  // table those screens read was still fetched for EVERY employee on EVERY login regardless of
+  // role, with RLS only trimming which ROWS came back, not whether the round trip (and, for
+  // tasks/task_assignees/task_platform_links, the expensive per-row task_visible_v2 RLS
+  // evaluation — see refreshTasks's own comment and the 2026-11/12 incident history) happened at
+  // all. shouldLoadModule() below skips those fetches outright for a role that can never see the
+  // module, setting the same empty-array state RLS would have returned anyway for that role (a
+  // role with no access to a module's rows gets nothing back from a real query either) — so the
+  // data a logged-in employee ends up with is unchanged, only the wasted round trip is removed.
+  //
+  // Deliberately conservative for CUSTOM roles: isModuleAllowed()/getRoleInfo() resolve a custom
+  // role's allowedModules from an async in-memory cache (registerCustomRoleData(), populated by
+  // the separate loadCustomRolesAndDepartments() effect — see its own comment on why it's its own
+  // effect, not awaited here) that is NOT guaranteed loaded yet by the time loadData() runs; both
+  // effects fire off the same authenticatedUser?.id change independently. getRoleInfo() fails
+  // CLOSED (denies every module) for an unresolved custom role, which is the right default for
+  // the render-gate ("Loading your access permissions…") but would be wrong here — gating a fetch
+  // on a false negative would silently skip data this employee genuinely needs, with nothing to
+  // ever re-fetch it once the cache does resolve. So for a custom role whose cache isn't loaded
+  // yet, shouldLoadModule() fails OPEN (fetches anyway) instead — the only cost of guessing wrong
+  // that direction is one avoidable query, never missing data. Built-in roles have no such race
+  // (their allowedModules is a static table, no cache to wait on), so this only ever makes
+  // custom-role logins fetch a little more than strictly necessary on the rare first-login race,
+  // never less.
+  // customRolesLoaded (not a direct isCustomRoleCacheLoaded() call) so this reads the same
+  // reactive state the render-gate itself waits on, rather than a non-reactive module-level flag
+  // that could be read at a stale instant relative to this render.
+  //
+  // Moved above every refreshX callback (2026-12-16) so the realtime-sync refresh/onPayload
+  // functions below — which now also gate on these same flags, so a poll tick or realtime event
+  // can't bypass the gate that already protects the initial load — can list them as useCallback
+  // deps without a "used before declaration" TDZ error (the deps array is evaluated eagerly, at
+  // component-render time, not deferred like the callback body is).
+  const shouldLoadModule = useCallback(
+    (moduleId: AppModuleId): boolean => {
+      const role = authenticatedUser?.role as UserRole | undefined;
+      if (!role) return true;
+      // 2026-12-15 (owner-explicit decision): Executive is exempted from every data-loading gate
+      // this function backs, 100% — regardless of which AppModuleIds 'executive' actually carries
+      // in AGENCY_ROLES (src/data/roles.ts). This is deliberately scoped to shouldLoadModule()
+      // alone, i.e. background data loading only: it does NOT touch AGENCY_ROLES.executive's
+      // allowedModules itself, so Executive's sidebar/navigation/visible screens are completely
+      // unchanged — they still only see the tabs their allowedModules list grants. The one
+      // concrete gap this closed: daily_log_attachments (shouldLoadDailyLogAttachmentsModule,
+      // gated on 'my_work', which 'executive' doesn't carry) was the only one of the new
+      // 2026-12-15 gates that excluded Executive; this bypass is the general fix for that and for
+      // any future gate, rather than special-casing each flag one at a time.
+      if (role === 'executive') return true;
+      if (!isBuiltInRole(role) && !customRolesLoaded) return true;
+      return isModuleAllowed(role, moduleId);
+    },
+    [authenticatedUser?.role, customRolesLoaded]
+  );
+  // 'tasks' OR 'inhouse': the tasks table backs both the main Task Board and the Inhouse tab (an
+  // employee can be an Inhouse task's own creator/assignee via hasOwnInhouseWork — see its own
+  // definition above — without their role carrying 'tasks' itself; no BUILT-IN role is actually in
+  // that shape today, confirmed by grepping every allowedModules entry, but a custom role could be
+  // configured that way, so this checks both rather than assuming the current roster is exhaustive).
+  const shouldLoadTasksModule = shouldLoadModule('tasks') || shouldLoadModule('inhouse');
+  const shouldLoadRenewalsModule = shouldLoadModule('renewals');
+  // 2026-12-15 (owner-requested extension of the same role-gating work above, this time driven by
+  // access-control intent rather than just load — "a role should only ever fetch what it's
+  // actually allowed to see", not merely "don't fetch what's expensive"): one flag per table below
+  // that a role-consumption audit confirmed at least one real role never reads, grouped by the
+  // exact set of modules that table's consuming screens are rendered under (grep of every
+  // `<...Module>` block in the activeTab render switch further down this file). Every other table
+  // loadData() fetches was found to be read by a screen reachable from BOTH 'onboarding' (allowed
+  // to every role except head_of_sales) and 'client_overview' (allowed to ONLY head_of_sales) —
+  // that union is already all 21 roles, so gating those would never actually exclude anyone and
+  // isn't worth the extra branching; they stay unconditional.
+  //
+  // daily_logs: genuinely rendered under several different modules — directly in ReportsHub
+  // ("Activity Log" section, dailyLogs.map/.some) for 'reports', directly in MyWorkHub/
+  // DailyOperationsModule for 'my_work'/'daily_operations', and via ClientDashboard's own
+  // "Activity Logs" tab (clientLogs = dailyLogs.filter(... client.id)) for every screen that can
+  // open a client's dashboard — 'client_overview' (Head of Sales), 'campaigns', 'service_briefs'.
+  // 'capacity' is included too though CapacityManagement.tsx doesn't itself read dailyLogs
+  // (confirmed by direct grep) — harmless/redundant rather than wrong, since every built-in role
+  // with 'capacity' also carries 'my_work'. Only a role whose allowedModules is onboarding-only
+  // (the built-in 'sales' role today) is excluded.
+  const shouldLoadDailyActivityModule =
+    shouldLoadModule('my_work') ||
+    shouldLoadModule('daily_operations') ||
+    shouldLoadModule('capacity') ||
+    shouldLoadModule('client_overview') ||
+    shouldLoadModule('reports') ||
+    shouldLoadModule('campaigns') ||
+    shouldLoadModule('service_briefs');
+  // extra_notes: NOT the same consumer set as daily_logs above, despite looking like a natural
+  // pair — 2026-12-15 correction after the owner asked why Head of Sales would see it. Direct grep
+  // of every component extraNotes reaches confirms it is genuinely filtered+rendered in EXACTLY
+  // two places: MyWorkHub.tsx (myRecentExtraNotes, 'my_work') and DailyOperationsModule.tsx
+  // (relevantExtraNotes, 'daily_operations'). Every other place it's passed —
+  // CampaignManagementModule, ServiceBriefsRoutingView, AMQueue, SalesPortalView, ReportsHub,
+  // and ClientDashboard itself (reached from 'client_overview'/'campaigns'/'service_briefs') —
+  // only forwards the prop onward or destructures it; none of them ever call .filter/.map/.some on
+  // it. So unlike daily_logs, this one gate should NOT include capacity/client_overview/reports/
+  // campaigns/service_briefs at all.
+  const shouldLoadExtraNotesModule = shouldLoadModule('my_work') || shouldLoadModule('daily_operations');
+  // capacity_logs: only read under 'my_work' or 'capacity' (excludes sales and head_of_sales,
+  // neither of which carries either module).
+  const shouldLoadCapacityLogsModule = shouldLoadModule('my_work') || shouldLoadModule('capacity');
+  // client_portal_users: only read under 'onboarding' (excludes head_of_sales specifically, the
+  // one role that doesn't carry 'onboarding').
+  const shouldLoadClientPortalUsersModule = shouldLoadModule('onboarding');
+  // daily_log_attachments: only read under 'my_work' (every 'daily_operations' role also carries
+  // 'my_work', so this alone is already a superset gate) — excludes executive, sales, and
+  // head_of_sales.
+  const shouldLoadDailyLogAttachmentsModule = shouldLoadModule('my_work');
+
   const refreshCapacityLogs = useCallback(async (): Promise<void> => {
-    if (!isSupabaseConfigured()) return;
+    if (!isSupabaseConfigured() || !shouldLoadCapacityLogsModule) return;
 
     const { data, error } = await fetchRowsSince<CapacityLogRecord>(
       supabase, 'capacity_logs', 'date', capacityLogsWindowStartRef.current || isoDateDaysAgo(RECENT_DATA_WINDOW_DAYS)
@@ -3032,11 +3048,11 @@ export default function App() {
     }
 
     setCapacityLogs(data || []);
-  }, []);
+  }, [shouldLoadCapacityLogsModule]);
 
   const applyCapacityLogRealtimeChange = useCallback(
     async (payload: RealtimePostgresChangesPayload<Record<string, unknown>>): Promise<void> => {
-      if (!isSupabaseConfigured()) return;
+      if (!isSupabaseConfigured() || !shouldLoadCapacityLogsModule) return;
       const deletedId = (payload.old as { id?: string } | null)?.id;
       const changedId = (payload.new as { id?: string } | null)?.id ?? deletedId;
       if (!changedId) return;
@@ -3060,7 +3076,7 @@ export default function App() {
         return next;
       });
     },
-    [refreshCapacityLogs]
+    [refreshCapacityLogs, shouldLoadCapacityLogsModule]
   );
 
   // Poll-fallback path only — same windowing reasoning as refreshCapacityLogs above. Respects
@@ -3068,7 +3084,7 @@ export default function App() {
   // has already widened dailyLogsWindowStartRef/dailyLogsFullyLoadedRef to, instead of resetting
   // back to the default 60-day window and silently dropping an older period someone just backfilled.
   const refreshDailyLogs = useCallback(async (): Promise<void> => {
-    if (!isSupabaseConfigured()) return;
+    if (!isSupabaseConfigured() || !shouldLoadDailyActivityModule) return;
 
     if (dailyLogsFullyLoadedRef.current) {
       const { data, error } = await fetchAllRows<DailyLogRecord>(supabase, 'daily_logs');
@@ -3089,11 +3105,11 @@ export default function App() {
     }
 
     setDailyLogs(data || []);
-  }, []);
+  }, [shouldLoadDailyActivityModule]);
 
   const applyDailyLogRealtimeChange = useCallback(
     async (payload: RealtimePostgresChangesPayload<Record<string, unknown>>): Promise<void> => {
-      if (!isSupabaseConfigured()) return;
+      if (!isSupabaseConfigured() || !shouldLoadDailyActivityModule) return;
       const deletedId = (payload.old as { id?: string } | null)?.id;
       const changedId = (payload.new as { id?: string } | null)?.id ?? deletedId;
       if (!changedId) return;
@@ -3117,14 +3133,14 @@ export default function App() {
         return next;
       });
     },
-    [refreshDailyLogs]
+    [refreshDailyLogs, shouldLoadDailyActivityModule]
   );
 
   // Poll-fallback path only — same windowing reasoning as refreshCapacityLogs/refreshDailyLogs
   // above, respecting whatever window ReportsHub's ensureExtraNotesSince backfill has widened
   // extraNotesWindowStartRef to.
   const refreshExtraNotes = useCallback(async (): Promise<void> => {
-    if (!isSupabaseConfigured()) return;
+    if (!isSupabaseConfigured() || !shouldLoadExtraNotesModule) return;
 
     const { data, error } = await fetchRowsSince<ExtraNoteRecord>(
       supabase, 'extra_notes', 'date', extraNotesWindowStartRef.current || isoDateDaysAgo(RECENT_DATA_WINDOW_DAYS)
@@ -3135,11 +3151,11 @@ export default function App() {
     }
 
     setExtraNotes(data || []);
-  }, []);
+  }, [shouldLoadExtraNotesModule]);
 
   const applyExtraNoteRealtimeChange = useCallback(
     async (payload: RealtimePostgresChangesPayload<Record<string, unknown>>): Promise<void> => {
-      if (!isSupabaseConfigured()) return;
+      if (!isSupabaseConfigured() || !shouldLoadExtraNotesModule) return;
       const deletedId = (payload.old as { id?: string } | null)?.id;
       const changedId = (payload.new as { id?: string } | null)?.id ?? deletedId;
       if (!changedId) return;
@@ -3163,7 +3179,7 @@ export default function App() {
         return next;
       });
     },
-    [refreshExtraNotes]
+    [refreshExtraNotes, shouldLoadExtraNotesModule]
   );
 
   // 2026-12-12: windowed — this used to be a bare select('*') over the whole table (then briefly
@@ -3832,7 +3848,7 @@ export default function App() {
   );
 
   const refreshClientPortalUsers = useCallback(async (): Promise<void> => {
-    if (!isSupabaseConfigured()) return;
+    if (!isSupabaseConfigured() || !shouldLoadClientPortalUsersModule) return;
 
     const { data, error } = await supabase.from('client_portal_users').select('*');
     if (error) {
@@ -3841,11 +3857,11 @@ export default function App() {
     }
 
     setClientPortalUsers((data as ClientPortalUserRecord[]) || []);
-  }, []);
+  }, [shouldLoadClientPortalUsersModule]);
 
   const applyClientPortalUserRealtimeChange = useCallback(
     async (payload: RealtimePostgresChangesPayload<Record<string, unknown>>): Promise<void> => {
-      if (!isSupabaseConfigured()) return;
+      if (!isSupabaseConfigured() || !shouldLoadClientPortalUsersModule) return;
       const deletedId = (payload.old as { id?: string } | null)?.id;
       const changedId = (payload.new as { id?: string } | null)?.id ?? deletedId;
       if (!changedId) return;
@@ -3869,7 +3885,7 @@ export default function App() {
         return next;
       });
     },
-    [refreshClientPortalUsers]
+    [refreshClientPortalUsers, shouldLoadClientPortalUsersModule]
   );
 
   // 2026-12-12: replaced the flat 5,000-row cap with the real fix — scoped to
@@ -4059,7 +4075,7 @@ export default function App() {
   }, []);
 
   const refreshDailyLogAttachments = useCallback(async (): Promise<void> => {
-    if (!isSupabaseConfigured()) return;
+    if (!isSupabaseConfigured() || !shouldLoadDailyLogAttachmentsModule) return;
 
     // Paginated — grows with headcount * days logged, same proportional-growth reasoning already
     // applied to daily_logs itself and its sibling tables (see fetchAllRows's own comment).
@@ -4070,11 +4086,11 @@ export default function App() {
     }
 
     setDailyLogAttachments(data || []);
-  }, []);
+  }, [shouldLoadDailyLogAttachmentsModule]);
 
   const applyDailyLogAttachmentRealtimeChange = useCallback(
     async (payload: RealtimePostgresChangesPayload<Record<string, unknown>>): Promise<void> => {
-      if (!isSupabaseConfigured()) return;
+      if (!isSupabaseConfigured() || !shouldLoadDailyLogAttachmentsModule) return;
       const deletedId = (payload.old as { id?: string } | null)?.id;
       const changedId = (payload.new as { id?: string } | null)?.id ?? deletedId;
       if (!changedId) return;
@@ -4098,7 +4114,7 @@ export default function App() {
         return next;
       });
     },
-    [refreshDailyLogAttachments]
+    [refreshDailyLogAttachments, shouldLoadDailyLogAttachmentsModule]
   );
 
   const refreshPlatformConnections = useCallback(async (): Promise<void> => {
@@ -4267,7 +4283,7 @@ export default function App() {
   // writes this table), so in practice this only ever handles INSERT. Sorted by created_at rather
   // than a sequence number — upsells have no sequence, just a timeline.
   const refreshClientUpsellEvents = useCallback(async (): Promise<void> => {
-    if (!isSupabaseConfigured()) {
+    if (!isSupabaseConfigured() || !shouldLoadRenewalsModule) {
       setClientUpsellEvents([]);
       return;
     }
@@ -4280,11 +4296,11 @@ export default function App() {
       return;
     }
     setClientUpsellEvents((data as ClientUpsellEventRecord[]) || []);
-  }, []);
+  }, [shouldLoadRenewalsModule]);
 
   const applyClientUpsellEventRealtimeChange = useCallback(
     async (payload: RealtimePostgresChangesPayload<Record<string, unknown>>): Promise<void> => {
-      if (!isSupabaseConfigured()) return;
+      if (!isSupabaseConfigured() || !shouldLoadRenewalsModule) return;
       const deletedId = (payload.old as { id?: string } | null)?.id;
       const changedId = (payload.new as { id?: string } | null)?.id ?? deletedId;
       if (!changedId) return;
@@ -4314,7 +4330,7 @@ export default function App() {
         return next;
       });
     },
-    [refreshClientUpsellEvents]
+    [refreshClientUpsellEvents, shouldLoadRenewalsModule]
   );
 
   // Fetch initial data directly from Supabase (or fallback to initial state)
@@ -4400,111 +4416,6 @@ export default function App() {
   useEffect(() => {
     loadCustomRolesAndDepartments();
   }, [loadCustomRolesAndDepartments]);
-
-  // Role-gated login fetches (2026-12-14): isModuleAllowed() already decides, per-role, which
-  // modules an employee can even open — but until now that only hid the nav tab/screen; every
-  // table those screens read was still fetched for EVERY employee on EVERY login regardless of
-  // role, with RLS only trimming which ROWS came back, not whether the round trip (and, for
-  // tasks/task_assignees/task_platform_links, the expensive per-row task_visible_v2 RLS
-  // evaluation — see refreshTasks's own comment and the 2026-11/12 incident history) happened at
-  // all. shouldLoadModule() below skips those fetches outright for a role that can never see the
-  // module, setting the same empty-array state RLS would have returned anyway for that role (a
-  // role with no access to a module's rows gets nothing back from a real query either) — so the
-  // data a logged-in employee ends up with is unchanged, only the wasted round trip is removed.
-  //
-  // Deliberately conservative for CUSTOM roles: isModuleAllowed()/getRoleInfo() resolve a custom
-  // role's allowedModules from an async in-memory cache (registerCustomRoleData(), populated by
-  // the separate loadCustomRolesAndDepartments() effect — see its own comment on why it's its own
-  // effect, not awaited here) that is NOT guaranteed loaded yet by the time loadData() runs; both
-  // effects fire off the same authenticatedUser?.id change independently. getRoleInfo() fails
-  // CLOSED (denies every module) for an unresolved custom role, which is the right default for
-  // the render-gate ("Loading your access permissions…") but would be wrong here — gating a fetch
-  // on a false negative would silently skip data this employee genuinely needs, with nothing to
-  // ever re-fetch it once the cache does resolve. So for a custom role whose cache isn't loaded
-  // yet, shouldLoadModule() fails OPEN (fetches anyway) instead — the only cost of guessing wrong
-  // that direction is one avoidable query, never missing data. Built-in roles have no such race
-  // (their allowedModules is a static table, no cache to wait on), so this only ever makes
-  // custom-role logins fetch a little more than strictly necessary on the rare first-login race,
-  // never less.
-  // customRolesLoaded (not a direct isCustomRoleCacheLoaded() call) so this reads the same
-  // reactive state the render-gate itself waits on, rather than a non-reactive module-level flag
-  // that could be read at a stale instant relative to this render.
-  const shouldLoadModule = useCallback(
-    (moduleId: AppModuleId): boolean => {
-      const role = authenticatedUser?.role as UserRole | undefined;
-      if (!role) return true;
-      // 2026-12-15 (owner-explicit decision): Executive is exempted from every data-loading gate
-      // this function backs, 100% — regardless of which AppModuleIds 'executive' actually carries
-      // in AGENCY_ROLES (src/data/roles.ts). This is deliberately scoped to shouldLoadModule()
-      // alone, i.e. background data loading only: it does NOT touch AGENCY_ROLES.executive's
-      // allowedModules itself, so Executive's sidebar/navigation/visible screens are completely
-      // unchanged — they still only see the tabs their allowedModules list grants. The one
-      // concrete gap this closed: daily_log_attachments (shouldLoadDailyLogAttachmentsModule,
-      // gated on 'my_work', which 'executive' doesn't carry) was the only one of the new
-      // 2026-12-15 gates that excluded Executive; this bypass is the general fix for that and for
-      // any future gate, rather than special-casing each flag one at a time.
-      if (role === 'executive') return true;
-      if (!isBuiltInRole(role) && !customRolesLoaded) return true;
-      return isModuleAllowed(role, moduleId);
-    },
-    [authenticatedUser?.role, customRolesLoaded]
-  );
-  // 'tasks' OR 'inhouse': the tasks table backs both the main Task Board and the Inhouse tab (an
-  // employee can be an Inhouse task's own creator/assignee via hasOwnInhouseWork — see its own
-  // definition above — without their role carrying 'tasks' itself; no BUILT-IN role is actually in
-  // that shape today, confirmed by grepping every allowedModules entry, but a custom role could be
-  // configured that way, so this checks both rather than assuming the current roster is exhaustive).
-  const shouldLoadTasksModule = shouldLoadModule('tasks') || shouldLoadModule('inhouse');
-  const shouldLoadRenewalsModule = shouldLoadModule('renewals');
-  // 2026-12-15 (owner-requested extension of the same role-gating work above, this time driven by
-  // access-control intent rather than just load — "a role should only ever fetch what it's
-  // actually allowed to see", not merely "don't fetch what's expensive"): one flag per table below
-  // that a role-consumption audit confirmed at least one real role never reads, grouped by the
-  // exact set of modules that table's consuming screens are rendered under (grep of every
-  // `<...Module>` block in the activeTab render switch further down this file). Every other table
-  // loadData() fetches was found to be read by a screen reachable from BOTH 'onboarding' (allowed
-  // to every role except head_of_sales) and 'client_overview' (allowed to ONLY head_of_sales) —
-  // that union is already all 21 roles, so gating those would never actually exclude anyone and
-  // isn't worth the extra branching; they stay unconditional.
-  //
-  // daily_logs: genuinely rendered under several different modules — directly in ReportsHub
-  // ("Activity Log" section, dailyLogs.map/.some) for 'reports', directly in MyWorkHub/
-  // DailyOperationsModule for 'my_work'/'daily_operations', and via ClientDashboard's own
-  // "Activity Logs" tab (clientLogs = dailyLogs.filter(... client.id)) for every screen that can
-  // open a client's dashboard — 'client_overview' (Head of Sales), 'campaigns', 'service_briefs'.
-  // 'capacity' is included too though CapacityManagement.tsx doesn't itself read dailyLogs
-  // (confirmed by direct grep) — harmless/redundant rather than wrong, since every built-in role
-  // with 'capacity' also carries 'my_work'. Only a role whose allowedModules is onboarding-only
-  // (the built-in 'sales' role today) is excluded.
-  const shouldLoadDailyActivityModule =
-    shouldLoadModule('my_work') ||
-    shouldLoadModule('daily_operations') ||
-    shouldLoadModule('capacity') ||
-    shouldLoadModule('client_overview') ||
-    shouldLoadModule('reports') ||
-    shouldLoadModule('campaigns') ||
-    shouldLoadModule('service_briefs');
-  // extra_notes: NOT the same consumer set as daily_logs above, despite looking like a natural
-  // pair — 2026-12-15 correction after the owner asked why Head of Sales would see it. Direct grep
-  // of every component extraNotes reaches confirms it is genuinely filtered+rendered in EXACTLY
-  // two places: MyWorkHub.tsx (myRecentExtraNotes, 'my_work') and DailyOperationsModule.tsx
-  // (relevantExtraNotes, 'daily_operations'). Every other place it's passed —
-  // CampaignManagementModule, ServiceBriefsRoutingView, AMQueue, SalesPortalView, ReportsHub,
-  // and ClientDashboard itself (reached from 'client_overview'/'campaigns'/'service_briefs') —
-  // only forwards the prop onward or destructures it; none of them ever call .filter/.map/.some on
-  // it. So unlike daily_logs, this one gate should NOT include capacity/client_overview/reports/
-  // campaigns/service_briefs at all.
-  const shouldLoadExtraNotesModule = shouldLoadModule('my_work') || shouldLoadModule('daily_operations');
-  // capacity_logs: only read under 'my_work' or 'capacity' (excludes sales and head_of_sales,
-  // neither of which carries either module).
-  const shouldLoadCapacityLogsModule = shouldLoadModule('my_work') || shouldLoadModule('capacity');
-  // client_portal_users: only read under 'onboarding' (excludes head_of_sales specifically, the
-  // one role that doesn't carry 'onboarding').
-  const shouldLoadClientPortalUsersModule = shouldLoadModule('onboarding');
-  // daily_log_attachments: only read under 'my_work' (every 'daily_operations' role also carries
-  // 'my_work', so this alone is already a superset gate) — excludes executive, sales, and
-  // head_of_sales.
-  const shouldLoadDailyLogAttachmentsModule = shouldLoadModule('my_work');
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -6393,7 +6304,7 @@ export default function App() {
   };
 
   // 2b-3. Remove a Client Portal login (Pending or Active): same error-shaping pattern as
-  // invokeImpersonation/invokeTestIdentityAction above, against the separate
+  // invokeImpersonation above, against the separate
   // client-portal-login-remove function. Needed because an Active login's auth.users account
   // can only be deleted with the service-role key — see that function's own header comment for
   // why this isn't just a table delete from here.
@@ -10308,24 +10219,6 @@ export default function App() {
                 Impersonate Employee
               </button>
             )}
-            {canAccessTestIdentityLauncher && usersLoadedFromSupabase && (
-              <button
-                onClick={() => setIsTestIdentityLauncherOpen(true)}
-                className="test-identity-launcher-action hidden md:block rounded-xl border border-purple-600/60 bg-purple-950/40 px-3 py-2 text-xs font-bold text-purple-200 hover:bg-purple-900/60"
-                title="Create a synthetic test identity to safely try a change with any role, without touching real client/task data"
-              >
-                Test Identity
-              </button>
-            )}
-            {canAccessTestIdentityLauncher && usersLoadedFromSupabase && (
-              <div className="hidden md:block">
-                <OpenTestSessionsPanel
-                  fetchOpenSessions={fetchOpenTestSessions}
-                  onCloseSession={closeTestIdentitySession}
-                  resolveRequesterName={(userId) => users.find((u) => u.id === userId)?.name || userId}
-                />
-              </div>
-            )}
             {/* زر النشاط الحي للمديرين — hidden below md: a desk-admin convenience, not essential mobile nav.
                 Also shown to the four team-lead roles, who get their own team-scoped feed (task
                 events only, via team_task_activity_feed()) instead of the admin activities read —
@@ -10823,19 +10716,6 @@ export default function App() {
               </div>
             )}
 
-            {/* Open Test Sessions safety net — mobile drawer. This is NOT a desk-admin convenience
-                like the two buttons above (hidden md:block); it is how a leaked synthetic test
-                session gets closed, so unlike them it must be reachable on every screen size, not
-                just desktop. Desktop keeps its own header copy (wrapped in hidden md:block above). */}
-            {canAccessTestIdentityLauncher && usersLoadedFromSupabase && (
-              <div className="md:hidden mt-2 pt-2 border-t" style={{ borderColor: 'var(--border-soft)' }}>
-                <OpenTestSessionsPanel
-                  fetchOpenSessions={fetchOpenTestSessions}
-                  onCloseSession={closeTestIdentitySession}
-                  resolveRequesterName={(userId) => users.find((u) => u.id === userId)?.name || userId}
-                />
-              </div>
-            )}
           </nav>
         </aside>
       {/* Main Workspace */}
@@ -11678,13 +11558,6 @@ export default function App() {
           employees={users}
           onClose={() => setIsImpersonationSelectorOpen(false)}
           onStart={handleStartImpersonation}
-        />
-      )}
-      {canAccessTestIdentityLauncher && isTestIdentityLauncherOpen && (
-        <TestIdentityLauncher
-          onClose={() => setIsTestIdentityLauncherOpen(false)}
-          onCreate={createTestIdentity}
-          onCloseSession={closeTestIdentitySession}
         />
       )}
       <ClientRegistrationModal
