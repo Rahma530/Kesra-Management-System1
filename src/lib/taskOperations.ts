@@ -163,20 +163,39 @@ export const fetchTaskAssignees = async (): Promise<TaskAssigneeRecord[]> => {
   return data || [];
 };
 
-// Scoped counterpart to fetchTaskAssignees() above, for call sites that only just created or
-// touched a small, known set of tasks (e.g. handleCreateTask's post-save display refresh) and do
-// not need -- and should not pay the RLS cost of re-evaluating -- every row in the whole table.
-// Not paginated: `.in('task_id', ...)` already narrows this to a known-small, bounded set (per
-// supabase.ts's own fetchAllRows comment on when pagination is/isn't needed), unlike
-// fetchTaskAssignees()'s unbounded full-table scan.
+// `.in('task_id', ids)` is sent as a GET query string ("task_id=in.(id1,id2,...)"), not a POST
+// body -- so a large enough id list makes the request URL itself too long and PostgREST/the
+// gateway in front of it rejects the whole request with 400 Bad Request, before RLS or the table
+// is ever touched. Harmless for fetchTaskAssigneesForTasks/fetchTaskPlatformLinksForTasks' original
+// small-known-task-set call sites (e.g. handleCreateTask's post-save refresh, a handful of ids),
+// but loadData()'s login-time call (2026-12-16 CPU-load fix below) can hand these hundreds/
+// thousands of ids at once for a management-role login with a wide open-tasks window -- exactly
+// the "Failed to load task assignees/task platform links from Supabase: Error: Bad Request" the
+// owner hit in production right after that fix shipped. Fixed by chunking the id list into
+// bounded-size requests run in parallel and merging the results; chosen over a server-side RPC
+// (the pattern delete_tasks/set_task_assignees already use for large id lists via a POST body) to
+// ship with no SQL migration needed.
+const TASK_ID_FETCH_CHUNK_SIZE = 150;
+const chunk = <T>(items: T[], size: number): T[][] => {
+  const chunks: T[][] = [];
+  for (let i = 0; i < items.length; i += size) chunks.push(items.slice(i, i + size));
+  return chunks;
+};
+
+// Scoped counterpart to fetchTaskAssignees() above, for call sites that only need a known set of
+// tasks (e.g. handleCreateTask's post-save display refresh, or loadData()'s login-time windowed
+// fetch) instead of the whole table. Chunked per TASK_ID_FETCH_CHUNK_SIZE above -- see that
+// comment for why.
 export const fetchTaskAssigneesForTasks = async (taskIds: string[]): Promise<TaskAssigneeRecord[]> => {
   if (taskIds.length === 0) return [];
-  const { data, error } = await supabaseRaw
-    .from('task_assignees')
-    .select('*')
-    .in('task_id', taskIds);
-  throwIfError(error, 'Unable to load task assignees.');
-  return (data as TaskAssigneeRecord[] | null) || [];
+  const results = await Promise.all(
+    chunk(taskIds, TASK_ID_FETCH_CHUNK_SIZE).map(async (idsChunk) => {
+      const { data, error } = await supabaseRaw.from('task_assignees').select('*').in('task_id', idsChunk);
+      throwIfError(error, 'Unable to load task assignees.');
+      return (data as TaskAssigneeRecord[] | null) || [];
+    })
+  );
+  return results.flat();
 };
 
 export const setTaskAssignees = async (taskId: string, userIds: string[]): Promise<void> => {
@@ -263,8 +282,8 @@ export const fetchTaskPlatformLinks = async (): Promise<TaskPlatformLinkRecord[]
 };
 
 // Scoped counterpart to fetchTaskPlatformLinks() above -- same reasoning as
-// fetchTaskAssigneesForTasks() above fetchTaskAssignees(): bounded by `.in('task_id', ...)`, no
-// pagination needed.
+// fetchTaskAssigneesForTasks() above fetchTaskAssignees(), chunked for the same URL-length reason
+// (see TASK_ID_FETCH_CHUNK_SIZE's comment above).
 //
 // 2026-12-16 CPU-load incident: this function already existed (for small known-task-set refresh
 // call sites) but loadData()'s own login-time fetch was still calling the unbounded
@@ -273,15 +292,18 @@ export const fetchTaskPlatformLinks = async (): Promise<TaskPlatformLinkRecord[]
 // call respectively and together accounting for ~29% of all DB time that day — bigger than the
 // windowed `tasks` fetch itself (2026-12-15 fix) and bigger than every other query on the page.
 // App.tsx's loadData() now calls fetchTaskAssigneesForTasks/fetchTaskPlatformLinksForTasks here
-// instead, scoped to the same windowed task id set the tasks fetch already loaded.
+// instead, scoped to the same windowed task id set the tasks fetch already loaded — which is what
+// surfaced the chunking bug fixed above the same day (a wide-enough id list 400'd outright).
 export const fetchTaskPlatformLinksForTasks = async (taskIds: string[]): Promise<TaskPlatformLinkRecord[]> => {
   if (taskIds.length === 0) return [];
-  const { data, error } = await supabaseRaw
-    .from('task_platform_links')
-    .select('*')
-    .in('task_id', taskIds);
-  throwIfError(error, 'Unable to load task platforms.');
-  return (data as TaskPlatformLinkRecord[] | null) || [];
+  const results = await Promise.all(
+    chunk(taskIds, TASK_ID_FETCH_CHUNK_SIZE).map(async (idsChunk) => {
+      const { data, error } = await supabaseRaw.from('task_platform_links').select('*').in('task_id', idsChunk);
+      throwIfError(error, 'Unable to load task platforms.');
+      return (data as TaskPlatformLinkRecord[] | null) || [];
+    })
+  );
+  return results.flat();
 };
 
 export const setTaskPlatforms = async (taskId: string, platformIds: string[]): Promise<void> => {
