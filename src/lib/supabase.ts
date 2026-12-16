@@ -1413,12 +1413,12 @@ export const supabaseRaw: SupabaseClient = getRawSupabase();
 // row 1000 and disappear, while anyone staring at the code saw nothing wrong — the request
 // "succeeded" and returned data, just not all of it.
 //
-// Fix: page through with `.range()` until a page comes back shorter than the page size, which is
-// the only way to know you've reached the real end of the table (a short/empty page) rather than
-// an arbitrary server-side cutoff. Ordering by orderColumns makes the row ordering deterministic
-// across pages — without it, Postgres offers no guarantee that two separate `.range()` calls
-// against an un-ordered query see the same row order, which could silently skip or duplicate rows
-// exactly like the bug this is fixing.
+// Fix: page through until a page comes back shorter than the page size, which is the only way to
+// know you've reached the real end of the table (a short/empty page) rather than an arbitrary
+// server-side cutoff. Ordering by orderColumns makes the row ordering deterministic across pages —
+// without it, Postgres offers no guarantee that two separate page requests against an un-ordered
+// query see the same row order, which could silently skip or duplicate rows exactly like the bug
+// this is fixing.
 //
 // orderColumns defaults to ['id'], which fits most tables in this project (tasks, users, clients,
 // ...), but NOT every table has a single `id` primary key — task_assignees and task_platform_links,
@@ -1437,25 +1437,69 @@ export const supabaseRaw: SupabaseClient = getRawSupabase();
 // applied before paginating). Consolidated here so the pagination logic itself — page size, the
 // "short page means done" termination check, error short-circuiting — exists exactly once.
 //
-// buildPage is called once per page and must return a *fresh* query each time, with every filter
-// and .order() call already applied (this function only ever adds .range()) — Supabase/PostgREST
-// query builders are not safely reusable across calls once a terminal method like .range() has
-// been awaited on them, so each page needs its own freshly-built query object.
+// 2026-12-15 — switched from OFFSET pagination (`.range(from, from+999)`) to keyset/"seek"
+// pagination. Supabase's Query Performance report showed task_assignees/task_platform_links (both
+// fetched through fetchAllRows) averaging several SECONDS per page, worst case near Postgres's own
+// statement ceiling. The reason: OFFSET pagination asks Postgres for "skip N rows, then give me the
+// next 1000" — to honor that, Postgres (and every row's RLS check) has to walk through all N
+// skipped rows on EVERY page, not just the page actually returned. Page 1 re-walks nothing, but
+// page 5 re-walks 4000 rows just to throw them away, page 10 re-walks 9000, and so on — the cost
+// grows with the table, independent of how many rows are actually wanted. Keyset pagination instead
+// remembers the last row of the previous page (its orderColumns values) and asks for "everything
+// that sorts after THIS specific row" — Postgres can jump straight there using the same index that
+// already backs the .order() call, so every page costs about the same regardless of how deep into
+// the table it is.
 //
-// Behavior preserved exactly from every pre-consolidation caller: starts at offset 0, requests
+// buildPage is called once per page and must return a *fresh* query each time, with every filter
+// and .order() call already applied, plus the keyset condition for `cursor` when it isn't null
+// (this function only ever adds .limit()) — Supabase/PostgREST query builders are not safely
+// reusable across calls once a terminal method has been awaited on them, so each page needs its own
+// freshly-built query object. `cursor` is null for the first page and, after that, the previous
+// page's last row's orderColumns values in order (see applyKeysetCursor below for how a caller
+// should turn that into a filter).
+//
+// Behavior preserved exactly from every pre-consolidation caller in every other respect: requests
 // PAGE_SIZE (1000) rows at a time, stops the moment a page comes back shorter than PAGE_SIZE
 // (including an empty final/only page), and returns immediately with { data: null, error } on the
 // first page that errors (no partial results returned alongside an error, matching prior behavior).
+const PAGE_SIZE = 1000;
+
+// Builds the keyset ("seek") condition for the page after `cursor` (the previous page's last row's
+// orderColumns values, in order). For ascending orderColumns [c0, c1, ..., cn] and cursor values
+// [v0, v1, ..., vn], "everything that sorts strictly after this row" is:
+//   c0 > v0
+//   OR (c0 = v0 AND c1 > v1)
+//   OR (c0 = v0 AND c1 = v1 AND c2 > v2)
+//   ... and so on for however many columns the table's order needs (composite primary keys with no
+// single `id`, like task_assignees' (task_id, user_id), need every column; the common single-column
+// case reduces to a plain `.gt(col, value)`, no `.or()` needed at all.
+function applyKeysetCursor<
+  Q extends { gt: (col: string, val: unknown) => Q; or: (filter: string) => Q }
+>(query: Q, orderColumns: string[], cursor: unknown[]): Q {
+  if (orderColumns.length === 1) {
+    return query.gt(orderColumns[0], cursor[0]);
+  }
+  const clauses = orderColumns.map((col, i) => {
+    const gtPart = `${col}.gt.${cursor[i]}`;
+    if (i === 0) return gtPart;
+    const eqPrefix = orderColumns.slice(0, i).map((eqCol, j) => `${eqCol}.eq.${cursor[j]}`);
+    return `and(${eqPrefix.join(',')},${gtPart})`;
+  });
+  return query.or(clauses.join(','));
+}
+
 async function fetchPaginatedRows<T>(
-  buildPage: () => { range: (from: number, to: number) => PromiseLike<{ data: unknown; error: { message?: string } | null }> }
+  buildPage: (
+    cursor: unknown[] | null
+  ) => { limit: (n: number) => PromiseLike<{ data: unknown; error: { message?: string } | null }> },
+  orderColumns: string[] = ['id']
 ): Promise<{ data: T[] | null; error: { message?: string } | null }> {
-  const PAGE_SIZE = 1000;
   const allRows: T[] = [];
-  let from = 0;
+  let cursor: unknown[] | null = null;
 
   // eslint-disable-next-line no-constant-condition
   while (true) {
-    const { data, error } = await buildPage().range(from, from + PAGE_SIZE - 1);
+    const { data, error } = await buildPage(cursor).limit(PAGE_SIZE);
 
     if (error) return { data: null, error };
 
@@ -1463,7 +1507,8 @@ async function fetchPaginatedRows<T>(
     allRows.push(...rows);
 
     if (rows.length < PAGE_SIZE) break;
-    from += PAGE_SIZE;
+    const lastRow = rows[rows.length - 1] as unknown as Record<string, unknown>;
+    cursor = orderColumns.map((col) => lastRow[col]);
   }
 
   return { data: allRows, error: null };
@@ -1475,13 +1520,14 @@ export async function fetchAllRows<T>(
   select: string = '*',
   orderColumns: string[] = ['id']
 ): Promise<{ data: T[] | null; error: { message?: string } | null }> {
-  return fetchPaginatedRows<T>(() => {
+  return fetchPaginatedRows<T>((cursor) => {
     let query = client.from(table).select(select);
     for (const col of orderColumns) {
       query = query.order(col, { ascending: true });
     }
+    if (cursor) query = applyKeysetCursor(query, orderColumns, cursor);
     return query;
-  });
+  }, orderColumns);
 }
 
 // Same silent-1000-row-cap problem fetchAllRows solves, but for the opposite case: a handful of
@@ -1507,13 +1553,14 @@ export async function fetchRowsSince<T>(
   select: string = '*',
   orderColumns: string[] = ['id']
 ): Promise<{ data: T[] | null; error: { message?: string } | null }> {
-  return fetchPaginatedRows<T>(() => {
+  return fetchPaginatedRows<T>((cursor) => {
     let query = client.from(table).select(select).gte(dateColumn, sinceIso);
     for (const col of orderColumns) {
       query = query.order(col, { ascending: true });
     }
+    if (cursor) query = applyKeysetCursor(query, orderColumns, cursor);
     return query;
-  });
+  }, orderColumns);
 }
 
 // The on-demand counterpart to fetchRowsSince above: a narrow backfill for exactly the gap a
@@ -1530,13 +1577,14 @@ export async function fetchRowsInRange<T>(
   select: string = '*',
   orderColumns: string[] = ['id']
 ): Promise<{ data: T[] | null; error: { message?: string } | null }> {
-  return fetchPaginatedRows<T>(() => {
+  return fetchPaginatedRows<T>((cursor) => {
     let query = client.from(table).select(select).gte(dateColumn, fromIso).lte(dateColumn, toIso);
     for (const col of orderColumns) {
       query = query.order(col, { ascending: true });
     }
+    if (cursor) query = applyKeysetCursor(query, orderColumns, cursor);
     return query;
-  });
+  }, orderColumns);
 }
 
 // tasks-specific initial load: closed tasks whose completed_at falls on/after closedSinceIso
@@ -1568,7 +1616,7 @@ export async function fetchTasksWindowed<T>(
   select: string = '*',
   orderColumns: string[] = ['id']
 ): Promise<{ data: T[] | null; error: { message?: string } | null }> {
-  return fetchPaginatedRows<T>(() => {
+  return fetchPaginatedRows<T>((cursor) => {
     let query = client.from('tasks').select(select);
     if (openSinceIso) {
       const assignedIdsClause =
@@ -1584,8 +1632,9 @@ export async function fetchTasksWindowed<T>(
     for (const col of orderColumns) {
       query = query.order(col, { ascending: true });
     }
+    if (cursor) query = applyKeysetCursor(query, orderColumns, cursor);
     return query;
-  });
+  }, orderColumns);
 }
 
 // On-demand backfill for OPEN tasks only — the open-task mirror of fetchClosedTasksInRange below.
@@ -1599,13 +1648,14 @@ export async function fetchOpenTasksInRange<T>(
   select: string = '*',
   orderColumns: string[] = ['id']
 ): Promise<{ data: T[] | null; error: { message?: string } | null }> {
-  return fetchPaginatedRows<T>(() => {
+  return fetchPaginatedRows<T>((cursor) => {
     let query = client.from('tasks').select(select).neq('status', 'closed').gte('due_date', fromIso);
     for (const col of orderColumns) {
       query = query.order(col, { ascending: true });
     }
+    if (cursor) query = applyKeysetCursor(query, orderColumns, cursor);
     return query;
-  });
+  }, orderColumns);
 }
 
 // On-demand backfill for fetchTasksWindowed above: closed tasks whose completed_at falls within
@@ -1618,7 +1668,7 @@ export async function fetchClosedTasksInRange<T>(
   select: string = '*',
   orderColumns: string[] = ['id']
 ): Promise<{ data: T[] | null; error: { message?: string } | null }> {
-  return fetchPaginatedRows<T>(() => {
+  return fetchPaginatedRows<T>((cursor) => {
     let query = client
       .from('tasks')
       .select(select)
@@ -1628,8 +1678,9 @@ export async function fetchClosedTasksInRange<T>(
     for (const col of orderColumns) {
       query = query.order(col, { ascending: true });
     }
+    if (cursor) query = applyKeysetCursor(query, orderColumns, cursor);
     return query;
-  });
+  }, orderColumns);
 }
 
 // Board-wide date range (2026-12-15, owner-requested unification of the two on-demand backfills
@@ -1657,7 +1708,7 @@ export async function fetchTasksInDateRange<T>(
   select: string = '*',
   orderColumns: string[] = ['id']
 ): Promise<{ data: T[] | null; error: { message?: string } | null }> {
-  return fetchPaginatedRows<T>(() => {
+  return fetchPaginatedRows<T>((cursor) => {
     let query = client
       .from('tasks')
       .select(select)
@@ -1668,8 +1719,9 @@ export async function fetchTasksInDateRange<T>(
     for (const col of orderColumns) {
       query = query.order(col, { ascending: true });
     }
+    if (cursor) query = applyKeysetCursor(query, orderColumns, cursor);
     return query;
-  });
+  }, orderColumns);
 }
 
 // Dev-only: expose supabase globally for browser verification and direct security testing
