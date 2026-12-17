@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { DailyOperationsModule } from './DailyOperationsModule';
 import type { UserRecord, ClientRecord, TaskRecord } from '../types/database';
 
@@ -342,5 +342,104 @@ describe('DailyOperationsModule — Manager View workload summary', () => {
     });
     fireEvent.click(screen.getByText('Manager View'));
     expect(screen.getByText('N/A')).toBeInTheDocument();
+  });
+});
+
+describe('DailyOperationsModule — "Log Today\'s Activity" form', () => {
+  it('opens via "Log Today\'s Activity" and submits a new daily log for the effective employee', async () => {
+    const onCreateDailyLog = vi.fn().mockResolvedValue('new-log-id');
+    renderModule({
+      currentUser: user({ id: 'u1' }),
+      onCreateDailyLog,
+    });
+    fireEvent.click(screen.getByText("Log Today's Activity"));
+    expect(screen.getByText('Daily Activity Log')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByPlaceholderText(/Write a summary/), {
+      target: { value: 'Worked on SEO audits.' },
+    });
+    fireEvent.click(screen.getByText('Save Daily Report'));
+
+    await waitFor(() => expect(onCreateDailyLog).toHaveBeenCalledTimes(1));
+    expect(onCreateDailyLog).toHaveBeenCalledWith(
+      expect.objectContaining({
+        user_id: 'u1',
+        summary_text: 'Worked on SEO audits.',
+        linked_task_ids: [],
+        client_id: null,
+      })
+    );
+  });
+
+  it('does not submit when the summary is left empty (required field)', () => {
+    const onCreateDailyLog = vi.fn();
+    renderModule({ onCreateDailyLog });
+    fireEvent.click(screen.getByText("Log Today's Activity"));
+    fireEvent.click(screen.getByText('Save Daily Report'));
+    expect(onCreateDailyLog).not.toHaveBeenCalled();
+  });
+
+  it('lists the effective employee\'s own tasks as linkable checkboxes, marking ones completed on the log date', () => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const tasks = [
+      task({ id: 't1', assigned_to: 'u1', title: 'Finished task', status: 'completed', completed_at: `${todayIso}T10:00:00Z` }),
+      task({ id: 't2', assigned_to: 'u1', title: 'Still open task', status: 'todo' }),
+    ];
+    renderModule({ tasks, currentUser: user({ id: 'u1' }) });
+    fireEvent.click(screen.getByText("Log Today's Activity"));
+    expect(screen.getByText('Finished task')).toBeInTheDocument();
+    expect(screen.getAllByText('Still open task').length).toBeGreaterThan(0);
+    expect(screen.getByText('Completed this day')).toBeInTheDocument();
+  });
+
+  it('checking a linked task includes its id in the submitted linked_task_ids', async () => {
+    const onCreateDailyLog = vi.fn().mockResolvedValue('new-log-id');
+    const tasks = [task({ id: 't1', assigned_to: 'u1', title: 'Write SEO brief', status: 'todo' })];
+    renderModule({ tasks, currentUser: user({ id: 'u1' }), onCreateDailyLog });
+    fireEvent.click(screen.getByText("Log Today's Activity"));
+    fireEvent.change(screen.getByPlaceholderText(/Write a summary/), { target: { value: 'Did the brief.' } });
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByText('Save Daily Report'));
+
+    await waitFor(() => expect(onCreateDailyLog).toHaveBeenCalledTimes(1));
+    expect(onCreateDailyLog).toHaveBeenCalledWith(
+      expect.objectContaining({ linked_task_ids: ['t1'] })
+    );
+  });
+
+  it('Cancel closes the form without creating a log', () => {
+    const onCreateDailyLog = vi.fn();
+    renderModule({ onCreateDailyLog });
+    fireEvent.click(screen.getByText("Log Today's Activity"));
+    fireEvent.change(screen.getByPlaceholderText(/Write a summary/), { target: { value: 'Draft text' } });
+    fireEvent.click(screen.getByText('Cancel'));
+    expect(screen.queryByText('Daily Activity Log')).not.toBeInTheDocument();
+    expect(onCreateDailyLog).not.toHaveBeenCalled();
+  });
+});
+
+describe('DailyOperationsModule — "Log Extra Effort" form', () => {
+  it('is only offered for the viewer\'s own board, never while viewing someone else\'s (self-reported only)', () => {
+    const users = [
+      user({ id: 'lead1', name: 'Team Lead', role: 'seo_team_lead', team: 'SEO' }),
+      user({ id: 'agent1', name: 'Agent One', role: 'seo_agent', team: 'SEO' }),
+    ];
+    renderModule({
+      users,
+      taskDirectoryUsers: users,
+      currentUser: user({ id: 'lead1', name: 'Team Lead', role: 'seo_team_lead', team: 'SEO' }),
+      onCreateExtraNote: vi.fn(),
+    });
+    // A manager's own default view (effectiveEmployee === currentUser) shows the button...
+    expect(screen.getByText('Log Extra Effort')).toBeInTheDocument();
+    // ...but switching the Active Employee selector to someone else hides it.
+    const employeeSelect = screen.getByDisplayValue('Team Lead (SEO)');
+    fireEvent.change(employeeSelect, { target: { value: 'agent1' } });
+    expect(screen.queryByText('Log Extra Effort')).not.toBeInTheDocument();
+  });
+
+  it('is not offered at all when onCreateExtraNote is not supplied', () => {
+    renderModule({ currentUser: user({ id: 'u1' }) });
+    expect(screen.queryByText('Log Extra Effort')).not.toBeInTheDocument();
   });
 });
