@@ -3,7 +3,7 @@ import type { ComponentProps } from 'react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { CapacityManagement } from './CapacityManagement';
-import type { UserRecord, ClientRecord, TaskRecord, TaskAssigneeRecord, AssignmentRecord } from '../types/database';
+import type { UserRecord, ClientRecord, TaskRecord, TaskAssigneeRecord, AssignmentRecord, CapacityLogRecord } from '../types/database';
 
 // New test file: CapacityManagement.tsx (1823 lines) had no test at all. It's the capacity/
 // workload dashboard every team lead and executive uses daily, built on the same shared
@@ -42,6 +42,20 @@ function user(overrides: Partial<UserRecord> = {}): UserRecord {
 
 function client(overrides: Partial<ClientRecord> = {}): ClientRecord {
   return { id: 'c1', name: 'Natural Glow', status: 'active', ...overrides } as ClientRecord;
+}
+
+function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
+  return {
+    id: 't1',
+    client_id: 'c1',
+    title: 'Task',
+    description: '',
+    created_by: 'u1',
+    status: 'todo',
+    due_date: '2026-12-20',
+    priority: 'medium',
+    ...overrides,
+  } as TaskRecord;
 }
 
 function baseProps(overrides: Partial<ComponentProps<typeof CapacityManagement>> = {}) {
@@ -251,5 +265,148 @@ describe('CapacityManagement — daily task target edit flow (creative roles)', 
     const users = [user({ id: 'gd1', name: 'Graphic Designer One', role: 'graphic_designer', team: 'Creative & Design' })];
     renderPage({ users, currentUser: user({ id: 'exec1', role: 'executive' }) });
     expect(screen.queryByTitle('Edit daily task target (RLS Authorized)')).not.toBeInTheDocument();
+  });
+});
+
+describe('CapacityManagement — Matrix view', () => {
+  it('lists the same filtered employees in a table, and its "Edit Capacity" action starts the same edit flow used by the card view', () => {
+    const onUpdateUserCapacity = vi.fn().mockResolvedValue(undefined);
+    const users = [user({ id: 'agent1', name: 'Nadia AM', role: 'am_agent', team: 'Account Management', capacity_limit: 10 })];
+    renderPage({ users, currentUser: user({ id: 'exec1', role: 'executive' }), onUpdateUserCapacity });
+
+    fireEvent.click(screen.getByText('Detailed Team Matrix'));
+    expect(screen.getByText('Nadia AM')).toBeInTheDocument();
+    expect(screen.getByText('Employee')).toBeInTheDocument(); // table header
+
+    fireEvent.click(screen.getByText('Edit Capacity'));
+    // The Matrix view's own row has no inline edit form (only the Cards view renders one) —
+    // switching back to Cards confirms the same editingUserId state was set by this click.
+    fireEvent.click(screen.getByText('Employee Cards'));
+    expect(screen.getByText('Edit capacity limit:')).toBeInTheDocument();
+
+    const input = screen.getByDisplayValue('10');
+    fireEvent.change(input, { target: { value: '12' } });
+    fireEvent.click(screen.getByText('Confirm Capacity'));
+
+    expect(onUpdateUserCapacity).toHaveBeenCalledWith('agent1', 12);
+  });
+
+  it('shows "Leads only" instead of an edit action for a viewer outside canModifyCapacity', () => {
+    const users = [user({ id: 'gd1', name: 'Graphic Designer One', role: 'graphic_designer', team: 'Creative & Design' })];
+    renderPage({ users, currentUser: user({ id: 'mm1', role: 'marketing_manager', team: 'Marketing' }) });
+    fireEvent.click(screen.getByText('Detailed Team Matrix'));
+    expect(screen.getByText('Leads only')).toBeInTheDocument();
+    expect(screen.queryByText('Edit Capacity')).not.toBeInTheDocument();
+  });
+});
+
+describe('CapacityManagement — Logs view', () => {
+  it('shows the empty-state message when there are no capacity logs', () => {
+    renderPage({ currentUser: user({ id: 'exec1', role: 'executive' }) });
+    fireEvent.click(screen.getByText('Capacity Logs'));
+    expect(screen.getByText('No capacity logs recorded yet.')).toBeInTheDocument();
+  });
+
+  it('lists each capacity log row with the employee name and a real utilization rate', () => {
+    const users = [user({ id: 'agent1', name: 'Nadia AM', role: 'am_agent', capacity_limit: 10 })];
+    const capacityLogs: CapacityLogRecord[] = [
+      { id: 'log1', agent_id: 'agent1', date: '2026-12-10', active_clients_count: 8 } as CapacityLogRecord,
+    ];
+    renderPage({ users, capacityLogs, currentUser: user({ id: 'exec1', role: 'executive' }) });
+    fireEvent.click(screen.getByText('Capacity Logs'));
+
+    expect(screen.getByText('Nadia AM')).toBeInTheDocument();
+    expect(screen.getByText('2026-12-10')).toBeInTheDocument();
+    expect(screen.getByText('8 of 10')).toBeInTheDocument();
+    expect(screen.getByText('80% utilized')).toBeInTheDocument();
+  });
+
+  it('shows the "Log Capacity" action only for a viewer who can modify capacity', () => {
+    renderPage({ currentUser: user({ id: 'mm1', role: 'marketing_manager', team: 'Marketing' }) });
+    fireEvent.click(screen.getByText('Capacity Logs'));
+    expect(screen.queryByText('Log Capacity')).not.toBeInTheDocument();
+  });
+});
+
+describe('CapacityManagement — New Capacity Log modal', () => {
+  it('defaults the employee dropdown to a department-scoped list for a team lead, and submits via onLogCapacity', async () => {
+    const onLogCapacity = vi.fn().mockResolvedValue(undefined);
+    const users = [
+      user({ id: 'lead1', name: 'AM Lead', role: 'am_team_lead', team: 'Account Management' }),
+      user({ id: 'agent1', name: 'Nadia AM', role: 'am_agent', team: 'Account Management' }),
+      user({ id: 'seoagent', name: 'Hossam SEO', role: 'seo_agent', team: 'SEO' }),
+    ];
+    renderPage({
+      users,
+      currentUser: user({ id: 'lead1', role: 'am_team_lead', team: 'Account Management' }),
+      onLogCapacity,
+    });
+
+    fireEvent.click(screen.getByText('Capacity Logs'));
+    fireEvent.click(screen.getByText('Log Capacity'));
+    expect(screen.getByText('Log New Capacity Reading')).toBeInTheDocument();
+    // Only Account Management names should be selectable — not the SEO agent.
+    expect(screen.queryByText(/Hossam SEO/)).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByDisplayValue(4), { target: { value: '7' } });
+    fireEvent.click(screen.getByText('Save Log to Supabase'));
+
+    expect(onLogCapacity).toHaveBeenCalled();
+    expect(onLogCapacity.mock.calls[0][2]).toBe(7);
+  });
+
+  it('shows a non-blocking over-capacity warning but still allows submitting', () => {
+    const onLogCapacity = vi.fn().mockResolvedValue(undefined);
+    const users = [user({ id: 'agent1', name: 'Nadia AM', role: 'am_agent', team: 'Account Management', capacity_limit: 10 })];
+    renderPage({
+      users,
+      currentUser: user({ id: 'exec1', role: 'executive' }),
+      onLogCapacity,
+    });
+
+    fireEvent.click(screen.getByText('Capacity Logs'));
+    fireEvent.click(screen.getByText('Log Capacity'));
+    fireEvent.change(screen.getByDisplayValue(4), { target: { value: '20' } });
+
+    expect(screen.getByText(/would put Nadia AM over their capacity limit/)).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Save Log to Supabase'));
+    expect(onLogCapacity).toHaveBeenCalled();
+  });
+});
+
+describe('CapacityManagement — Employee Dashboard drilldown', () => {
+  it('opens from the card\'s "View X\'s Dashboard" button, showing assigned clients and delivered tasks, and closes via the X button', () => {
+    const onEnsureUserDeliveredTasksLoaded = vi.fn().mockResolvedValue(undefined);
+    const users = [user({ id: 'agent1', name: 'Nadia AM', role: 'am_agent', team: 'Account Management' })];
+    const clients = [client({ id: 'c1', name: 'Natural Glow' })];
+    const tasks = [task({ id: 't1', title: 'Deliver report', client_id: 'c1', status: 'completed' })];
+    renderPage({
+      users,
+      clients,
+      tasks,
+      assignments: [{ id: 'a1', client_id: 'c1', agent_id: 'agent1' } as AssignmentRecord],
+      taskAssignees: [{ task_id: 't1', user_id: 'agent1' } as TaskAssigneeRecord],
+      currentUser: user({ id: 'exec1', role: 'executive' }),
+      onEnsureUserDeliveredTasksLoaded,
+    });
+
+    fireEvent.click(screen.getByText("View Nadia AM's Dashboard"));
+    expect(onEnsureUserDeliveredTasksLoaded).toHaveBeenCalledWith('agent1');
+    expect(screen.getByText("Nadia AM's Dashboard")).toBeInTheDocument();
+    expect(screen.getAllByText('Natural Glow').length).toBeGreaterThan(0);
+    expect(screen.getByText('• Deliver report')).toBeInTheDocument();
+
+    const closeButtons = screen.getAllByRole('button', { name: '' });
+    fireEvent.click(closeButtons[closeButtons.length - 1]);
+    expect(screen.queryByText("Nadia AM's Dashboard")).not.toBeInTheDocument();
+  });
+
+  it('hides the Clients section for a creative-role drilldown (delivered tasks only)', () => {
+    const users = [user({ id: 'gd1', name: 'Graphic Designer One', role: 'graphic_designer', team: 'Creative & Design' })];
+    renderPage({ users, currentUser: user({ id: 'exec1', role: 'executive' }) });
+
+    fireEvent.click(screen.getByText("View Graphic Designer One's Dashboard"));
+    expect(screen.getByText("Graphic Designer One's Dashboard")).toBeInTheDocument();
+    expect(screen.queryByText(/^Clients \(/)).not.toBeInTheDocument();
   });
 });
