@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { render, screen, fireEvent } from '@testing-library/react';
 import { ClientDashboard } from './ClientDashboard';
 import type { UserRecord, ClientRecord } from '../types/database';
 
@@ -319,5 +319,82 @@ describe('ClientDashboard — Service Briefs tab', () => {
       currentUser: user({ id: 'seo1', role: 'seo_agent' }),
     });
     expect(screen.queryByText('Client Access')).not.toBeInTheDocument();
+  });
+});
+
+describe('ClientDashboard — client status lifecycle transitions', () => {
+  it('"Mark as Active" is offered for an onboarding client and calls onUpdateClientStatus(id, "active")', () => {
+    const onUpdateClientStatus = vi.fn().mockResolvedValue(undefined);
+    renderDashboard({
+      client: client({ status: 'onboarding' }),
+      currentUser: user({ role: 'executive' }),
+      onUpdateClientStatus,
+    });
+    fireEvent.click(screen.getByText('Mark as Active'));
+    expect(onUpdateClientStatus).toHaveBeenCalledWith('c1', 'active', undefined);
+  });
+
+  it('a department agent (no lifecycle-management rights) never sees "Mark as Active", even for an onboarding client', () => {
+    renderDashboard({
+      client: client({ status: 'onboarding' }),
+      currentUser: user({ role: 'seo_agent' }),
+      onUpdateClientStatus: vi.fn(),
+    });
+    expect(screen.queryByText('Mark as Active')).not.toBeInTheDocument();
+  });
+
+  it('an am_agent not assigned to this client cannot transition its status either (no "Move to Renewal")', () => {
+    renderDashboard({
+      client: client({ status: 'active', am_agent_id: 'other-agent' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+      onUpdateClientStatus: vi.fn(),
+    });
+    expect(screen.queryByText('Move to Renewal')).not.toBeInTheDocument();
+  });
+
+  it('"Confirm Renewal" is blocked with a message when the client has no renewal_date set', () => {
+    renderDashboard({
+      client: client({ status: 'renewal', renewal_date: null as any }),
+      currentUser: user({ role: 'executive' }),
+      onConfirmClientRenewal: vi.fn(),
+    });
+    fireEvent.click(screen.getByText('Confirm Renewal'));
+    expect(screen.getByText(/This client has no renewal date set/)).toBeInTheDocument();
+  });
+
+  it('"Confirm Renewal" opens a blank new-date mini-form (no +1-year default) and disables Confirm until a date is entered', () => {
+    const { container } = renderDashboard({
+      client: client({ status: 'renewal', renewal_date: '2026-12-25' }),
+      currentUser: user({ role: 'executive' }),
+      onConfirmClientRenewal: vi.fn().mockResolvedValue(undefined),
+    });
+    fireEvent.click(screen.getByText('Confirm Renewal'));
+    const dateInput = container.querySelector('input[type="date"]') as HTMLInputElement;
+    expect(dateInput.value).toBe('');
+    expect(screen.getByRole('button', { name: 'Confirm' })).toBeDisabled();
+  });
+
+  it('a Closed client offers "Reopen Client" to someone with lifecycle-management rights', () => {
+    renderDashboard({
+      client: client({ status: 'closed' }),
+      currentUser: user({ role: 'am_team_lead' }),
+      onReopenClient: vi.fn(),
+    });
+    expect(screen.getByText(/Reopen Client/)).toBeInTheDocument();
+  });
+
+  it('reopening with a reopen date earlier than the original stop date is rejected with a validation message, and onReopenClient is never called', () => {
+    const onReopenClient = vi.fn();
+    const { container } = renderDashboard({
+      client: client({ status: 'closed', churned_at: '2026-11-01T00:00:00Z' }),
+      currentUser: user({ role: 'am_team_lead' }),
+      onReopenClient,
+    });
+    fireEvent.click(screen.getByText('Reopen Client'));
+    const reopenDateInput = container.querySelector('input[type="date"]') as HTMLInputElement;
+    fireEvent.change(reopenDateInput, { target: { value: '2026-10-01' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Reopen' }));
+    expect(screen.getByText(/cannot be earlier than the Stop Date/)).toBeInTheDocument();
+    expect(onReopenClient).not.toHaveBeenCalled();
   });
 });
