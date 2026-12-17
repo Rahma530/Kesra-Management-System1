@@ -397,4 +397,55 @@ describe('ClientDashboard — client status lifecycle transitions', () => {
     expect(screen.getByText(/cannot be earlier than the Stop Date/)).toBeInTheDocument();
     expect(onReopenClient).not.toHaveBeenCalled();
   });
+
+  it('"Mark as Closed" (churn) requires a Closure Reason before "Confirm Closure" is enabled, and calls onUpdateClientStatus with the reason + stop date once filled', () => {
+    const onUpdateClientStatus = vi.fn().mockResolvedValue(undefined);
+    renderDashboard({
+      client: client({ status: 'active' }),
+      currentUser: user({ role: 'executive' }),
+      onUpdateClientStatus,
+    });
+    fireEvent.click(screen.getByText('Mark as Closed'));
+    const confirmClosureButton = screen.getByRole('button', { name: 'Confirm Closure' });
+    expect(confirmClosureButton).toBeDisabled();
+
+    fireEvent.change(screen.getByPlaceholderText(/Budget cuts/), { target: { value: 'Budget cuts' } });
+    expect(confirmClosureButton).toBeEnabled();
+    fireEvent.click(confirmClosureButton);
+    expect(onUpdateClientStatus).toHaveBeenCalledWith(
+      'c1',
+      'closed',
+      expect.objectContaining({ churn_reason: 'Budget cuts' })
+    );
+  });
+
+  it('"Place on Hold…" requires both a Hold Start and Expected Hold End date; "Confirm Hold" stays disabled with only one filled', () => {
+    renderDashboard({
+      client: client({ status: 'active' }),
+      currentUser: user({ role: 'executive' }),
+      onUpdateClientStatus: vi.fn().mockResolvedValue(undefined),
+    });
+    fireEvent.click(screen.getByText('Place on Hold…'));
+    const confirmHoldButton = screen.getByRole('button', { name: 'Confirm Hold' });
+    // Hold Start Date is pre-filled with today by the opening click, so only End Date is missing.
+    expect(confirmHoldButton).toBeDisabled();
+  });
+
+  it('once both Hold dates are filled in, "Confirm Hold" calls onUpdateClientStatus with status "paused" and the entered dates', () => {
+    const onUpdateClientStatus = vi.fn().mockResolvedValue(undefined);
+    const { container } = renderDashboard({
+      client: client({ status: 'active' }),
+      currentUser: user({ role: 'executive' }),
+      onUpdateClientStatus,
+    });
+    fireEvent.click(screen.getByText('Place on Hold…'));
+    const dateInputs = container.querySelectorAll('input[type="date"]');
+    fireEvent.change(dateInputs[1], { target: { value: '2027-01-15' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Hold' }));
+    expect(onUpdateClientStatus).toHaveBeenCalledWith(
+      'c1',
+      'paused',
+      expect.objectContaining({ hold_expected_end_on: '2027-01-15' })
+    );
+  });
 });
