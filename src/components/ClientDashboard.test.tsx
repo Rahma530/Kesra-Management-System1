@@ -69,6 +69,19 @@ function client(overrides: Partial<ClientRecord> = {}): ClientRecord {
   } as ClientRecord;
 }
 
+function brief(overrides: Partial<import('../types/database').BriefRecord> = {}) {
+  return {
+    id: 'b1',
+    client_id: 'c1',
+    service_type: 'seo',
+    fields: {},
+    submitted_by: 'u1',
+    version: 1,
+    submitted_at: null,
+    ...overrides,
+  } as import('../types/database').BriefRecord;
+}
+
 function baseProps(overrides: Partial<ComponentProps<typeof ClientDashboard>> = {}) {
   return {
     client: client(),
@@ -238,5 +251,73 @@ describe('ClientDashboard — Assigned Team tab', () => {
       onAssignServiceAgent: vi.fn().mockResolvedValue(undefined),
     });
     expect(screen.getByText('Select a specialist...')).toBeInTheDocument();
+  });
+});
+
+describe('ClientDashboard — Service Briefs tab', () => {
+  it('a role with no brief access at all (e.g. sales) sees "Brief Access Restricted", not the brief sub-tabs', () => {
+    renderDashboard({ initialTab: 'briefs', currentUser: user({ role: 'sales' }) });
+    expect(screen.getByText('Brief Access Restricted')).toBeInTheDocument();
+  });
+
+  it('a brief-eligible role (e.g. seo_agent) sees "Awaiting AM Agent Assignment" when the client has no AM agent yet', () => {
+    renderDashboard({
+      initialTab: 'briefs',
+      client: client({ am_agent_id: null as any }),
+      currentUser: user({ role: 'seo_agent' }),
+    });
+    expect(screen.getByText('Awaiting AM Agent Assignment')).toBeInTheDocument();
+  });
+
+  it('once an AM agent is assigned, an am_agent sees the per-service brief sub-tabs instead', () => {
+    renderDashboard({
+      initialTab: 'briefs',
+      client: client({ services: ['seo'], am_agent_id: 'me' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+    });
+    expect(screen.getByText('SEO Brief')).toBeInTheDocument();
+    expect(screen.queryByText('Brief Access Restricted')).not.toBeInTheDocument();
+    expect(screen.queryByText('Awaiting AM Agent Assignment')).not.toBeInTheDocument();
+  });
+
+  it('a department agent (seo_agent) sees an unsubmitted brief as "Pending", never its real draft content/progress', () => {
+    renderDashboard({
+      initialTab: 'briefs',
+      client: client({ services: ['seo'], am_agent_id: 'agent1' }),
+      briefs: [brief({ service_type: 'seo', submitted_at: null })],
+      currentUser: user({ id: 'seo1', role: 'seo_agent' }),
+    });
+    const seoBriefButton = screen.getByText('SEO Brief').closest('button')!;
+    expect(seoBriefButton.querySelector('[title="Pending"]')).toBeTruthy();
+  });
+
+  it('once that brief is submitted, the same department agent sees its real review status instead of "Pending"', () => {
+    renderDashboard({
+      initialTab: 'briefs',
+      client: client({ services: ['seo'], am_agent_id: 'agent1' }),
+      briefs: [brief({ service_type: 'seo', submitted_at: '2026-12-01T00:00:00Z' })],
+      currentUser: user({ id: 'seo1', role: 'seo_agent' }),
+    });
+    const seoBriefButton = screen.getByText('SEO Brief').closest('button')!;
+    expect(seoBriefButton.querySelector('[title="Pending"]')).toBeFalsy();
+    expect(seoBriefButton.querySelector('[title="Submitted — no review issues"]')).toBeTruthy();
+  });
+
+  it('the "Client Access" selector is offered to an am_agent', () => {
+    renderDashboard({
+      initialTab: 'briefs',
+      client: client({ services: ['seo'], am_agent_id: 'agent1' }),
+      currentUser: user({ id: 'agent1', role: 'am_agent' }),
+    });
+    expect(screen.getByText('Client Access')).toBeInTheDocument();
+  });
+
+  it('the "Client Access" selector is NOT offered to a plain department agent', () => {
+    renderDashboard({
+      initialTab: 'briefs',
+      client: client({ services: ['seo'], am_agent_id: 'agent1' }),
+      currentUser: user({ id: 'seo1', role: 'seo_agent' }),
+    });
+    expect(screen.queryByText('Client Access')).not.toBeInTheDocument();
   });
 });
