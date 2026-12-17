@@ -26,7 +26,15 @@ vi.mock('./DailyLogAttachmentsPreview', () => ({ DailyLogAttachmentsPreview: () 
 vi.mock('./DailyLogAttachmentsList', () => ({ DailyLogAttachmentsList: () => <div data-testid="mock-daily-log-attachments-list" /> }));
 vi.mock('./DateRangeFilterControl', () => ({ DateRangeFilterControl: () => <div data-testid="mock-date-range-filter" /> }));
 vi.mock('./TaskAttachmentPicker', () => ({ TaskAttachmentPicker: () => <div data-testid="mock-task-attachment-picker" /> }));
-vi.mock('./TaskDeleteConfirmModal', () => ({ TaskDeleteConfirmModal: () => <div data-testid="mock-task-delete-confirm-modal" /> }));
+vi.mock('./TaskDeleteConfirmModal', () => ({
+  TaskDeleteConfirmModal: (props: any) => (
+    <div data-testid="mock-task-delete-confirm-modal">
+      <span>{props.taskNames?.join(', ')}</span>
+      <button onClick={props.onConfirm}>Confirm Delete</button>
+      <button onClick={props.onClose}>Cancel Delete</button>
+    </div>
+  ),
+}));
 
 function user(overrides: Partial<UserRecord> = {}): UserRecord {
   return {
@@ -484,5 +492,64 @@ describe('DailyOperationsModule — Task Details modal', () => {
     fireEvent.click(screen.getByText('Close'));
     expect(screen.queryByText('Update task stage:')).not.toBeInTheDocument();
     expect(onUpdateTaskStatus).not.toHaveBeenCalled();
+  });
+});
+
+describe('DailyOperationsModule — Blockers Hub: Resolve & Resume and hard delete', () => {
+  it('"Resolve & Resume" calls onUpdateTask to move the task back to in_progress', async () => {
+    const onUpdateTask = vi.fn().mockResolvedValue(undefined);
+    const tasks = [task({ id: 't1', title: 'Blocked task', assigned_to: 'u1', status: 'blocked' })];
+    renderModule({ tasks, currentUser: user({ id: 'u1' }), onUpdateTask });
+    fireEvent.click(screen.getByText('Blockers Hub'));
+    fireEvent.click(screen.getByText('Resolve & Resume'));
+    await waitFor(() =>
+      expect(onUpdateTask).toHaveBeenCalledWith('t1', { status: 'in_progress' })
+    );
+  });
+
+  it('the hard-delete icon in Blockers Hub is offered only to executive/head_of_technical, and only when onHardDeleteTasks is supplied', () => {
+    const tasks = [task({ id: 't1', title: 'Blocked task', assigned_to: 'u1', status: 'blocked' })];
+    renderModule({
+      tasks,
+      currentUser: user({ role: 'executive' }),
+      onHardDeleteTasks: vi.fn(),
+    });
+    fireEvent.click(screen.getByText('Blockers Hub'));
+    expect(screen.getByTitle('Delete Task')).toBeInTheDocument();
+  });
+
+  it('the hard-delete icon is absent for an am_team_lead even with onHardDeleteTasks supplied (role not in canHardDeleteTasks)', () => {
+    const tasks = [task({ id: 't1', title: 'Blocked task', assigned_to: 'u1', status: 'blocked' })];
+    renderModule({
+      tasks,
+      currentUser: user({ role: 'am_team_lead' }),
+      onHardDeleteTasks: vi.fn(),
+    });
+    fireEvent.click(screen.getByText('Blockers Hub'));
+    expect(screen.queryByTitle('Delete Task')).not.toBeInTheDocument();
+  });
+
+  it('the hard-delete icon is absent for an executive when onHardDeleteTasks is not supplied at all', () => {
+    const tasks = [task({ id: 't1', title: 'Blocked task', assigned_to: 'u1', status: 'blocked' })];
+    renderModule({ tasks, currentUser: user({ role: 'executive' }) });
+    fireEvent.click(screen.getByText('Blockers Hub'));
+    expect(screen.queryByTitle('Delete Task')).not.toBeInTheDocument();
+  });
+
+  it('clicking the delete icon opens the (mocked) confirm modal naming the task, and confirming calls onHardDeleteTasks', async () => {
+    const onHardDeleteTasks = vi.fn().mockResolvedValue(undefined);
+    const tasks = [task({ id: 't1', title: 'Blocked task', assigned_to: 'u1', status: 'blocked' })];
+    renderModule({
+      tasks,
+      currentUser: user({ role: 'executive' }),
+      onHardDeleteTasks,
+    });
+    fireEvent.click(screen.getByText('Blockers Hub'));
+    fireEvent.click(screen.getByTitle('Delete Task'));
+    const deleteModal = screen.getByTestId('mock-task-delete-confirm-modal');
+    expect(deleteModal).toBeInTheDocument();
+    expect(within(deleteModal).getByText('Blocked task')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('Confirm Delete'));
+    await waitFor(() => expect(onHardDeleteTasks).toHaveBeenCalledWith(['t1']));
   });
 });
