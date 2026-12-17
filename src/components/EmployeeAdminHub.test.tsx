@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
 import { EmployeeAdminHub } from './EmployeeAdminHub';
 import type { UserRecord, ClientRecord, TaskRecord } from '../types/database';
+import { getRoleInfo } from '../data/roles';
 
 // New test file: EmployeeAdminHub.tsx (1211 lines) had no test at all. Unlike most other
 // untested screens in this app it does NOT embed ClientDashboard, so it's fully testable without
@@ -220,5 +221,93 @@ describe('EmployeeAdminHub — deactivate flow', () => {
     const users = [user({ id: 'exec1', name: 'Boss Executive', role: 'executive', auth_id: 'auth-exec1' })];
     renderHub({ users, currentUser: user({ id: 'exec1', role: 'executive' }) });
     expect(screen.queryByTitle('Deactivate')).not.toBeInTheDocument();
+  });
+});
+
+describe('EmployeeAdminHub — Bulk Upload (CSV)', () => {
+  function csvFile(csv: string) {
+    return new File([csv], 'employees.csv', { type: 'text/csv' });
+  }
+
+  function selectBulkFile(container: HTMLElement, file: File) {
+    fireEvent.click(screen.getByText('Bulk Upload (CSV / Excel)'));
+    const input = container.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [file] } });
+  }
+
+  it('processes every row independently: missing name, bad email, bad role, duplicate email (existing + in-file), bad capacity, and a real add', async () => {
+    const onAddEmployee = vi.fn().mockResolvedValue(undefined);
+    const users = [user({ id: 'existing1', email: 'taken@agency.com' })];
+    const { container } = renderHub({ users, onAddEmployee });
+
+    const csv = [
+      'name,email,role,team,manager_id,capacity_limit',
+      ',missing-name@agency.com,am_agent,,,',
+      'Bad Email,not-an-email,am_agent,,,',
+      'Bad Role,badrole@agency.com,not_a_real_role,,,',
+      'Already Exists,TAKEN@agency.com,am_agent,,,',
+      'First Of Pair,pair@agency.com,am_agent,,,',
+      'Second Of Pair,pair@agency.com,am_agent,,,',
+      'Bad Capacity,badcap@agency.com,am_agent,,,not-a-number',
+      'Good Row,good@agency.com,am_agent,Account Management,,5',
+    ].join('\n');
+
+    selectBulkFile(container, csvFile(csv));
+
+    // Results table fills in live, row by row, as each async insert resolves — wait for the
+    // final summary line rather than any single row.
+    // "First Of Pair" is itself a valid, never-before-seen row, so it is actually added — only
+    // its *second* occurrence ("Second Of Pair") gets skipped as a duplicate. So 2 rows are
+    // added (First Of Pair + Good Row) and 6 are skipped.
+    expect(await screen.findByText('2 added')).toBeInTheDocument();
+    expect(screen.getByText('6 skipped')).toBeInTheDocument();
+    expect(screen.getByText('0 failed')).toBeInTheDocument();
+
+    expect(screen.getByText('Missing name')).toBeInTheDocument();
+    expect(screen.getByText('Missing or invalid email')).toBeInTheDocument();
+    expect(screen.getByText('Invalid role "not_a_real_role"')).toBeInTheDocument();
+    // Both the pre-existing employee's email and the second occurrence within the file itself
+    // are reported as duplicates (two separate rows hit this reason).
+    expect(screen.getAllByText('Duplicate email').length).toBe(2);
+    expect(screen.getByText('capacity_limit is not a number')).toBeInTheDocument();
+
+    expect(onAddEmployee).toHaveBeenCalledTimes(2);
+    expect(onAddEmployee).toHaveBeenCalledWith({
+      name: 'First Of Pair',
+      email: 'pair@agency.com',
+      role: 'am_agent',
+      team: getRoleInfo('am_agent').team,
+      manager_id: null,
+      capacity_limit: null,
+    });
+    expect(onAddEmployee).toHaveBeenCalledWith({
+      name: 'Good Row',
+      email: 'good@agency.com',
+      role: 'am_agent',
+      team: 'Account Management',
+      manager_id: null,
+      capacity_limit: 5,
+    });
+  });
+
+  it('reports a row as failed (not fatal to the rest of the file) when onAddEmployee rejects for that row', async () => {
+    const onAddEmployee = vi.fn().mockRejectedValue(new Error('Server said no'));
+    const { container } = renderHub({ onAddEmployee });
+
+    const csv = ['name,email,role', 'Will Fail,fail@agency.com,am_agent'].join('\n');
+    selectBulkFile(container, csvFile(csv));
+
+    expect(await screen.findByText('1 failed')).toBeInTheDocument();
+    expect(screen.getByText('Server said no')).toBeInTheDocument();
+    expect(screen.getByText('0 added')).toBeInTheDocument();
+  });
+
+  it('shows a file-level error and no results table for a file with no data rows', async () => {
+    const { container } = renderHub();
+    const csv = 'name,email,role\n';
+    selectBulkFile(container, csvFile(csv));
+
+    expect(await screen.findByText('That file has no data rows.')).toBeInTheDocument();
+    expect(screen.queryByText(/added$/)).not.toBeInTheDocument();
   });
 });
