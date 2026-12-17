@@ -78,6 +78,7 @@ function baseProps(overrides: Partial<ComponentProps<typeof AMQueue>> = {}) {
     briefFieldSchemaRows: [],
     onUpdateClientDates: vi.fn().mockResolvedValue(undefined),
     onUpdateClientDetails: vi.fn().mockResolvedValue(undefined),
+    onUpdateClientStatus: vi.fn().mockResolvedValue(undefined),
     ...overrides,
   };
 }
@@ -249,6 +250,81 @@ describe('AMQueue — Client Portfolio sort modes', () => {
     // localStorage on mount, so "Manual" (not the "status" default) should start selected.
     const manualButton = screen.getByRole('button', { name: 'Manual' });
     expect(manualButton.style.background).toBe('var(--purple-light)');
+  });
+});
+
+describe('AMQueue — ClientStatusQuickMenu (one-click status transitions)', () => {
+  it('is disabled (no dropdown opens on click) when no onUpdateClientStatus callback is supplied at all', () => {
+    const clients = [client({ id: 'c1', name: 'My Client', am_agent_id: 'agent1', status: 'active' })];
+    renderQueue({
+      currentUser: user({ id: 'agent1', role: 'am_agent' }),
+      clients,
+      onUpdateClientStatus: undefined,
+    });
+    fireEvent.click(screen.getByText('Active'));
+    expect(screen.queryByText('Move to Renewal')).not.toBeInTheDocument();
+  });
+
+  it('am_agent can open the quick-status menu for their own client and move Active -> Renewal with one click', async () => {
+    const clients = [client({ id: 'c1', name: 'My Client', am_agent_id: 'agent1', status: 'active' })];
+    const onUpdateClientStatus = vi.fn().mockResolvedValue(undefined);
+    renderQueue({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients, onUpdateClientStatus });
+    fireEvent.click(screen.getByText('Active'));
+    fireEvent.click(screen.getByText('Move to Renewal'));
+    expect(onUpdateClientStatus).toHaveBeenCalledWith('c1', 'renewal');
+  });
+
+  it('Onboarding -> Active and Paused -> Active are one-click too', () => {
+    const clients = [client({ id: 'c1', name: 'Onboarding Client', am_agent_id: 'agent1', status: 'onboarding' })];
+    const onUpdateClientStatus = vi.fn().mockResolvedValue(undefined);
+    renderQueue({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients, onUpdateClientStatus });
+    fireEvent.click(screen.getByText('Onboarding'));
+    fireEvent.click(screen.getByText('Mark as Active'));
+    expect(onUpdateClientStatus).toHaveBeenCalledWith('c1', 'active');
+  });
+
+  it('Close Client routes to the full Client Dashboard instead of calling onUpdateClientStatus directly', () => {
+    const clients = [client({ id: 'c1', name: 'Active Client', am_agent_id: 'agent1', status: 'active' })];
+    const onUpdateClientStatus = vi.fn().mockResolvedValue(undefined);
+    renderQueue({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients, onUpdateClientStatus });
+    fireEvent.click(screen.getByText('Active'));
+    fireEvent.click(screen.getByText('Close Client…'));
+    expect(onUpdateClientStatus).not.toHaveBeenCalled();
+    expect(screen.getByTestId('client-dashboard')).toHaveTextContent('Active Client');
+  });
+
+  it('a client in renewal status shows "Confirm Renewal" which also opens the full dashboard, not a one-click call', () => {
+    const clients = [client({ id: 'c1', name: 'Renewal Client', am_agent_id: 'agent1', status: 'renewal' })];
+    const onUpdateClientStatus = vi.fn().mockResolvedValue(undefined);
+    const onConfirmClientRenewal = vi.fn().mockResolvedValue(undefined);
+    renderQueue({
+      currentUser: user({ id: 'agent1', role: 'am_agent' }),
+      clients,
+      onUpdateClientStatus,
+      onConfirmClientRenewal,
+    });
+    fireEvent.click(screen.getByText('Renewal'));
+    fireEvent.click(screen.getByText('Confirm Renewal'));
+    expect(onConfirmClientRenewal).not.toHaveBeenCalled();
+    expect(onUpdateClientStatus).not.toHaveBeenCalled();
+    expect(screen.getByTestId('client-dashboard')).toHaveTextContent('Renewal Client');
+  });
+
+  it('a Closed client shows "Reopen Client…" instead of "Close Client…"', () => {
+    const clients = [client({ id: 'c1', name: 'Closed Client', am_agent_id: 'agent1', status: 'closed' })];
+    renderQueue({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients });
+    fireEvent.click(screen.getByText('Closed'));
+    expect(screen.getByText('Reopen Client…')).toBeInTheDocument();
+    expect(screen.queryByText('Close Client…')).not.toBeInTheDocument();
+  });
+
+  it('am_team_lead can manage any client\'s status, even one assigned to a different agent', () => {
+    const clients = [client({ id: 'c1', name: 'Someone Elses Client', am_agent_id: 'other-agent', status: 'paused' })];
+    const onUpdateClientStatus = vi.fn().mockResolvedValue(undefined);
+    renderQueue({ currentUser: user({ id: 'lead1', role: 'am_team_lead' }), clients, onUpdateClientStatus });
+    fireEvent.click(screen.getByText('Hold'));
+    fireEvent.click(screen.getByText('Resume Client'));
+    expect(onUpdateClientStatus).toHaveBeenCalledWith('c1', 'active');
   });
 });
 
