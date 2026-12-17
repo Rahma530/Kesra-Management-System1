@@ -685,3 +685,76 @@ describe('ClientDashboard — Campaigns & Performance tab', () => {
     expect(screen.getByText('View-Only Access')).toBeInTheDocument();
   });
 });
+
+describe('ClientDashboard — Reports & Comparisons tab', () => {
+  it('"Log This Week\'s SEO Metrics" is offered to the assigned seo_agent when the client subscribes to SEO', () => {
+    const assignments = [
+      { id: 'a1', client_id: 'c1', service_type: 'seo', agent_id: 'seo1' } as any,
+    ];
+    renderDashboard({
+      initialTab: 'reports',
+      client: client({ services: ['seo'] }),
+      assignments,
+      currentUser: user({ id: 'seo1', role: 'seo_agent' }),
+      onLogSeoMetrics: vi.fn(),
+    });
+    expect(screen.getByText("Log This Week's SEO Metrics")).toBeInTheDocument();
+  });
+
+  it('"Log This Week\'s SEO Metrics" is NOT offered when the client has no seo service at all, even for the assigned agent', () => {
+    const assignments = [
+      { id: 'a1', client_id: 'c1', service_type: 'seo', agent_id: 'seo1' } as any,
+    ];
+    renderDashboard({
+      initialTab: 'reports',
+      client: client({ services: ['media_buying'] }),
+      assignments,
+      currentUser: user({ id: 'seo1', role: 'seo_agent' }),
+      onLogSeoMetrics: vi.fn(),
+    });
+    expect(screen.queryByText("Log This Week's SEO Metrics")).not.toBeInTheDocument();
+  });
+
+  it('a seo_agent who is NOT this client\'s assigned SEO agent cannot log its SEO metrics', () => {
+    const assignments = [
+      { id: 'a1', client_id: 'c1', service_type: 'seo', agent_id: 'someone-else' } as any,
+    ];
+    renderDashboard({
+      initialTab: 'reports',
+      client: client({ services: ['seo'] }),
+      assignments,
+      currentUser: user({ id: 'seo1', role: 'seo_agent' }),
+      onLogSeoMetrics: vi.fn(),
+    });
+    expect(screen.queryByText("Log This Week's SEO Metrics")).not.toBeInTheDocument();
+  });
+
+  it('the client\'s own am_agent can log its SEO metrics too, with no assignments-table row of their own needed', () => {
+    renderDashboard({
+      initialTab: 'reports',
+      client: client({ services: ['seo'], am_agent_id: 'me' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+      onLogSeoMetrics: vi.fn(),
+    });
+    expect(screen.getByText("Log This Week's SEO Metrics")).toBeInTheDocument();
+  });
+
+  it('the Unified Report panel only renders for the client\'s own assigned am_agent, not for an am_team_lead', () => {
+    renderDashboard({
+      initialTab: 'reports',
+      client: client({ am_agent_id: 'me' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+      onGenerateUnifiedReport: vi.fn(),
+    });
+    expect(screen.getByTestId('mock-unified-report')).toBeInTheDocument();
+  });
+
+  it('the Unified Report panel is absent for an am_team_lead, even though they have full reports access otherwise', () => {
+    renderDashboard({
+      initialTab: 'reports',
+      currentUser: user({ role: 'am_team_lead' }),
+      onGenerateUnifiedReport: vi.fn(),
+    });
+    expect(screen.queryByTestId('mock-unified-report')).not.toBeInTheDocument();
+  });
+});
