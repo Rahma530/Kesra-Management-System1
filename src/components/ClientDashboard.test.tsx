@@ -1,0 +1,181 @@
+// @vitest-environment jsdom
+import type { ComponentProps } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import { ClientDashboard } from './ClientDashboard';
+import type { UserRecord, ClientRecord } from '../types/database';
+
+// New test file: ClientDashboard.tsx (4437 lines) — the single most-mocked-as-a-child component
+// across the whole project (AMQueue/ServiceBriefsRoutingView/CrossTeamTaskBoard/etc. all mock it
+// away), so testing it directly adds confidence everywhere else at once. This is also the
+// project's largest props surface (60+ optional callbacks) — every heavy embedded panel/modal
+// below is mocked out so this first batch can focus on the dashboard's OWN logic: which of the 10
+// navigation tabs render for which role (every gate is a plain boolean derived from
+// currentUser.role + the client's own assignment fields, read directly out of the component), and
+// the Overview tab's own inline content (not delegated to any child).
+vi.mock('./DynamicBriefForm', () => ({ DynamicBriefForm: () => <div data-testid="mock-brief-form" /> }));
+vi.mock('./reporting/PeriodSelector', () => ({ PeriodSelector: () => <div data-testid="mock-period-selector" /> }));
+vi.mock('./reporting/ComparisonDisplay', () => ({
+  ComparisonCard: () => <div data-testid="mock-comparison-card" />,
+  FiledReportsList: () => <div data-testid="mock-filed-reports" />,
+  UnifiedReportPanel: () => <div data-testid="mock-unified-report" />,
+  DirectAiSummaryPanel: () => <div data-testid="mock-ai-summary" />,
+}));
+vi.mock('./clientPortal/CreateClientPortalLoginModal', () => ({
+  CreateClientPortalLoginModal: () => <div data-testid="mock-portal-login-modal" />,
+}));
+vi.mock('./LogSocialMetricsModal', () => ({ LogSocialMetricsModal: () => <div data-testid="mock-log-social" /> }));
+vi.mock('./LogSeoMetricsModal', () => ({ LogSeoMetricsModal: () => <div data-testid="mock-log-seo" /> }));
+vi.mock('./reporting/MonthlyReportDraftView', () => ({
+  MonthlyReportDraftView: () => <div data-testid="mock-monthly-draft" />,
+}));
+vi.mock('./ClientMeetingsPanel', () => ({ ClientMeetingsPanel: () => <div data-testid="mock-meetings-panel" /> }));
+vi.mock('./ClientContractsPanel', () => ({ ClientContractsPanel: () => <div data-testid="mock-contracts-panel" /> }));
+vi.mock('./BriefAttachmentsPanel', () => ({ BriefAttachmentsPanel: () => <div data-testid="mock-brief-attachments" /> }));
+vi.mock('./ClientAccessAttachmentsPanel', () => ({
+  ClientAccessAttachmentsPanel: () => <div data-testid="mock-access-attachments" />,
+}));
+vi.mock('./ClientIntegrationsPanel', () => ({
+  ClientIntegrationsPanel: () => <div data-testid="mock-integrations-panel" />,
+}));
+vi.mock('./EditClientModal', () => ({ EditClientModal: () => <div data-testid="mock-edit-client-modal" /> }));
+vi.mock('./MergeClientsModal', () => ({ MergeClientsModal: () => <div data-testid="mock-merge-modal" /> }));
+vi.mock('./BriefFieldSchemaEditor', () => ({
+  BriefFieldSchemaEditor: () => <div data-testid="mock-schema-editor" />,
+}));
+
+function user(overrides: Partial<UserRecord> = {}): UserRecord {
+  return {
+    id: 'u1',
+    name: 'Sara Ahmed',
+    email: 'sara@agency.com',
+    role: 'am_agent',
+    team: 'Account Management',
+    auth_id: 'a1',
+    ...overrides,
+  } as UserRecord;
+}
+
+function client(overrides: Partial<ClientRecord> = {}): ClientRecord {
+  return {
+    id: 'c1',
+    name: 'Natural Glow',
+    status: 'active',
+    is_inhouse: false,
+    am_agent_id: 'agent1',
+    services: ['seo'],
+    custom_services: [],
+    ...overrides,
+  } as ClientRecord;
+}
+
+function baseProps(overrides: Partial<ComponentProps<typeof ClientDashboard>> = {}) {
+  return {
+    client: client(),
+    lifecyclePeriods: [],
+    renewalEvents: [],
+    users: [] as UserRecord[],
+    currentUser: user(),
+    briefs: [],
+    campaigns: [],
+    tasks: [],
+    dailyLogs: [],
+    extraNotes: [],
+    assignments: [],
+    onRefreshAssignments: vi.fn().mockResolvedValue(undefined),
+    onClose: vi.fn(),
+    briefFieldSchemas: {} as any,
+    briefFieldSchemaRows: [],
+    onUpdateClientDates: vi.fn().mockResolvedValue(undefined),
+    onUpdateClientDetails: vi.fn().mockResolvedValue(undefined),
+    ...overrides,
+  };
+}
+
+function renderDashboard(overrides: Partial<ComponentProps<typeof ClientDashboard>> = {}) {
+  return render(<ClientDashboard {...(baseProps(overrides) as any)} />);
+}
+
+describe('ClientDashboard — navigation tab visibility by role', () => {
+  it('Overview, Assigned Team and Service Briefs always render, for any role', () => {
+    renderDashboard({ currentUser: user({ role: 'video_editor' }) });
+    expect(screen.getByText('Overview & Contract')).toBeInTheDocument();
+    expect(screen.getByText('Assigned Team')).toBeInTheDocument();
+    expect(screen.getByText(/Service Briefs/)).toBeInTheDocument();
+  });
+
+  it('"Campaigns & Performance" is hidden from a plain department role with no campaign access (e.g. seo_agent)', () => {
+    renderDashboard({ currentUser: user({ id: 'seo1', role: 'seo_agent' }) });
+    expect(screen.queryByText(/Campaigns & Performance/)).not.toBeInTheDocument();
+  });
+
+  it('"Campaigns & Performance" is shown to the client\'s own assigned am_agent', () => {
+    renderDashboard({
+      client: client({ am_agent_id: 'me' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+    });
+    expect(screen.getByText(/Campaigns & Performance/)).toBeInTheDocument();
+  });
+
+  it('"Tasks & Deliverables" and "Activity Logs" are hidden specifically from head_of_sales', () => {
+    renderDashboard({ currentUser: user({ role: 'head_of_sales' }) });
+    expect(screen.queryByText(/Tasks & Deliverables/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Activity Logs/)).not.toBeInTheDocument();
+  });
+
+  it('"Tasks & Deliverables" and "Activity Logs" are shown to every other role (e.g. sales)', () => {
+    renderDashboard({ currentUser: user({ role: 'sales' }) });
+    expect(screen.getByText(/Tasks & Deliverables/)).toBeInTheDocument();
+    expect(screen.getByText(/Activity Logs/)).toBeInTheDocument();
+  });
+
+  it('"Team Activity"/"Reports & Comparisons"/"Meetings"/"Integrations" are hidden from an unassigned am_agent', () => {
+    renderDashboard({
+      client: client({ am_agent_id: 'other-agent' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+    });
+    expect(screen.queryByText(/Team Activity/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Reports & Comparisons/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Meetings/)).not.toBeInTheDocument();
+    expect(screen.queryByText('Integrations')).not.toBeInTheDocument();
+  });
+
+  it('"Team Activity"/"Reports & Comparisons"/"Meetings"/"Integrations" are shown to an am_team_lead', () => {
+    renderDashboard({ currentUser: user({ role: 'am_team_lead' }) });
+    expect(screen.getByText(/Team Activity/)).toBeInTheDocument();
+    expect(screen.getByText(/Reports & Comparisons/)).toBeInTheDocument();
+    expect(screen.getByText(/^Meetings/)).toBeInTheDocument();
+    expect(screen.getByText('Integrations')).toBeInTheDocument();
+  });
+
+  it('executive sees every tab regardless of client assignment', () => {
+    renderDashboard({
+      client: client({ am_agent_id: 'someone-else' }),
+      currentUser: user({ role: 'executive' }),
+    });
+    expect(screen.getByText(/Campaigns & Performance/)).toBeInTheDocument();
+    expect(screen.getByText(/Team Activity/)).toBeInTheDocument();
+    expect(screen.getByText(/Reports & Comparisons/)).toBeInTheDocument();
+  });
+});
+
+describe('ClientDashboard — Overview tab (own inline content, not delegated to a child)', () => {
+  it('shows the client\'s contracted service badges', () => {
+    renderDashboard({ client: client({ services: ['seo', 'social_media'] }) });
+    expect(screen.getByText('SEO')).toBeInTheDocument();
+    expect(screen.getByText('Social Media')).toBeInTheDocument();
+  });
+
+  it('the "Upsell — add a service" selector is offered when the viewer can edit this client', () => {
+    renderDashboard({ currentUser: user({ role: 'executive' }) });
+    expect(screen.getByText('Upsell — add a service...')).toBeInTheDocument();
+  });
+
+  it('Monthly Investment (contract value) is hidden for a role with no contract-value visibility (e.g. seo_agent)', () => {
+    renderDashboard({
+      client: client({ contract_value: 5000 } as any),
+      currentUser: user({ role: 'seo_agent' }),
+    });
+    expect(screen.queryByText('Monthly Investment')).not.toBeInTheDocument();
+  });
+});
