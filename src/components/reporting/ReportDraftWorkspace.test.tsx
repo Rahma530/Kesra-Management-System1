@@ -27,6 +27,31 @@ vi.mock('../../lib/supabase', () => ({
   buildReportImageStoragePath: (reportId: string, imageId: string, filename: string) => `${reportId}/${imageId}-${filename}`,
 }));
 
+// Insert-image and HTML-export batch: real upload/insert goes through supabase.storage/.from
+// (already mocked above via storageFromMock/fromMock); the HTML export itself is pure rendering
+// of already-saved text (no AI call — see exportHtml's own comment in the source file), so its
+// two collaborators are mocked the same partial-mock pattern used for ComparisonCard/
+// UnifiedReportPanel's own tests — buildReportHtmlAuto/downloadHtmlReport/resolveReportBrand are
+// not this component's own logic, just rendering collaborators.
+const buildReportHtmlAutoMock = vi.fn().mockResolvedValue('<html>fake report</html>');
+const downloadHtmlReportMock = vi.fn();
+vi.mock('../../lib/reportHtmlExport', async (importOriginal) => {
+  // Partial mock (same pattern as ComparisonCard.test.tsx's downloadReportPdf mock): keeps
+  // parseWorkLogEntries real, since ReportContentPreview.tsx (the "Live preview" panel rendered
+  // below the draft textarea) calls it on every render — only buildReportHtmlAuto/
+  // downloadHtmlReport themselves (pure rendering collaborators, not this component's own logic)
+  // are replaced.
+  const actual = await importOriginal<typeof import('../../lib/reportHtmlExport')>();
+  return {
+    ...actual,
+    buildReportHtmlAuto: (...a: unknown[]) => buildReportHtmlAutoMock(...a),
+    downloadHtmlReport: (...a: unknown[]) => downloadHtmlReportMock(...a),
+  };
+});
+vi.mock('../../lib/reportBranding', () => ({
+  resolveReportBrand: () => ({ footerText: 'Kesra', palette: {} }),
+}));
+
 function ok<T>(data: T) {
   return { data, error: null };
 }
@@ -36,7 +61,7 @@ function err(message: string) {
 
 function fakeFromChain(result: { data: unknown; error: unknown }) {
   const chain: any = {};
-  ['select', 'eq', 'order', 'limit'].forEach((method) => {
+  ['select', 'eq', 'order', 'limit', 'insert', 'update', 'delete', 'upsert'].forEach((method) => {
     chain[method] = vi.fn(() => chain);
   });
   chain.then = (resolve: any, reject: any) => Promise.resolve(result).then(resolve, reject);
@@ -585,5 +610,150 @@ describe('ReportDraftWorkspace — Archive / Restore / Delete', () => {
     fireEvent.click(screen.getByText('Delete permanently'));
     await waitFor(() => expect(rpcMock).toHaveBeenCalledWith('delete_report_permanently', expect.objectContaining({ p_report_id: 'rep1', p_reason: 'Client churned' })));
     await waitFor(() => expect(onReportDeleted).toHaveBeenCalledWith('rep1'));
+  });
+});
+
+// Third (final) batch for this file: Insert image (real upload/insert/sign through the mocked
+// supabase.storage/.from) and HTML export (buildReportHtmlAuto/downloadHtmlReport mocked — pure
+// rendering collaborators, not this component's own logic). The PDF export button is currently
+// hidden from the UI entirely (see exportPdf's own "hidden, not deleted" comment in the source
+// file) so there is no button to drive it through — nothing to test here for it.
+function fakeStorageBucket(opts: { uploadError?: { message: string } | null; insertError?: { message: string } | null; signedUrl?: string | null } = {}) {
+  const upload = vi.fn().mockResolvedValue({ data: opts.uploadError ? null : { path: 'x' }, error: opts.uploadError ?? null });
+  const remove = vi.fn().mockResolvedValue({ data: null, error: null });
+  const createSignedUrl = vi.fn().mockResolvedValue({ data: opts.signedUrl === null ? null : { signedUrl: opts.signedUrl ?? 'https://signed.example.com/report-images/x.png' }, error: null });
+  return { upload, remove, createSignedUrl };
+}
+
+describe('ReportDraftWorkspace — Insert image', () => {
+  beforeEach(() => mockReportDetailFetches());
+
+  function pngFile(name = 'photo.png', size = 1024) {
+    const file = new File([new Uint8Array(size)], name, { type: 'image/png' });
+    return file;
+  }
+
+  it('uploads the image, records it, signs a URL, and splices the link into the draft at the cursor', async () => {
+    const bucket = fakeStorageBucket();
+    storageFromMock.mockReturnValue(bucket);
+    fromMock.mockReturnValueOnce(fakeFromChain(ok([{ id: 'img1' }])));
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pngFile()] } });
+
+    await waitFor(() => expect(bucket.upload).toHaveBeenCalled());
+    await waitFor(() => expect(bucket.createSignedUrl).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText(/Image inserted/)).toBeInTheDocument());
+    const textarea = screen.getByPlaceholderText('Pull sources or select a saved report') as HTMLTextAreaElement;
+    expect(textarea.value).toContain('https://signed.example.com/report-images/x.png');
+  });
+
+  it('rejects a disallowed file type before ever touching storage', async () => {
+    const bucket = fakeStorageBucket();
+    storageFromMock.mockReturnValue(bucket);
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const badFile = new File(['x'], 'doc.pdf', { type: 'application/pdf' });
+    fireEvent.change(input, { target: { files: [badFile] } });
+
+    await waitFor(() => expect(screen.getByText('Only JPEG, PNG, GIF, WEBP, or SVG images can be inserted.')).toBeInTheDocument());
+    expect(bucket.upload).not.toHaveBeenCalled();
+  });
+
+  it('rejects a file over the 50MB limit before touching storage', async () => {
+    const bucket = fakeStorageBucket();
+    storageFromMock.mockReturnValue(bucket);
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    const bigFile = pngFile('huge.png', 1);
+    Object.defineProperty(bigFile, 'size', { value: 52428800 + 1 });
+    fireEvent.change(input, { target: { files: [bigFile] } });
+
+    await waitFor(() => expect(screen.getByText('That image is larger than the 50MB limit.')).toBeInTheDocument());
+    expect(bucket.upload).not.toHaveBeenCalled();
+  });
+
+  it('shows an error and never inserts a link when the storage upload itself fails', async () => {
+    const bucket = fakeStorageBucket({ uploadError: { message: 'network error' } });
+    storageFromMock.mockReturnValue(bucket);
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pngFile()] } });
+
+    await waitFor(() => expect(screen.getByText('Unable to insert that image. Confirm the report-images migration is applied.')).toBeInTheDocument());
+    const textarea = screen.getByPlaceholderText('Pull sources or select a saved report') as HTMLTextAreaElement;
+    expect(textarea.value).toBe('Saved report content');
+  });
+
+  it('rolls back the uploaded file and shows an error when recording report_images fails', async () => {
+    const bucket = fakeStorageBucket();
+    storageFromMock.mockReturnValue(bucket);
+    fromMock.mockReturnValueOnce(fakeFromChain(err('insert failed')));
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    const input = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(input, { target: { files: [pngFile()] } });
+
+    await waitFor(() => expect(bucket.remove).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText('Unable to insert that image. Confirm the report-images migration is applied.')).toBeInTheDocument());
+  });
+
+  it('requires the report to already be saved before an image can be inserted', async () => {
+    rpcMock.mockResolvedValueOnce(ok(manifestOf()));
+    render(<ReportDraftWorkspace {...baseProps()} />);
+    fireEvent.click(screen.getByText('Pull sources again'));
+    await waitFor(() => expect(screen.getByText('Save draft')).not.toBeDisabled());
+    // No selectedReport yet (new, unsaved draft) -> the Insert-image button/input isn't rendered at all.
+    expect(document.querySelector('input[type="file"]')).not.toBeInTheDocument();
+  });
+});
+
+describe('ReportDraftWorkspace — HTML export', () => {
+  beforeEach(() => {
+    mockReportDetailFetches();
+    buildReportHtmlAutoMock.mockClear();
+    downloadHtmlReportMock.mockClear();
+  });
+
+  it('refuses to export until the current text is saved as a version', async () => {
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.change(screen.getByDisplayValue('Saved report content'), { target: { value: 'An unsaved edit' } });
+    fireEvent.click(screen.getByText('HTML'));
+    await waitFor(() => expect(screen.getByText('Save the current text as a version before exporting the HTML report.')).toBeInTheDocument());
+    expect(buildReportHtmlAutoMock).not.toHaveBeenCalled();
+  });
+
+  it('builds and downloads the branded HTML report from the saved version, with a subject-led filename', async () => {
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('HTML'));
+    await waitFor(() => expect(buildReportHtmlAutoMock).toHaveBeenCalledWith(expect.objectContaining({
+      title: 'Natural Glow',
+      contentText: 'Saved report content',
+      period: '2026-12-01_2026-12-10',
+    })));
+    await waitFor(() => expect(downloadHtmlReportMock).toHaveBeenCalledWith('<html>fake report</html>', 'Natural Glow-2026-12-01_2026-12-10.html'));
+  });
+
+  it('uses the client display-name override, when given, in both the exported title and the filename', async () => {
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.change(screen.getByPlaceholderText(/Name in PDF\/HTML \(optional\)/), { target: { value: 'Glow Cosmetics EN' } });
+    fireEvent.click(screen.getByText('HTML'));
+    await waitFor(() => expect(buildReportHtmlAutoMock).toHaveBeenCalledWith(expect.objectContaining({ title: 'Glow Cosmetics EN' })));
+    await waitFor(() => expect(downloadHtmlReportMock).toHaveBeenCalledWith('<html>fake report</html>', 'Glow Cosmetics EN-2026-12-01_2026-12-10.html'));
   });
 });
