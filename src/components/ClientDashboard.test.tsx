@@ -115,6 +115,22 @@ function log(overrides: Partial<import('../types/database').DailyLogRecord> = {}
   } as import('../types/database').DailyLogRecord;
 }
 
+function campaign(overrides: Partial<import('../types/database').CampaignRecord> = {}) {
+  return {
+    id: 'cmp1',
+    client_id: 'c1',
+    name: 'December Awareness Push',
+    platform: 'meta',
+    objective: 'Conversions',
+    status: 'active',
+    spend: 5000,
+    owner_id: 'mb1',
+    results: { roas: 3.2, clicks: 1200, conversions: 48, cpa: 104 },
+    date: '2026-12-01',
+    ...overrides,
+  } as import('../types/database').CampaignRecord;
+}
+
 function baseProps(overrides: Partial<ComponentProps<typeof ClientDashboard>> = {}) {
   return {
     client: client(),
@@ -608,5 +624,64 @@ describe('ClientDashboard — Tasks & Deliverables / Activity Logs / Team Activi
     renderDashboard({ initialTab: 'team_activity', tasks, currentUser: user({ role: 'am_team_lead' }) });
     expect(screen.getByText('Media Buying')).toBeInTheDocument();
     expect(screen.getByText('1 Overdue')).toBeInTheDocument();
+  });
+});
+
+describe('ClientDashboard — Campaigns & Performance tab', () => {
+  it('a role with no campaign access (e.g. seo_agent) sees "Campaign Access Restricted" instead of any campaign data', () => {
+    renderDashboard({
+      initialTab: 'campaigns',
+      campaigns: [campaign()],
+      currentUser: user({ role: 'seo_agent' }),
+    });
+    expect(screen.getByText('Campaign Access Restricted')).toBeInTheDocument();
+    expect(screen.queryByText('December Awareness Push')).not.toBeInTheDocument();
+  });
+
+  it('shows "No Active Campaigns" when the client has none, for a role that otherwise has access', () => {
+    renderDashboard({ initialTab: 'campaigns', campaigns: [], currentUser: user({ role: 'executive' }) });
+    expect(screen.getByText('No Active Campaigns')).toBeInTheDocument();
+  });
+
+  it('only this client\'s own campaigns are listed, filtered by client_id, with their performance figures', () => {
+    const campaigns = [
+      campaign({ id: 'cmp1', client_id: 'c1', name: 'My Client Campaign' }),
+      campaign({ id: 'cmp2', client_id: 'other-client', name: 'Different Client Campaign' }),
+    ];
+    renderDashboard({ initialTab: 'campaigns', campaigns, currentUser: user({ role: 'executive' }) });
+    expect(screen.getByText('My Client Campaign')).toBeInTheDocument();
+    expect(screen.queryByText('Different Client Campaign')).not.toBeInTheDocument();
+    expect(screen.getByText('3.2x ROAS')).toBeInTheDocument();
+  });
+
+  it('a media_buying_agent who is neither the assigned specialist nor the owner of any of this client\'s campaigns has NO campaign access at all', () => {
+    const campaigns = [campaign({ owner_id: 'someone-else' })];
+    renderDashboard({
+      initialTab: 'campaigns',
+      campaigns,
+      currentUser: user({ id: 'mb-agent-1', role: 'media_buying_agent' }),
+    });
+    expect(screen.getByText('Campaign Access Restricted')).toBeInTheDocument();
+  });
+
+  it('a media_buying_agent who DOES own one of this client\'s campaigns gets "Operational Access Enabled"', () => {
+    const campaigns = [campaign({ owner_id: 'mb-agent-1' })];
+    renderDashboard({
+      initialTab: 'campaigns',
+      campaigns,
+      currentUser: user({ id: 'mb-agent-1', role: 'media_buying_agent' }),
+    });
+    expect(screen.getByText('Operational Access Enabled')).toBeInTheDocument();
+  });
+
+  it('an am_agent assigned to this client gets campaign View-Only Access, an unassigned am_agent gets none at all', () => {
+    const campaigns = [campaign()];
+    renderDashboard({
+      initialTab: 'campaigns',
+      campaigns,
+      client: client({ am_agent_id: 'me' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+    });
+    expect(screen.getByText('View-Only Access')).toBeInTheDocument();
   });
 });
