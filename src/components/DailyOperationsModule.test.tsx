@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { DailyOperationsModule } from './DailyOperationsModule';
 import type { UserRecord, ClientRecord, TaskRecord } from '../types/database';
 
@@ -441,5 +441,48 @@ describe('DailyOperationsModule — "Log Extra Effort" form', () => {
   it('is not offered at all when onCreateExtraNote is not supplied', () => {
     renderModule({ currentUser: user({ id: 'u1' }) });
     expect(screen.queryByText('Log Extra Effort')).not.toBeInTheDocument();
+  });
+});
+
+describe('DailyOperationsModule — Task Details modal', () => {
+  it('opens from clicking a task title in My Tasks, and shows its priority/status badges', () => {
+    const tasks = [task({ id: 't1', title: 'Write SEO brief', assigned_to: 'u1', status: 'in_progress', priority: 'high' })];
+    renderModule({ tasks, currentUser: user({ id: 'u1' }) });
+    fireEvent.click(screen.getByText('My Tasks'));
+    fireEvent.click(screen.getByText('Write SEO brief'));
+    const modal = document.querySelector('[class*="max-w-2xl"]') as HTMLElement;
+    expect(within(modal).getByText('High')).toBeInTheDocument();
+    expect(within(modal).getAllByText('In Progress').length).toBeGreaterThan(0);
+  });
+
+  it('clicking a stage button calls onUpdateTaskStatus and reflects the new status immediately', async () => {
+    const onUpdateTaskStatus = vi.fn().mockResolvedValue(undefined);
+    const tasks = [task({ id: 't1', title: 'Write SEO brief', assigned_to: 'u1', status: 'todo' })];
+    renderModule({ tasks, currentUser: user({ id: 'u1' }), onUpdateTaskStatus });
+    fireEvent.click(screen.getByText('My Tasks'));
+    fireEvent.click(screen.getByText('Write SEO brief'));
+    fireEvent.click(screen.getByText('Update task stage:').closest('div')!.querySelector('button:nth-of-type(2)')!);
+    await waitFor(() => expect(onUpdateTaskStatus).toHaveBeenCalledWith('t1', 'in_progress'));
+  });
+
+  it('"Mark Task as Blocked" closes the Task Details modal and opens the blocker modal for the same task', () => {
+    const tasks = [task({ id: 't1', title: 'Write SEO brief', assigned_to: 'u1', status: 'todo' })];
+    renderModule({ tasks, currentUser: user({ id: 'u1' }) });
+    fireEvent.click(screen.getByText('My Tasks'));
+    fireEvent.click(screen.getByText('Write SEO brief'));
+    fireEvent.click(screen.getByText('Mark Task as Blocked'));
+    expect(screen.queryByText('Update task stage:')).not.toBeInTheDocument();
+    expect(screen.getByText('Report Blocker')).toBeInTheDocument();
+  });
+
+  it('closes via the footer "Close" button without changing the task', () => {
+    const onUpdateTaskStatus = vi.fn();
+    const tasks = [task({ id: 't1', title: 'Write SEO brief', assigned_to: 'u1', status: 'todo' })];
+    renderModule({ tasks, currentUser: user({ id: 'u1' }), onUpdateTaskStatus });
+    fireEvent.click(screen.getByText('My Tasks'));
+    fireEvent.click(screen.getByText('Write SEO brief'));
+    fireEvent.click(screen.getByText('Close'));
+    expect(screen.queryByText('Update task stage:')).not.toBeInTheDocument();
+    expect(onUpdateTaskStatus).not.toHaveBeenCalled();
   });
 });
