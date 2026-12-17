@@ -335,3 +335,255 @@ describe('ReportDraftWorkspace — opening a saved report', () => {
     });
   });
 });
+
+// Second batch: Group similar entries / AI Summary / Revert to original sources / Approve /
+// Archive / Restore / Delete — the remaining actions on an already-open report. Insert image and
+// the PDF/HTML export buttons are left for a later batch.
+function mockReportDetailFetches(opts: { versions?: ReportContentVersionRecord[]; sources?: ReportSourceItemRecord[] } = {}) {
+  const versions = opts.versions ?? [version()];
+  const sources = opts.sources ?? [sourceItem()];
+  fromMock
+    .mockReturnValueOnce(fakeFromChain(ok(versions)))
+    .mockReturnValueOnce(fakeFromChain(ok(sources)))
+    .mockReturnValueOnce(fakeFromChain(ok([])));
+}
+
+describe('ReportDraftWorkspace — Group similar entries', () => {
+  beforeEach(() => mockReportDetailFetches());
+
+  it('merges genuinely repeated lines, rebuilds the draft with the verified groups, and reports the merge count', async () => {
+    const onGroupWorkItems = vi.fn().mockResolvedValue({
+      ok: true,
+      result: { groups: [{ ids: ['log1'], text: 'Posted 3 times this week' }] },
+    });
+    rpcMock.mockResolvedValueOnce(ok(manifestOf([dailyLog({ summary_text: 'Posted content for the client' })])));
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onGroupWorkItems })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('Group similar entries'));
+    await waitFor(() => expect(onGroupWorkItems).toHaveBeenCalledWith([expect.objectContaining({ id: 'log1', text: 'Posted content for the client' })]));
+    await waitFor(() => expect(screen.getByText(/No confidently repeated work was found to merge/)).toBeInTheDocument());
+  });
+
+  it('reports a merge count when 2+ logs are actually merged into one group', async () => {
+    const onGroupWorkItems = vi.fn().mockResolvedValue({
+      ok: true,
+      result: { groups: [{ ids: ['log1', 'log2'], text: 'Posted twice this week' }] },
+    });
+    rpcMock.mockResolvedValueOnce(ok(manifestOf([
+      dailyLog({ id: 'log1', summary_text: 'Posted once' }),
+      dailyLog({ id: 'log2', summary_text: 'Posted twice' }),
+    ])));
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onGroupWorkItems })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('Group similar entries'));
+    await waitFor(() => expect(screen.getByText(/1 group\(s\) of genuinely repeated work were merged/)).toBeInTheDocument());
+    const textarea = screen.getByPlaceholderText('Pull sources or select a saved report') as HTMLTextAreaElement;
+    expect(textarea.value).toContain('Posted twice this week');
+  });
+
+  it('shows the server\'s own message when grouping is rejected', async () => {
+    const onGroupWorkItems = vi.fn().mockResolvedValue({ ok: false, message: 'Grouping is temporarily unavailable.' });
+    rpcMock.mockResolvedValueOnce(ok(manifestOf()));
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onGroupWorkItems })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('Group similar entries'));
+    await waitFor(() => expect(screen.getByText('Grouping is temporarily unavailable.')).toBeInTheDocument());
+  });
+
+  it('asks to confirm before replacing unsaved changes, and does nothing when dismissed', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const onGroupWorkItems = vi.fn();
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onGroupWorkItems })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.change(screen.getByDisplayValue('Saved report content'), { target: { value: 'An unsaved edit' } });
+    fireEvent.click(screen.getByText('Group similar entries'));
+    expect(window.confirm).toHaveBeenCalled();
+    expect(onGroupWorkItems).not.toHaveBeenCalled();
+    expect(screen.getByDisplayValue('An unsaved edit')).toBeInTheDocument();
+  });
+});
+
+describe('ReportDraftWorkspace — AI Summary (onGenerateStructuredReport)', () => {
+  beforeEach(() => mockReportDetailFetches());
+
+  const structuredResult = {
+    subtitle: 'December summary',
+    executive_summary: { paragraph: 'Great month overall.', kpis: [], caveat: '' },
+    sections: [{ heading: 'Work logs', blocks: [{ title: '', body: ['Did the work'] }] }],
+    work_by_date: [],
+    upcoming_work: [],
+  };
+
+  it('restructures the current draft text and replaces it with the serialized structured result', async () => {
+    const onGenerateStructuredReport = vi.fn().mockResolvedValue({ ok: true, result: structuredResult });
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onGenerateStructuredReport })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('AI Summary'));
+    await waitFor(() => expect(onGenerateStructuredReport).toHaveBeenCalledWith(expect.objectContaining({ client_name: 'Natural Glow' })));
+    await waitFor(() => expect(screen.getByText(/AI Summary improved and restructured the current draft/)).toBeInTheDocument());
+    const textarea = screen.getByPlaceholderText('Pull sources or select a saved report') as HTMLTextAreaElement;
+    expect(textarea.value).toContain('Great month overall.');
+  });
+
+  it('shows the server\'s own message when the structured report call fails, leaving the draft untouched', async () => {
+    const onGenerateStructuredReport = vi.fn().mockResolvedValue({ ok: false, message: 'AI is overloaded right now.' });
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onGenerateStructuredReport })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('AI Summary'));
+    await waitFor(() => expect(screen.getByText('AI is overloaded right now.')).toBeInTheDocument());
+    expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument();
+  });
+
+  it('refuses to call the AI with an empty draft', async () => {
+    const onGenerateStructuredReport = vi.fn();
+    // Override the describe-level beforeEach's already-queued default fetches (non-empty content)
+    // with a fresh, empty-content set — fromMock.mockReset() clears that stale queue first so this
+    // render's effect consumes THESE calls, not the describe-level default's.
+    fromMock.mockReset();
+    fromMock.mockReturnValue(fakeFromChain(ok([])));
+    mockReportDetailFetches({ versions: [version({ content_text: '' })] });
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onGenerateStructuredReport })} />);
+    await waitFor(() => expect(screen.queryByText('Loading saved report content…')).not.toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('AI Summary'));
+    await waitFor(() => expect(screen.getByText('Nothing to summarize yet — pull sources into the draft first.')).toBeInTheDocument());
+    expect(onGenerateStructuredReport).not.toHaveBeenCalled();
+  });
+});
+
+describe('ReportDraftWorkspace — Revert to original sources', () => {
+  beforeEach(() => mockReportDetailFetches());
+
+  it('rebuilds the draft from a fresh manifest, discarding any grouping/rephrase, after confirming', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    rpcMock.mockResolvedValueOnce(ok(manifestOf([dailyLog({ summary_text: 'The real original wording' })])));
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.change(screen.getByDisplayValue('Saved report content'), { target: { value: 'A manual edit' } });
+    fireEvent.click(screen.getByText('Revert to original sources'));
+    await waitFor(() => expect(screen.getByText(/Draft text reverted to the original sources/)).toBeInTheDocument());
+    const textarea = screen.getByPlaceholderText('Pull sources or select a saved report') as HTMLTextAreaElement;
+    expect(textarea.value).toContain('The real original wording');
+  });
+
+  it('does nothing when the confirm dialog is dismissed', async () => {
+    vi.spyOn(window, 'confirm').mockReturnValue(false);
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.change(screen.getByDisplayValue('Saved report content'), { target: { value: 'A manual edit' } });
+    fireEvent.click(screen.getByText('Revert to original sources'));
+    expect(rpcMock).not.toHaveBeenCalledWith('preview_report_sources_v2', expect.anything());
+    expect(screen.getByDisplayValue('A manual edit')).toBeInTheDocument();
+  });
+});
+
+describe('ReportDraftWorkspace — Approve final', () => {
+  beforeEach(() => mockReportDetailFetches());
+
+  it('refuses to approve when the editor text was never saved as a version', async () => {
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.change(screen.getByDisplayValue('Saved report content'), { target: { value: 'Unsaved tweak' } });
+    fireEvent.click(screen.getByText('Approve final'));
+    await waitFor(() => expect(screen.getByText('Save the current text as a version before approving the report.')).toBeInTheDocument());
+    expect(rpcMock).not.toHaveBeenCalledWith('approve_report_v2', expect.anything());
+  });
+
+  it('approves the report and reports success when the saved text matches the current version', async () => {
+    const onReportChanged = vi.fn();
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onReportChanged })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    rpcMock.mockResolvedValueOnce(ok(report({ status: 'final' })));
+    fireEvent.click(screen.getByText('Approve final'));
+    await waitFor(() => expect(rpcMock).toHaveBeenCalledWith('approve_report_v2', { p_report_id: 'rep1', p_expected_version_id: 'v1' }));
+    await waitFor(() => expect(screen.getByText('Report approved and its current saved version marked final.')).toBeInTheDocument());
+    expect(onReportChanged).toHaveBeenCalledWith(expect.objectContaining({ status: 'final' }));
+  });
+
+  it('shows a failure message when approval is rejected', async () => {
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    rpcMock.mockRejectedValueOnce(new Error('not authorized'));
+    fireEvent.click(screen.getByText('Approve final'));
+    await waitFor(() => expect(screen.getByText('Unable to approve this report within your authorized scope.')).toBeInTheDocument());
+  });
+});
+
+describe('ReportDraftWorkspace — Archive / Restore / Delete', () => {
+  it('archives the report after a reason is given, and reports success', async () => {
+    mockReportDetailFetches();
+    const onReportChanged = vi.fn();
+    vi.spyOn(window, 'prompt').mockReturnValue('No longer needed');
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onReportChanged })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    rpcMock.mockResolvedValueOnce(ok(report({ archived_at: '2026-12-17T00:00:00Z' })));
+    fireEvent.click(screen.getByText('Archive'));
+    await waitFor(() => expect(rpcMock).toHaveBeenCalledWith('archive_report_v2', expect.objectContaining({ p_report_id: 'rep1', p_reason: 'No longer needed', p_restore: false })));
+    await waitFor(() => expect(screen.getByText('Report archived. Its versions and audit history were preserved.')).toBeInTheDocument());
+    expect(onReportChanged).toHaveBeenCalledWith(expect.objectContaining({ archived_at: '2026-12-17T00:00:00Z' }));
+  });
+
+  it('does nothing when the archive reason prompt is left empty', async () => {
+    mockReportDetailFetches();
+    vi.spyOn(window, 'prompt').mockReturnValue('');
+    render(<ReportDraftWorkspace {...baseProps({ reports: [report()], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    fireEvent.click(screen.getByText('Archive'));
+    expect(rpcMock).not.toHaveBeenCalledWith('archive_report_v2', expect.anything());
+  });
+
+  it('restores an archived report', async () => {
+    mockReportDetailFetches();
+    const onReportChanged = vi.fn();
+    const archivedReport = report({ archived_at: '2026-12-16T00:00:00Z' });
+    render(<ReportDraftWorkspace {...baseProps({ reports: [archivedReport], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onReportChanged })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    rpcMock.mockResolvedValueOnce(ok(report({ archived_at: null })));
+    fireEvent.click(screen.getByText('Restore'));
+    await waitFor(() => expect(rpcMock).toHaveBeenCalledWith('archive_report_v2', expect.objectContaining({ p_report_id: 'rep1', p_restore: true })));
+    await waitFor(() => expect(screen.getByText('Report restored with its versions and audit history intact.')).toBeInTheDocument());
+  });
+
+  it('hides "Delete permanently" from a role that is not executive/head_of_technical, but shows it for an executive', async () => {
+    mockReportDetailFetches();
+    const archivedReport = report({ archived_at: '2026-12-16T00:00:00Z' });
+    const { unmount } = render(<ReportDraftWorkspace {...baseProps({ currentUser: user({ id: 'u1', role: 'am_agent' }), reports: [archivedReport], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+    expect(screen.queryByText('Delete permanently')).not.toBeInTheDocument();
+    unmount();
+
+    mockReportDetailFetches();
+    render(<ReportDraftWorkspace {...baseProps({ currentUser: user({ id: 'u1', role: 'executive' }), reports: [archivedReport], openReportId: 'rep1', onOpenReportHandled: vi.fn() })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+    expect(screen.getByText('Delete permanently')).toBeInTheDocument();
+  });
+
+  it('permanently deletes the report once a reason is given and the confirmation accepted', async () => {
+    mockReportDetailFetches();
+    const onReportDeleted = vi.fn();
+    const archivedReport = report({ archived_at: '2026-12-16T00:00:00Z' });
+    vi.spyOn(window, 'prompt').mockReturnValue('Client churned');
+    vi.spyOn(window, 'confirm').mockReturnValue(true);
+    render(<ReportDraftWorkspace {...baseProps({ currentUser: user({ id: 'u1', role: 'executive' }), reports: [archivedReport], openReportId: 'rep1', onOpenReportHandled: vi.fn(), onReportDeleted })} />);
+    await waitFor(() => expect(screen.getByDisplayValue('Saved report content')).toBeInTheDocument());
+
+    rpcMock.mockResolvedValueOnce(ok(null));
+    fireEvent.click(screen.getByText('Delete permanently'));
+    await waitFor(() => expect(rpcMock).toHaveBeenCalledWith('delete_report_permanently', expect.objectContaining({ p_report_id: 'rep1', p_reason: 'Client churned' })));
+    await waitFor(() => expect(onReportDeleted).toHaveBeenCalledWith('rep1'));
+  });
+});
