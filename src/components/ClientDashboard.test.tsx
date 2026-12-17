@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react';
-import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ClientDashboard } from './ClientDashboard';
 import type { UserRecord, ClientRecord } from '../types/database';
 
@@ -42,6 +42,12 @@ vi.mock('./EditClientModal', () => ({ EditClientModal: () => <div data-testid="m
 vi.mock('./MergeClientsModal', () => ({ MergeClientsModal: () => <div data-testid="mock-merge-modal" /> }));
 vi.mock('./BriefFieldSchemaEditor', () => ({
   BriefFieldSchemaEditor: () => <div data-testid="mock-schema-editor" />,
+}));
+// getClientActivitySummary hits Supabase directly (counts rows across every activity table for
+// this client) — mocked per-test so the Delete Client flow can be exercised without a real DB.
+const mockGetClientActivitySummary = vi.fn();
+vi.mock('../lib/clientDeletion', () => ({
+  getClientActivitySummary: (...args: unknown[]) => mockGetClientActivitySummary(...args),
 }));
 
 function user(overrides: Partial<UserRecord> = {}): UserRecord {
@@ -447,5 +453,79 @@ describe('ClientDashboard — client status lifecycle transitions', () => {
       'paused',
       expect.objectContaining({ hold_expected_end_on: '2027-01-15' })
     );
+  });
+});
+
+describe('ClientDashboard — Delete Client flow', () => {
+  beforeEach(() => {
+    mockGetClientActivitySummary.mockReset();
+  });
+
+  it('a plain department agent (e.g. seo_agent) never sees the "Delete Client" button at all', () => {
+    renderDashboard({ currentUser: user({ role: 'seo_agent' }), onDeleteClient: vi.fn() });
+    expect(screen.queryByTitle('Delete Client')).not.toBeInTheDocument();
+  });
+
+  it('with zero recorded activity, the confirmation offers a plain "Delete Permanently" and calls onDeleteClient', async () => {
+    mockGetClientActivitySummary.mockResolvedValue([]);
+    const onDeleteClient = vi.fn().mockResolvedValue(undefined);
+    const onClose = vi.fn();
+    renderDashboard({ currentUser: user({ role: 'executive' }), onDeleteClient, onClose });
+    fireEvent.click(screen.getByTitle('Delete Client'));
+    await waitFor(() => expect(screen.getByText('Delete Permanently')).toBeInTheDocument());
+    expect(screen.queryByText(/has real activity recorded/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('Delete Permanently'));
+    await waitFor(() => expect(onDeleteClient).toHaveBeenCalledWith('c1'));
+    expect(onClose).toHaveBeenCalled();
+  });
+
+  it('with recorded activity, the safe delete is blocked and each blocking table + count is listed instead', async () => {
+    mockGetClientActivitySummary.mockResolvedValue([
+      { table: 'tasks', label: 'Tasks', count: 3 },
+      { table: 'briefs', label: 'Briefs', count: 1 },
+    ]);
+    renderDashboard({ currentUser: user({ role: 'executive' }), onDeleteClient: vi.fn() });
+    fireEvent.click(screen.getByTitle('Delete Client'));
+    await waitFor(() => expect(screen.getByText(/has real activity recorded/)).toBeInTheDocument());
+    expect(screen.getByText('Tasks')).toBeInTheDocument();
+    expect(screen.getByText('3')).toBeInTheDocument();
+    expect(screen.getByText('Briefs')).toBeInTheDocument();
+    expect(screen.queryByText('Delete Permanently')).not.toBeInTheDocument();
+  });
+
+  it('Force Delete is offered only to executive/head_of_technical, and only once the exact client name is typed', async () => {
+    mockGetClientActivitySummary.mockResolvedValue([{ table: 'tasks', label: 'Tasks', count: 3 }]);
+    const onForceDeleteClient = vi.fn().mockResolvedValue(undefined);
+    renderDashboard({
+      client: client({ name: 'Natural Glow' }),
+      currentUser: user({ role: 'executive' }),
+      onDeleteClient: vi.fn(),
+      onForceDeleteClient,
+    });
+    fireEvent.click(screen.getByTitle('Delete Client'));
+    await waitFor(() => expect(screen.getByText('Force Delete Everything')).toBeInTheDocument());
+    const forceButton = screen.getByText('Force Delete Everything').closest('button')!;
+    expect(forceButton).toBeDisabled();
+    fireEvent.change(screen.getByPlaceholderText('Natural Glow'), { target: { value: 'Natural Glow' } });
+    expect(forceButton).toBeEnabled();
+    fireEvent.click(forceButton);
+    await waitFor(() => expect(onForceDeleteClient).toHaveBeenCalledWith('c1'));
+  });
+
+  it('Force Delete is never offered to an am_team_lead, even with recorded activity', async () => {
+    mockGetClientActivitySummary.mockResolvedValue([{ table: 'tasks', label: 'Tasks', count: 3 }]);
+    renderDashboard({
+      currentUser: user({ role: 'am_team_lead' }),
+      onDeleteClient: vi.fn(),
+      onForceDeleteClient: vi.fn(),
+    });
+    fireEvent.click(screen.getByTitle('Delete Client'));
+    await waitFor(() => expect(screen.getByText(/has real activity recorded/)).toBeInTheDocument());
+    expect(screen.queryByText('Force Delete Everything')).not.toBeInTheDocument();
+  });
+
+  it('the Merge-clients icon is only shown when the merge callbacks + client roster are all supplied, even for an executive', () => {
+    renderDashboard({ currentUser: user({ role: 'executive' }) });
+    expect(screen.queryByTitle('Merge this client into another')).not.toBeInTheDocument();
   });
 });
