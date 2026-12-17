@@ -758,3 +758,72 @@ describe('ClientDashboard — Reports & Comparisons tab', () => {
     expect(screen.queryByTestId('mock-unified-report')).not.toBeInTheDocument();
   });
 });
+
+describe('ClientDashboard — Client Portal Access and Merge flow', () => {
+  it('shows "Not Set Up" with a Create Portal Login button for am_team_lead when the client has no portal user yet', () => {
+    renderDashboard({
+      initialTab: 'team',
+      currentUser: user({ role: 'am_team_lead' }),
+      onCreatePortalLogin: vi.fn(),
+    });
+    expect(screen.getByText('Not Set Up')).toBeInTheDocument();
+    expect(screen.getByText('Create Portal Login')).toBeInTheDocument();
+  });
+
+  it('an am_agent assigned to this client cannot manage Client Portal Access — no Create button even though onCreatePortalLogin is supplied', () => {
+    renderDashboard({
+      initialTab: 'team',
+      client: client({ am_agent_id: 'me' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+      onCreatePortalLogin: vi.fn(),
+    });
+    expect(screen.queryByText('Create Portal Login')).not.toBeInTheDocument();
+  });
+
+  it('clicking Create Portal Login opens the (mocked) CreateClientPortalLoginModal', () => {
+    renderDashboard({
+      initialTab: 'team',
+      currentUser: user({ role: 'executive' }),
+      onCreatePortalLogin: vi.fn(),
+    });
+    expect(screen.queryByTestId('mock-portal-login-modal')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('Create Portal Login'));
+    expect(screen.getByTestId('mock-portal-login-modal')).toBeInTheDocument();
+  });
+
+  it('shows "Active" with a Remove Portal Login button once a portal user with an auth_id exists', () => {
+    renderDashboard({
+      initialTab: 'team',
+      currentUser: user({ role: 'executive' }),
+      clientPortalUser: { id: 'pu1', client_id: 'c1', auth_id: 'auth1', email: 'client@example.com' },
+      onRemovePortalLogin: vi.fn(),
+    });
+    expect(screen.getAllByText('Active').length).toBeGreaterThan(0);
+    expect(screen.getByText('client@example.com')).toBeInTheDocument();
+    expect(screen.getByText('Remove Portal Login')).toBeInTheDocument();
+    expect(screen.queryByText('Create Portal Login')).not.toBeInTheDocument();
+  });
+
+  it('shows "Pending Activation" for a portal user with no auth_id yet (invited but not yet signed up)', () => {
+    renderDashboard({
+      initialTab: 'team',
+      currentUser: user({ role: 'executive' }),
+      clientPortalUser: { id: 'pu1', client_id: 'c1', auth_id: null, email: 'client@example.com' },
+      onRemovePortalLogin: vi.fn(),
+    });
+    expect(screen.getByText('Pending Activation')).toBeInTheDocument();
+    expect(screen.getByText('Invited: client@example.com')).toBeInTheDocument();
+  });
+
+  it('the Merge icon opens the (mocked) MergeClientsModal for an executive when every merge prop is supplied', () => {
+    renderDashboard({
+      currentUser: user({ role: 'executive' }),
+      allClients: [client()],
+      onPreviewMergeClients: vi.fn(),
+      onMergeClients: vi.fn(),
+    });
+    expect(screen.queryByTestId('mock-merge-modal')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTitle('Merge this client into another'));
+    expect(screen.getByTestId('mock-merge-modal')).toBeInTheDocument();
+  });
+});
