@@ -289,6 +289,126 @@ describe('MentorshipTrackerModule — Oversight panel (executive/HOT/team-lead o
   });
 });
 
+describe('MentorshipTrackerModule — Growth Tiers panel (executive/HOT/team-lead only)', () => {
+  function tierRow(overrides: Partial<Record<string, any>> = {}) {
+    return { id: 1, min_spend: 0, max_spend: 1000, required_growth_pct: 0.1, active: true, ...overrides };
+  }
+
+  it('lists existing tiers with their Required Growth %', async () => {
+    mockRpc({ data: [] });
+    (supabaseRaw.from as any).mockImplementation((table: string) => {
+      if (table === 'mentorship_growth_tiers') {
+        return { select: () => ({ order: () => Promise.resolve({ data: [tierRow()], error: null }) }) };
+      }
+      return { select: () => ({ in: () => ({ eq: () => Promise.resolve({ data: [], error: null }) }) }) };
+    });
+    render(<MentorshipTrackerModule currentUser={user({ role: 'executive' })} allUsers={[]} />);
+    await waitFor(() => expect(screen.getByText(/No media buyers visible/)).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Growth Tiers'));
+    await waitFor(() => expect(screen.getByText('10.0%')).toBeInTheDocument());
+  });
+
+  it('rejects adding a tier whose Max Spend is not greater than its Min Spend', async () => {
+    mockRpc({ data: [] });
+    const insert = vi.fn();
+    (supabaseRaw.from as any).mockImplementation((table: string) => {
+      if (table === 'mentorship_growth_tiers') {
+        return { select: () => ({ order: () => Promise.resolve({ data: [], error: null }) }), insert };
+      }
+      return { select: () => ({ in: () => ({ eq: () => Promise.resolve({ data: [], error: null }) }) }) };
+    });
+    render(<MentorshipTrackerModule currentUser={user({ role: 'executive' })} allUsers={[]} />);
+    await waitFor(() => expect(screen.getByText(/No media buyers visible/)).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Growth Tiers'));
+    await waitFor(() => expect(screen.getByText('Add a tier')).toBeInTheDocument());
+    fireEvent.change(screen.getAllByText('Min Spend')[1].nextElementSibling!, { target: { value: '1000' } });
+    fireEvent.change(screen.getByText('Max Spend (blank = no limit)').nextElementSibling!, { target: { value: '500' } });
+    fireEvent.change(screen.getAllByText('Required Growth %')[1].nextElementSibling!, { target: { value: '10' } });
+    fireEvent.click(screen.getByText('Add'));
+    expect(
+      screen.getByText('Max Spend must be greater than Min Spend, or left blank for no upper bound.')
+    ).toBeInTheDocument();
+    expect(insert).not.toHaveBeenCalled();
+  });
+
+  it('adds a valid tier (Max Spend left blank for no upper bound) and reloads the list', async () => {
+    mockRpc({ data: [] });
+    const insert = vi.fn().mockResolvedValue({ error: null });
+    (supabaseRaw.from as any).mockImplementation((table: string) => {
+      if (table === 'mentorship_growth_tiers') {
+        return { select: () => ({ order: () => Promise.resolve({ data: [], error: null }) }), insert };
+      }
+      return { select: () => ({ in: () => ({ eq: () => Promise.resolve({ data: [], error: null }) }) }) };
+    });
+    render(<MentorshipTrackerModule currentUser={user({ role: 'head_of_technical' })} allUsers={[]} />);
+    await waitFor(() => expect(screen.getByText(/No media buyers visible/)).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Growth Tiers'));
+    await waitFor(() => expect(screen.getByText('Add a tier')).toBeInTheDocument());
+    fireEvent.change(screen.getAllByText('Min Spend')[1].nextElementSibling!, { target: { value: '5000' } });
+    fireEvent.change(screen.getAllByText('Required Growth %')[1].nextElementSibling!, { target: { value: '15' } });
+    fireEvent.click(screen.getByText('Add'));
+    await waitFor(() =>
+      expect(insert).toHaveBeenCalledWith([
+        expect.objectContaining({ min_spend: 5000, max_spend: null, required_growth_pct: 0.15, active: true }),
+      ])
+    );
+  });
+
+  it('editing an existing tier calls update with the converted percentage', async () => {
+    mockRpc({ data: [] });
+    const eqFn = vi.fn().mockResolvedValue({ error: null });
+    const update = vi.fn(() => ({ eq: eqFn }));
+    (supabaseRaw.from as any).mockImplementation((table: string) => {
+      if (table === 'mentorship_growth_tiers') {
+        return { select: () => ({ order: () => Promise.resolve({ data: [tierRow({ id: 7 })], error: null }) }), update };
+      }
+      return { select: () => ({ in: () => ({ eq: () => Promise.resolve({ data: [], error: null }) }) }) };
+    });
+    render(<MentorshipTrackerModule currentUser={user({ role: 'executive' })} allUsers={[]} />);
+    await waitFor(() => expect(screen.getByText(/No media buyers visible/)).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Growth Tiers'));
+    await waitFor(() => expect(screen.getByText('10.0%')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('Edit'));
+    const pctInput = document.querySelector('input[max="100"]') as HTMLInputElement;
+    fireEvent.change(pctInput, { target: { value: '20' } });
+    fireEvent.click(screen.getByTitle('Save'));
+    await waitFor(() =>
+      expect(update).toHaveBeenCalledWith(expect.objectContaining({ required_growth_pct: 0.2 }))
+    );
+    expect(eqFn).toHaveBeenCalledWith('id', 7);
+  });
+});
+
+describe('MentorshipTrackerModule — inline Margin editing on Overview', () => {
+  it('a media_buying_agent can inline-edit the Margin of their own client and it re-fetches the snapshot after saving', async () => {
+    mockRpc({ data: [snapshotRow({ media_buyer_id: 'u1', client_id: 'c1', client_name: 'Natural Glow', profit_margin_pct: 0.2 })] });
+    render(<MentorshipTrackerModule currentUser={user({ id: 'u1', role: 'media_buying_agent' })} allUsers={[]} />);
+    await waitFor(() => expect(screen.getByText('Natural Glow')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('20.0%'));
+    const marginInputs = document.querySelectorAll('input[type="number"][min="0"][max="100"]');
+    const marginInput = marginInputs[0] as HTMLInputElement;
+    fireEvent.change(marginInput, { target: { value: '30' } });
+    fireEvent.click(screen.getByTitle('Save'));
+    await waitFor(() => expect(supabaseRaw.rpc).toHaveBeenCalledWith(
+      'update_client_details',
+      expect.objectContaining({ p_client_id: 'c1', p_patch: { profit_margin_pct: 0.3 } })
+    ));
+  });
+
+  it('shows an inline error and does not save when the entered margin is out of range', async () => {
+    mockRpc({ data: [snapshotRow({ media_buyer_id: 'u1', client_id: 'c1', client_name: 'Natural Glow', profit_margin_pct: 0.2 })] });
+    render(<MentorshipTrackerModule currentUser={user({ id: 'u1', role: 'media_buying_agent' })} allUsers={[]} />);
+    await waitFor(() => expect(screen.getByText('Natural Glow')).toBeInTheDocument());
+    fireEvent.click(screen.getByText('20.0%'));
+    const marginInputs = document.querySelectorAll('input[type="number"][min="0"][max="100"]');
+    const marginInput = marginInputs[0] as HTMLInputElement;
+    fireEvent.change(marginInput, { target: { value: '150' } });
+    fireEvent.click(screen.getByTitle('Save'));
+    expect(screen.getByText('Enter a number between 0 and 100.')).toBeInTheDocument();
+    expect(supabaseRaw.rpc).not.toHaveBeenCalledWith('update_client_details', expect.anything());
+  });
+});
+
 describe('MentorshipTrackerModule — month picker refetch', () => {
   it('changing the reporting month input re-fetches the snapshot for the new month', async () => {
     mockRpc({ data: [snapshotRow()] });
