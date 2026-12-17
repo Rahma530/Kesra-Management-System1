@@ -154,9 +154,7 @@ import {
   createTaskCopies,
   deleteTaskAttachmentReference,
   deleteTasks,
-  fetchTaskAssignees,
   fetchTaskAssigneesForTasks,
-  fetchTaskPlatformLinks,
   fetchTaskPlatformLinksForTasks,
   fetchTeamTaskActivityFeed,
   getCapacitySnapshot,
@@ -741,6 +739,13 @@ export default function App() {
   // supabase/migrations/20261108000000_task_platforms.sql.
   const [platforms, setPlatforms] = useState<PlatformRecord[]>([]);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
+  // Mirrors `tasks` with a stable identity, read (not depended on) by refreshTaskAssignees/
+  // refreshTaskPlatformLinks below — see those functions' own comment for why a ref instead of
+  // depending on `tasks` itself.
+  const tasksRef = useRef<TaskRecord[]>([]);
+  useEffect(() => {
+    tasksRef.current = tasks;
+  }, [tasks]);
   const [taskAssignees, setTaskAssignees] = useState<TaskAssigneeRecord[]>([]);
   // Recent transitions into completed, for the Delivered-today card (see
   // countDeliveredTodayByActor). A 36-hour window always covers the current Cairo day; the module
@@ -3551,11 +3556,20 @@ export default function App() {
     return () => { cancelled = true; };
   }, [tasks]);
 
+  // 2026-12-17 CPU incident: this is the poll-fallback `refresh` useConsolidatedRealtimeSync calls
+  // for 'task_assignees' whenever that table's realtime channel isn't subscribed (see the config
+  // array below) — assumed "rare error path only" when PR #506 scoped loadData()'s own fetch, but
+  // live pg_stat_statements showed otherwise: this unbounded fetchTaskAssignees() full-table scan
+  // was itself 17.4% of all DB time, right behind realtime.list_changes, because the realtime
+  // channel genuinely does drop and fall back to polling in production (confirmed in the owner's
+  // own console: "channel not subscribed (status: CHANNEL_ERROR); polling as fallback"). Fixed the
+  // same way as loadData()'s batch 4b: scope to tasksRef.current (the windowed set already on
+  // screen) via the existing chunked fetchTaskAssigneesForTasks, instead of every row ever created.
   const refreshTaskAssignees = useCallback(async (): Promise<void> => {
     if (!isSupabaseConfigured()) return;
 
     try {
-      setTaskAssignees(await fetchTaskAssignees());
+      setTaskAssignees(await fetchTaskAssigneesForTasks(tasksRef.current.map((t) => t.id)));
     } catch (err) {
       console.error('Failed to refresh task assignees from Supabase:', err);
     }
@@ -3616,11 +3630,15 @@ export default function App() {
     [refreshTaskAssignees]
   );
 
+  // 2026-12-17 CPU incident: same fix and same reasoning as refreshTaskAssignees above — this is
+  // the poll-fallback `refresh` for 'task_platform_links', and its unbounded fetchTaskPlatformLinks()
+  // full-table scan was independently confirmed as another 10.8% of all DB time in the same live
+  // pg_stat_statements check.
   const refreshTaskPlatformLinks = useCallback(async (): Promise<void> => {
     if (!isSupabaseConfigured()) return;
 
     try {
-      setTaskPlatformLinks(await fetchTaskPlatformLinks());
+      setTaskPlatformLinks(await fetchTaskPlatformLinksForTasks(tasksRef.current.map((t) => t.id)));
     } catch (err) {
       console.error('Failed to refresh task platform links from Supabase:', err);
     }
