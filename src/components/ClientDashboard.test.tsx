@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { ClientDashboard } from './ClientDashboard';
 import type { UserRecord, ClientRecord } from '../types/database';
 
@@ -825,5 +825,67 @@ describe('ClientDashboard — Client Portal Access and Merge flow', () => {
     expect(screen.queryByTestId('mock-merge-modal')).not.toBeInTheDocument();
     fireEvent.click(screen.getByTitle('Merge this client into another'));
     expect(screen.getByTestId('mock-merge-modal')).toBeInTheDocument();
+  });
+});
+
+describe('ClientDashboard — Graphic Designer workload modal', () => {
+  it('lists active graphic designers sorted least-busy-first, counting only this designer\'s non-closed assignments', () => {
+    const users = [
+      user({ id: 'am1', role: 'am_team_lead' }),
+      user({ id: 'gd1', name: 'Busy Designer', email: 'busy@agency.com', role: 'graphic_designer' }),
+      user({ id: 'gd2', name: 'Free Designer', email: 'free@agency.com', role: 'graphic_designer' }),
+    ];
+    const allClients = [
+      client({ id: 'c1', name: 'Natural Glow' }),
+      client({ id: 'c2', name: 'Closed Co', status: 'closed' }),
+      client({ id: 'c3', name: 'Second Client' }),
+    ];
+    const assignments = [
+      { id: 'a1', client_id: 'c1', service_type: 'graphic_design', agent_id: 'gd1' } as any,
+      { id: 'a2', client_id: 'c2', service_type: 'graphic_design', agent_id: 'gd1' } as any,
+      { id: 'a3', client_id: 'c3', service_type: 'graphic_design', agent_id: 'gd1' } as any,
+    ];
+    renderDashboard({
+      initialTab: 'team',
+      client: client({ id: 'c1', name: 'Natural Glow' }),
+      users,
+      allClients,
+      assignments,
+      currentUser: user({ id: 'am1', role: 'am_team_lead' }),
+    });
+    fireEvent.click(screen.getByText("View all designers' workload"));
+    const modalHeading = screen.getByText('Graphic Designers — Current Workload');
+    expect(modalHeading).toBeInTheDocument();
+    const modal = modalHeading.closest('div.space-y-4') as HTMLElement;
+    // Busy Designer has 2 non-closed assignments (c1, c3 — c2 is closed and excluded); Free
+    // Designer has 0 — so Free Designer (0 clients) must be listed before Busy Designer (2 clients).
+    const names = within(modal)
+      .getAllByText(/^(Free|Busy) Designer$/)
+      .map((el) => el.textContent);
+    expect(names.indexOf('Free Designer')).toBeLessThan(names.indexOf('Busy Designer'));
+    expect(within(modal).getByText('2 clients')).toBeInTheDocument();
+    expect(within(modal).getByText('0 clients')).toBeInTheDocument();
+    expect(within(modal).getByText('Natural Glow')).toBeInTheDocument();
+    expect(within(modal).getByText('Second Client')).toBeInTheDocument();
+    expect(within(modal).queryByText('Closed Co')).not.toBeInTheDocument();
+  });
+
+  it('"View all designers\' workload" is not offered to an am_agent who is NOT this client\'s own assigned AM agent', () => {
+    renderDashboard({
+      initialTab: 'team',
+      client: client({ am_agent_id: 'someone-else' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+    });
+    expect(screen.queryByText("View all designers' workload")).not.toBeInTheDocument();
+  });
+
+  it('shows "No active Graphic Designers found" when there are no eligible designer users at all', () => {
+    renderDashboard({
+      initialTab: 'team',
+      currentUser: user({ role: 'executive' }),
+      users: [user({ role: 'executive' })],
+    });
+    fireEvent.click(screen.getByText("View all designers' workload"));
+    expect(screen.getByText('No active Graphic Designers found.')).toBeInTheDocument();
   });
 });
