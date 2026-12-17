@@ -221,6 +221,74 @@ describe('ClientRegistrationModal — submission payload and role-based fields',
   });
 });
 
+describe('ClientRegistrationModal — contract file upload validation', () => {
+  function fileInput() {
+    return document.querySelector('input[type="file"]') as HTMLInputElement;
+  }
+
+  it('rejects a disallowed file type with a clear error and does not set the file', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    const file = new File(['content'], 'contract.exe', { type: 'application/x-msdownload' });
+    fireEvent.change(fileInput(), { target: { files: [file] } });
+    expect(screen.getByText(/File type not allowed/)).toBeInTheDocument();
+    expect(screen.getByText(/Upload the signed contract now/)).toBeInTheDocument();
+  });
+
+  it('rejects a file over the 20MB size limit', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    const bigFile = new File(['x'], 'contract.pdf', { type: 'application/pdf' });
+    Object.defineProperty(bigFile, 'size', { value: 21 * 1024 * 1024 });
+    fireEvent.change(fileInput(), { target: { files: [bigFile] } });
+    expect(screen.getByText(/File too large/)).toBeInTheDocument();
+  });
+
+  it('accepts a valid PDF contract file, shows its name, and passes it as the 2nd onSubmit argument', () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(<ClientRegistrationModal {...baseProps({ onSubmit })} />);
+    const goodFile = new File(['content'], 'signed-contract.pdf', { type: 'application/pdf' });
+    fireEvent.change(fileInput(), { target: { files: [goodFile] } });
+    expect(screen.getByText('signed-contract.pdf')).toBeInTheDocument();
+    fillRequiredFields();
+    submitForm();
+    expect(onSubmit).toHaveBeenCalledWith(expect.anything(), goodFile, false);
+  });
+});
+
+describe('ClientRegistrationModal — renewal date auto-calculation', () => {
+  it('defaults the renewal date to one year after the contract start date when duration is left blank', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    const startDateInput = document.querySelector('input[type="date"]') as HTMLInputElement;
+    fireEvent.change(startDateInput, { target: { value: '2027-01-01' } });
+    const dateInputs = document.querySelectorAll('input[type="date"]');
+    const renewalInput = dateInputs[dateInputs.length - 1] as HTMLInputElement;
+    expect(renewalInput.value).toBe('2028-01-01');
+  });
+
+  it('recalculates the renewal date from Contract Duration (months) when the start date changes', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    fireEvent.change(screen.getByPlaceholderText('e.g. 12'), { target: { value: '6' } });
+    const startDateInput = document.querySelector('input[type="date"]') as HTMLInputElement;
+    fireEvent.change(startDateInput, { target: { value: '2027-01-01' } });
+    const dateInputs = document.querySelectorAll('input[type="date"]');
+    const renewalInput = dateInputs[dateInputs.length - 1] as HTMLInputElement;
+    // Mirrors the component's own addMonths() (new Date(str) + setMonth), so this stays correct
+    // regardless of the test runner's local time zone rather than hardcoding a UTC-assuming date.
+    const expected = new Date('2027-01-01');
+    expected.setMonth(expected.getMonth() + 6);
+    expect(renewalInput.value).toBe(expected.toISOString().split('T')[0]);
+  });
+
+  it('stops auto-recalculating the renewal date once the user has manually edited it', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    const dateInputs = () => document.querySelectorAll('input[type="date"]');
+    const renewalInput = () => dateInputs()[dateInputs().length - 1] as HTMLInputElement;
+    fireEvent.change(renewalInput(), { target: { value: '2030-05-05' } });
+    const startDateInput = dateInputs()[0] as HTMLInputElement;
+    fireEvent.change(startDateInput, { target: { value: '2027-01-01' } });
+    expect(renewalInput().value).toBe('2030-05-05');
+  });
+});
+
 describe('ClientRegistrationModal — prefillFrom ("same data" quick action)', () => {
   it('pre-fills identity/classification/services from an existing client but never the contract value, dates, or renewal date', () => {
     const existing = {
