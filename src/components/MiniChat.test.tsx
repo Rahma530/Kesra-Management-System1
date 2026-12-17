@@ -56,6 +56,10 @@ beforeEach(() => {
   vi.spyOn(window, 'confirm').mockReturnValue(true);
   // jsdom doesn't implement scrollIntoView (used by the auto-scroll-to-bottom effect).
   Element.prototype.scrollIntoView = vi.fn();
+  // jsdom doesn't implement createObjectURL/revokeObjectURL either (used by the attachment
+  // preview flow in handleFileSelect / the preview's remove button).
+  (global.URL as any).createObjectURL = vi.fn(() => 'blob:mock-url');
+  (global.URL as any).revokeObjectURL = vi.fn();
 });
 
 describe('MiniChat — floating button and unread badge', () => {
@@ -177,6 +181,136 @@ describe('MiniChat — conversation view', () => {
     fireEvent.change(input, { target: { value: 'Will fail' } });
     fireEvent.keyDown(input, { key: 'Enter' });
     await waitFor(() => expect(input.value).toBe('Will fail'));
+  });
+});
+
+describe('MiniChat — editing and deleting a message', () => {
+  function openDropdownFor(messageText: string) {
+    const bubble = screen.getByText(messageText).closest('.group') as HTMLElement;
+    fireEvent.click(bubble.querySelector('button')!); // the three-dots menu button
+  }
+
+  it('edits a message and calls onEditMessage with the new text', async () => {
+    const onEditMessage = vi.fn().mockResolvedValue(true);
+    render(
+      <MiniChat
+        {...baseProps({
+          onEditMessage,
+          messages: [message({ id: 'm1', sender_id: 'u1', receiver_id: 'u2', content: 'Original text' })],
+        })}
+      />
+    );
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    openDropdownFor('Original text');
+    fireEvent.click(screen.getByText('تعديل'));
+    const editInput = screen.getByDisplayValue('Original text');
+    fireEvent.change(editInput, { target: { value: 'Edited text' } });
+    fireEvent.keyDown(editInput, { key: 'Enter' });
+    await waitFor(() => expect(onEditMessage).toHaveBeenCalledWith('m1', 'Edited text'));
+  });
+
+  it('deletes a message after confirmation', async () => {
+    const onDeleteMessage = vi.fn().mockResolvedValue(true);
+    render(
+      <MiniChat
+        {...baseProps({
+          onDeleteMessage,
+          messages: [message({ id: 'm1', sender_id: 'u1', receiver_id: 'u2', content: 'Delete me' })],
+        })}
+      />
+    );
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    openDropdownFor('Delete me');
+    fireEvent.click(screen.getByText('حذف'));
+    await waitFor(() => expect(onDeleteMessage).toHaveBeenCalledWith('m1'));
+  });
+
+  it('does not delete when the confirmation dialog is declined', () => {
+    (window.confirm as any).mockReturnValueOnce(false);
+    const onDeleteMessage = vi.fn();
+    render(
+      <MiniChat
+        {...baseProps({
+          onDeleteMessage,
+          messages: [message({ id: 'm1', sender_id: 'u1', receiver_id: 'u2', content: 'Keep me' })],
+        })}
+      />
+    );
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    openDropdownFor('Keep me');
+    fireEvent.click(screen.getByText('حذف'));
+    expect(onDeleteMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe('MiniChat — replying to a message', () => {
+  it('shows a reply preview above the input and includes replyToId when sending', async () => {
+    const onSendMessage = vi.fn().mockResolvedValue(true);
+    render(
+      <MiniChat
+        {...baseProps({
+          onSendMessage,
+          messages: [message({ id: 'm1', sender_id: 'u2', receiver_id: 'u1', content: 'Original question' })],
+        })}
+      />
+    );
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    fireEvent.click(screen.getByText('رد'));
+    expect(screen.getAllByText('Original question').length).toBe(2); // bubble + reply preview
+    const input = screen.getByPlaceholderText('اكتب رسالتك هنا... و @ للمنشن');
+    fireEvent.change(input, { target: { value: 'My reply' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    await waitFor(() => expect(onSendMessage).toHaveBeenCalledWith('u2', 'My reply', 'm1', undefined, undefined, undefined));
+  });
+});
+
+describe('MiniChat — attachments', () => {
+  it('rejects a file over 10MB with an alert and does not set a preview', () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    render(<MiniChat {...baseProps()} />);
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    const bigFile = new File(['x'], 'huge.png', { type: 'image/png' });
+    Object.defineProperty(bigFile, 'size', { value: 11 * 1024 * 1024 });
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, { target: { files: [bigFile] } });
+    expect(alertSpy).toHaveBeenCalledWith('الملف كبير جداً. الحد الأقصى 10 ميجا.');
+    expect(screen.queryByAltText('Preview')).not.toBeInTheDocument();
+  });
+
+  it('shows an attachment preview after selecting a valid file, and uploads it on send', async () => {
+    const onUploadChatAttachment = vi.fn().mockResolvedValue({ url: 'https://files/x.png', name: 'photo.png', type: 'image' });
+    const onSendMessage = vi.fn().mockResolvedValue(true);
+    render(<MiniChat {...baseProps({ onUploadChatAttachment, onSendMessage })} />);
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    const file = new File(['img'], 'photo.png', { type: 'image/png' });
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    expect(screen.getByText('photo.png')).toBeInTheDocument();
+    const sendButton = Array.from(document.querySelectorAll('button')).find((b) => b.querySelector('svg.lucide-send'))!;
+    fireEvent.click(sendButton);
+    await waitFor(() => expect(onUploadChatAttachment).toHaveBeenCalledWith(file));
+    await waitFor(() =>
+      expect(onSendMessage).toHaveBeenCalledWith('u2', '', undefined, 'https://files/x.png', 'photo.png', 'image')
+    );
+  });
+
+  it('removing the attachment preview clears it without sending', () => {
+    render(<MiniChat {...baseProps()} />);
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    const file = new File(['img'], 'photo.png', { type: 'image/png' });
+    const fileInput = document.querySelector('input[type="file"]') as HTMLInputElement;
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    expect(screen.getByText('photo.png')).toBeInTheDocument();
+    const previewRow = screen.getByText('photo.png').closest('div.flex.items-start') as HTMLElement;
+    fireEvent.click(previewRow.querySelector('button')!);
+    expect(screen.queryByText('photo.png')).not.toBeInTheDocument();
   });
 });
 
