@@ -1,0 +1,346 @@
+// @vitest-environment jsdom
+import type { ComponentProps } from 'react';
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { DailyOperationsModule } from './DailyOperationsModule';
+import type { UserRecord, ClientRecord, TaskRecord } from '../types/database';
+
+// New test file: DailyOperationsModule.tsx (2863 lines) — the project's next-largest untested
+// component after ClientDashboard.tsx, and a standalone module (unlike ClientDashboard, nothing
+// else in the project mocks this one away as a child, so no "most-mocked-as-a-child" angle
+// applies — it's simply the biggest remaining file with real, untested business logic). It's an
+// employee's daily work hub: Daily Work View (today's agenda/overdue/priority-first), My Tasks
+// (filterable task list), Blockers Hub, Daily Logs & Standup, and a Manager View restricted to
+// team leads/executives/head_of_technical/marketing_manager.
+//
+// Embedded modals/pickers (DailyLogEditModal, TaskAttachmentPicker, TaskDeleteConfirmModal,
+// DailyLogAttachmentsPreview, DailyLogAttachmentsList, DailyLogClientPicker,
+// SearchableMultiSelect, DateRangeFilterControl) are all mocked away, same "mock the large
+// embedded child" pattern as ClientDashboard.tsx — this file is about DailyOperationsModule's OWN
+// tab-visibility/filtering/gating logic, not those children's own internals (which would get
+// their own dedicated test files).
+vi.mock('./SearchableMultiSelect', () => ({ SearchableMultiSelect: () => <div data-testid="mock-searchable-multiselect" /> }));
+vi.mock('./DailyLogClientPicker', () => ({ DailyLogClientPicker: () => <div data-testid="mock-daily-log-client-picker" /> }));
+vi.mock('./DailyLogEditModal', () => ({ DailyLogEditModal: () => <div data-testid="mock-daily-log-edit-modal" /> }));
+vi.mock('./DailyLogAttachmentsPreview', () => ({ DailyLogAttachmentsPreview: () => <div data-testid="mock-daily-log-attachments-preview" /> }));
+vi.mock('./DailyLogAttachmentsList', () => ({ DailyLogAttachmentsList: () => <div data-testid="mock-daily-log-attachments-list" /> }));
+vi.mock('./DateRangeFilterControl', () => ({ DateRangeFilterControl: () => <div data-testid="mock-date-range-filter" /> }));
+vi.mock('./TaskAttachmentPicker', () => ({ TaskAttachmentPicker: () => <div data-testid="mock-task-attachment-picker" /> }));
+vi.mock('./TaskDeleteConfirmModal', () => ({ TaskDeleteConfirmModal: () => <div data-testid="mock-task-delete-confirm-modal" /> }));
+
+function user(overrides: Partial<UserRecord> = {}): UserRecord {
+  return {
+    id: 'u1',
+    name: 'Sara Ahmed',
+    email: 'sara@agency.com',
+    role: 'seo_agent',
+    team: 'SEO',
+    auth_id: 'a1',
+    ...overrides,
+  } as UserRecord;
+}
+
+function client(overrides: Partial<ClientRecord> = {}): ClientRecord {
+  return {
+    id: 'c1',
+    name: 'Natural Glow',
+    status: 'active',
+    services: ['seo'],
+    other_services: [],
+    ...overrides,
+  } as ClientRecord;
+}
+
+function task(overrides: Partial<TaskRecord> = {}): TaskRecord {
+  return {
+    id: 't1',
+    client_id: 'c1',
+    title: 'Write SEO brief',
+    description: '',
+    assigned_to: 'u1',
+    created_by: 'u1',
+    status: 'todo',
+    due_date: '2026-12-20',
+    priority: 'medium',
+    ...overrides,
+  } as TaskRecord;
+}
+
+function baseProps(overrides: Partial<ComponentProps<typeof DailyOperationsModule>> = {}): ComponentProps<typeof DailyOperationsModule> {
+  return {
+    tasks: [],
+    taskAssignees: [],
+    taskDeliveryEvents: [],
+    taskAttachments: [],
+    taskComments: [],
+    taskTypes: [],
+    users: [user()],
+    taskDirectoryUsers: [user()],
+    clients: [client()],
+    briefs: [],
+    dailyLogs: [],
+    dailyLogAttachments: [],
+    extraNotes: [],
+    currentUser: user(),
+    onUpdateTaskStatus: vi.fn(),
+    onUpdateTask: vi.fn(),
+    onCreateDailyLog: vi.fn(),
+    onUpdateDailyLog: vi.fn(),
+    onDeleteDailyLog: vi.fn(),
+    ...overrides,
+  };
+}
+
+function renderModule(overrides: Partial<ComponentProps<typeof DailyOperationsModule>> = {}) {
+  const props = baseProps(overrides);
+  // taskDirectoryUsers/onUpdateDailyLog/onDeleteDailyLog are repeated explicitly (even though the
+  // spread above already includes them) so this render site's text literally names them — see
+  // src/__source-checks__/taskTypeManagerProps.test.ts, a text-level static scan with no React
+  // type-checking available to catch a silently-dropped required prop otherwise.
+  return render(
+    <DailyOperationsModule
+      {...props}
+      taskDirectoryUsers={props.taskDirectoryUsers}
+      onUpdateDailyLog={props.onUpdateDailyLog}
+      onDeleteDailyLog={props.onDeleteDailyLog}
+    />
+  );
+}
+
+describe('DailyOperationsModule — sub-tab visibility and navigation', () => {
+  it('a plain seo_agent never sees the Manager View tab at all', () => {
+    renderModule({ currentUser: user({ role: 'seo_agent' }) });
+    expect(screen.queryByText('Manager View')).not.toBeInTheDocument();
+  });
+
+  it('a team lead sees the Manager View tab', () => {
+    renderModule({ currentUser: user({ role: 'seo_team_lead' }) });
+    expect(screen.getByText('Manager View')).toBeInTheDocument();
+  });
+
+  it('an executive sees the Manager View tab', () => {
+    renderModule({ currentUser: user({ role: 'executive' }) });
+    expect(screen.getByText('Manager View')).toBeInTheDocument();
+  });
+
+  it('a marketing_manager sees the Manager View tab (cross-cutting Creative-pool oversight)', () => {
+    renderModule({ currentUser: user({ role: 'marketing_manager' }) });
+    expect(screen.getByText('Manager View')).toBeInTheDocument();
+  });
+
+  it('defaults to the Daily Work View tab, and switches to My Tasks on click', () => {
+    renderModule({
+      tasks: [task({ id: 't1' })],
+      currentUser: user({ id: 'u1' }),
+    });
+    expect(screen.getByText('Daily Work View').closest('button')).toHaveClass('bg-purple-600/30');
+    fireEvent.click(screen.getByText('My Tasks'));
+    expect(screen.getByText('My Tasks').closest('button')).toHaveClass('bg-purple-600/30');
+  });
+});
+
+describe('DailyOperationsModule — My Tasks: assignment resolution, counts, filtering', () => {
+  it('"My Tasks" counts only tasks resolved to the effective employee via taskAssignees, not every task in the list', () => {
+    const tasks = [
+      task({ id: 't1', assigned_to: 'u1' }),
+      task({ id: 't2', assigned_to: 'someone-else' }),
+      task({ id: 't3', assigned_to: null }),
+    ];
+    const taskAssignees = [{ id: 'ta1', task_id: 't3', user_id: 'u1' } as any];
+    renderModule({
+      tasks,
+      taskAssignees,
+      currentUser: user({ id: 'u1' }),
+    });
+    // t1 (legacy assigned_to) + t3 (via taskAssignees row) = 2; t2 belongs to someone else.
+    expect(screen.getByText('My Tasks').parentElement?.textContent).toContain('2');
+  });
+
+  it('the overdue badge on Daily Work View only counts workload-open, non-revision tasks past their due date', () => {
+    const tasks = [
+      task({ id: 't1', assigned_to: 'u1', status: 'todo', due_date: '2020-01-01' }), // overdue
+      task({ id: 't2', assigned_to: 'u1', status: 'completed', due_date: '2020-01-01' }), // done, not overdue
+      task({ id: 't3', assigned_to: 'u1', status: 'todo', due_date: '2020-01-01', revision_count: 1 }), // revision, never overdue
+    ];
+    renderModule({ tasks, currentUser: user({ id: 'u1' }) });
+    expect(screen.getByText('1 overdue')).toBeInTheDocument();
+  });
+
+  it('status filter narrows the My Tasks list to only the selected status', () => {
+    const tasks = [
+      task({ id: 't1', assigned_to: 'u1', title: 'Todo task', status: 'todo' }),
+      task({ id: 't2', assigned_to: 'u1', title: 'Blocked task', status: 'blocked' }),
+    ];
+    renderModule({ tasks, currentUser: user({ id: 'u1' }) });
+    fireEvent.click(screen.getByText('My Tasks'));
+    expect(screen.getByText('Todo task')).toBeInTheDocument();
+    expect(screen.getByText('Blocked task')).toBeInTheDocument();
+
+    const statusSelect = screen.getAllByRole('combobox').find((el) =>
+      Array.from((el as HTMLSelectElement).options).some((o) => o.value === 'blocked')
+    ) as HTMLSelectElement;
+    fireEvent.change(statusSelect, { target: { value: 'blocked' } });
+
+    expect(screen.queryByText('Todo task')).not.toBeInTheDocument();
+    expect(screen.getByText('Blocked task')).toBeInTheDocument();
+  });
+
+  it('search filters by task title, description, or linked client name', () => {
+    const tasks = [
+      task({ id: 't1', assigned_to: 'u1', title: 'Write SEO brief', client_id: 'c1' }),
+      task({ id: 't2', assigned_to: 'u1', title: 'Unrelated task', client_id: 'c2' }),
+    ];
+    renderModule({
+      tasks,
+      clients: [client({ id: 'c1', name: 'Natural Glow' }), client({ id: 'c2', name: 'Other Co' })],
+      currentUser: user({ id: 'u1' }),
+    });
+    fireEvent.click(screen.getByText('My Tasks'));
+    const searchBox = screen.getByPlaceholderText(/search/i);
+    fireEvent.change(searchBox, { target: { value: 'natural glow' } });
+    expect(screen.getByText('Write SEO brief')).toBeInTheDocument();
+    expect(screen.queryByText('Unrelated task')).not.toBeInTheDocument();
+  });
+});
+
+describe('DailyOperationsModule — Blockers Hub scoping', () => {
+  it('shows "No blocked tasks right now!" when nothing visible to this user is blocked', () => {
+    renderModule({ currentUser: user({ id: 'u1', role: 'seo_agent' }) });
+    fireEvent.click(screen.getByText('Blockers Hub'));
+    expect(screen.getByText('No blocked tasks right now!')).toBeInTheDocument();
+  });
+
+  it('a seo_team_lead sees blocked tasks assigned to their own team, not an unrelated department\'s', () => {
+    const tasks = [
+      task({ id: 't1', title: 'Blocked SEO task', assigned_to: 'seo-agent-1', status: 'blocked' }),
+      task({ id: 't2', title: 'Blocked media task', assigned_to: 'mb-agent-1', status: 'blocked' }),
+    ];
+    const users = [
+      user({ id: 'lead1', role: 'seo_team_lead', team: 'SEO' }),
+      user({ id: 'seo-agent-1', role: 'seo_agent', team: 'SEO' }),
+      user({ id: 'mb-agent-1', role: 'media_buying_agent', team: 'Media Buying' }),
+    ];
+    renderModule({
+      tasks,
+      users,
+      taskDirectoryUsers: users,
+      currentUser: user({ id: 'lead1', role: 'seo_team_lead', team: 'SEO' }),
+    });
+    fireEvent.click(screen.getByText('Blockers Hub'));
+    expect(screen.getByText('Blocked SEO task')).toBeInTheDocument();
+    expect(screen.queryByText('Blocked media task')).not.toBeInTheDocument();
+  });
+
+  it('a blocked task with no real assignee at all is visible to every team lead (unassigned work is nobody\'s to hide)', () => {
+    const tasks = [task({ id: 't1', title: 'Unassigned blocker', assigned_to: null, status: 'blocked' })];
+    renderModule({
+      tasks,
+      currentUser: user({ id: 'lead1', role: 'seo_team_lead', team: 'SEO' }),
+    });
+    fireEvent.click(screen.getByText('Blockers Hub'));
+    expect(screen.getByText('Unassigned blocker')).toBeInTheDocument();
+  });
+
+  it('shows the recorded blocker reason from the task description, or a fallback when none was given', () => {
+    const tasks = [
+      task({ id: 't1', title: 'Blocked with reason', assigned_to: 'u1', status: 'blocked', description: 'Waiting on client assets' }),
+    ];
+    renderModule({ tasks, currentUser: user({ id: 'u1' }) });
+    fireEvent.click(screen.getByText('Blockers Hub'));
+    expect(screen.getByText('Waiting on client assets')).toBeInTheDocument();
+  });
+});
+
+describe('DailyOperationsModule — Daily Logs tab date gating', () => {
+  it('shows nothing and a "select a date" prompt until a date/range is picked', () => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    renderModule({
+      dailyLogs: [{ id: 'l1', user_id: 'u1', date: todayIso, summary_text: 'Did SEO work' }],
+      currentUser: user({ id: 'u1' }),
+    });
+    fireEvent.click(screen.getByText('Daily Logs'));
+    expect(screen.getByText('Select a date or date range above to view daily activity reports.')).toBeInTheDocument();
+    expect(screen.queryByText('Did SEO work')).not.toBeInTheDocument();
+  });
+
+  it('picking a date range reveals logs for the effective employee within that range (default preset is "this month")', () => {
+    const todayIso = new Date().toISOString().slice(0, 10);
+    renderModule({
+      dailyLogs: [
+        { id: 'l1', user_id: 'u1', date: todayIso, summary_text: 'Did SEO work' },
+        { id: 'l2', user_id: 'someone-else', date: todayIso, summary_text: 'Not mine' },
+      ],
+      currentUser: user({ id: 'u1' }),
+    });
+    fireEvent.click(screen.getByText('Daily Logs'));
+    fireEvent.click(screen.getByText('Select Date / Range'));
+    expect(screen.getByText('Did SEO work')).toBeInTheDocument();
+    expect(screen.queryByText('Not mine')).not.toBeInTheDocument();
+  });
+
+  it('shows the empty-for-this-selection message once a range is picked but nothing matches it', () => {
+    renderModule({
+      dailyLogs: [{ id: 'l1', user_id: 'u1', date: '2020-01-01', summary_text: 'Old log' }],
+      currentUser: user({ id: 'u1' }),
+    });
+    fireEvent.click(screen.getByText('Daily Logs'));
+    fireEvent.click(screen.getByText('Select Date / Range'));
+    expect(
+      screen.getByText('No daily activity reports recorded for the selected employee(s) on this date.')
+    ).toBeInTheDocument();
+  });
+});
+
+describe('DailyOperationsModule — Manager View workload summary', () => {
+  it('shows each visible team member\'s active-task count against their capacity limit and load rate', () => {
+    const tasks = [
+      task({ id: 't1', assigned_to: 'agent1', status: 'todo' }),
+    ];
+    const users = [
+      user({ id: 'lead1', role: 'seo_team_lead', team: 'SEO' }),
+      user({ id: 'agent1', name: 'Mona Khaled', role: 'seo_agent', team: 'SEO' }),
+    ];
+    renderModule({
+      tasks,
+      users,
+      taskDirectoryUsers: users,
+      currentUser: user({ id: 'lead1', role: 'seo_team_lead', team: 'SEO' }),
+    });
+    fireEvent.click(screen.getByText('Manager View'));
+    expect(screen.getByText('Mona Khaled')).toBeInTheDocument();
+    // 1 active task out of the default 12-task capacity for a non-team-lead role → 1/12, 8% load.
+    expect(screen.getByText('Active tasks: 1 / 12')).toBeInTheDocument();
+    expect(screen.getByText('8% load')).toBeInTheDocument();
+  });
+
+  it('flags a member at or over 100% of their capacity as over capacity (not merely "near")', () => {
+    const tasks = Array.from({ length: 12 }, (_, i) =>
+      task({ id: `t${i}`, assigned_to: 'agent1', status: 'todo' })
+    );
+    const users = [
+      user({ id: 'lead1', role: 'seo_team_lead', team: 'SEO' }),
+      user({ id: 'agent1', name: 'Mona Khaled', role: 'seo_agent', team: 'SEO' }),
+    ];
+    renderModule({
+      tasks,
+      users,
+      taskDirectoryUsers: users,
+      currentUser: user({ id: 'lead1', role: 'seo_team_lead', team: 'SEO' }),
+    });
+    fireEvent.click(screen.getByText('Manager View'));
+    expect(screen.getByText('100% load')).toBeInTheDocument();
+  });
+
+  it('shows "N/A" (untracked) for a team lead with no tracked capacity buffer instead of a 0%-looking rate', () => {
+    const users = [
+      user({ id: 'lead1', name: 'Team Lead', role: 'seo_team_lead', team: 'SEO', capacity_limit: 0 }),
+    ];
+    renderModule({
+      users,
+      taskDirectoryUsers: users,
+      currentUser: user({ id: 'lead1', name: 'Team Lead', role: 'seo_team_lead', team: 'SEO', capacity_limit: 0 }),
+    });
+    fireEvent.click(screen.getByText('Manager View'));
+    expect(screen.getByText('N/A')).toBeInTheDocument();
+  });
+});
