@@ -88,6 +88,33 @@ function brief(overrides: Partial<import('../types/database').BriefRecord> = {})
   } as import('../types/database').BriefRecord;
 }
 
+function task(overrides: Partial<import('../types/database').TaskRecord> = {}) {
+  return {
+    id: 't1',
+    client_id: 'c1',
+    title: 'Write ad copy',
+    description: '',
+    assigned_to: 'u1',
+    created_by: 'u1',
+    team: 'Media Buying',
+    status: 'todo',
+    due_date: '2026-12-20',
+    priority: 'normal',
+    ...overrides,
+  } as import('../types/database').TaskRecord;
+}
+
+function log(overrides: Partial<import('../types/database').DailyLogRecord> = {}) {
+  return {
+    id: 'l1',
+    user_id: 'u1',
+    date: '2026-12-15',
+    summary_text: 'Published the December content calendar.',
+    client_id: 'c1',
+    ...overrides,
+  } as import('../types/database').DailyLogRecord;
+}
+
 function baseProps(overrides: Partial<ComponentProps<typeof ClientDashboard>> = {}) {
   return {
     client: client(),
@@ -527,5 +554,59 @@ describe('ClientDashboard — Delete Client flow', () => {
   it('the Merge-clients icon is only shown when the merge callbacks + client roster are all supplied, even for an executive', () => {
     renderDashboard({ currentUser: user({ role: 'executive' }) });
     expect(screen.queryByTitle('Merge this client into another')).not.toBeInTheDocument();
+  });
+});
+
+describe('ClientDashboard — Tasks & Deliverables / Activity Logs / Team Activity tabs', () => {
+  it('the Tasks tab lists only this client\'s own tasks (filtered by client_id), not every task passed in', () => {
+    const tasks = [
+      task({ id: 't1', client_id: 'c1', title: 'My Client Task' }),
+      task({ id: 't2', client_id: 'other-client', title: 'Different Client Task' }),
+    ];
+    renderDashboard({ initialTab: 'tasks', tasks, currentUser: user({ role: 'executive' }) });
+    expect(screen.getByText('My Client Task')).toBeInTheDocument();
+    expect(screen.queryByText('Different Client Task')).not.toBeInTheDocument();
+    expect(screen.getByText('1 Total Tasks')).toBeInTheDocument();
+  });
+
+  it('changing a task\'s status select calls onUpdateTaskStatus with the task id and new status', () => {
+    const onUpdateTaskStatus = vi.fn();
+    const tasks = [task({ id: 't1', status: 'todo' })];
+    renderDashboard({ initialTab: 'tasks', tasks, currentUser: user({ role: 'executive' }), onUpdateTaskStatus });
+    fireEvent.change(screen.getByDisplayValue('To Do'), { target: { value: 'in_progress' } });
+    expect(onUpdateTaskStatus).toHaveBeenCalledWith('t1', 'in_progress');
+  });
+
+  it('a role with no Tasks/Logs access (e.g. head_of_sales) renders nothing for the tasks tab content, even if forced open', () => {
+    const tasks = [task({ id: 't1', title: 'Hidden Task' })];
+    renderDashboard({ initialTab: 'tasks', tasks, currentUser: user({ role: 'head_of_sales' }) });
+    expect(screen.queryByText('Hidden Task')).not.toBeInTheDocument();
+  });
+
+  it('the Logs tab lists only this client\'s own daily logs, attributed to the right author', () => {
+    const users = [user({ id: 'author1', name: 'Nourhan Ali' })];
+    const dailyLogs = [
+      log({ id: 'l1', client_id: 'c1', user_id: 'author1', summary_text: 'Sent the monthly report.' }),
+      log({ id: 'l2', client_id: 'other-client', summary_text: 'Unrelated log entry.' }),
+    ];
+    renderDashboard({ initialTab: 'logs', users, dailyLogs, currentUser: user({ role: 'executive' }) });
+    expect(screen.getByText('Sent the monthly report.')).toBeInTheDocument();
+    expect(screen.getByText('Nourhan Ali')).toBeInTheDocument();
+    expect(screen.queryByText('Unrelated log entry.')).not.toBeInTheDocument();
+  });
+
+  it('the Logs tab shows an empty-state message when this client has no logs at all', () => {
+    renderDashboard({ initialTab: 'logs', dailyLogs: [], currentUser: user({ role: 'executive' }) });
+    expect(screen.getByText('No activity logs recorded yet for this client.')).toBeInTheDocument();
+  });
+
+  it('Team Activity groups this client\'s tasks by team and shows an Overdue badge for a past-due, not-yet-done task', () => {
+    const tasks = [
+      task({ id: 't1', team: 'Media Buying', status: 'in_progress', due_date: '2020-01-01' }), // overdue
+      task({ id: 't2', team: 'Media Buying', status: 'completed', due_date: '2020-01-01' }), // done, not overdue
+    ];
+    renderDashboard({ initialTab: 'team_activity', tasks, currentUser: user({ role: 'am_team_lead' }) });
+    expect(screen.getByText('Media Buying')).toBeInTheDocument();
+    expect(screen.getByText('1 Overdue')).toBeInTheDocument();
   });
 });
