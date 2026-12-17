@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react';
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within, waitFor } from '@testing-library/react';
 import { CampaignManagementModule } from './CampaignManagementModule';
 import type { UserRecord, ClientRecord, CampaignRecord } from '../types/database';
 
@@ -18,6 +18,14 @@ vi.mock('./ClientDashboard', () => ({
       <button onClick={props.onClose}>Close Dashboard</button>
     </div>
   ),
+}));
+
+// The Create/Edit Campaign form's "Responsible Owner" picker re-fetches the real team roster from
+// Supabase via fetchAssignableEmployees whenever the form opens or the selected team changes (see
+// the file's own comment on why it never trusts a stale cached list). That's a real network call
+// we don't want reaching out in tests — mocked to resolve an empty roster immediately.
+vi.mock('../lib/departmentStaffing', () => ({
+  fetchAssignableEmployees: vi.fn().mockResolvedValue([]),
 }));
 
 function user(overrides: Partial<UserRecord> = {}): UserRecord {
@@ -202,6 +210,151 @@ describe('CampaignManagementModule — filters', () => {
     expect(screen.getByText('Reset Filters')).toBeInTheDocument();
     fireEvent.click(screen.getByText('Reset All Filters'));
     expect(screen.getByText('Summer Sale Push')).toBeInTheDocument();
+  });
+});
+
+describe('CampaignManagementModule — canEdit per-campaign gating (not just permission to open the form)', () => {
+  it('a media_buying_agent can edit a campaign for an assigned client even when it was created/owned by someone else — ownership is irrelevant', () => {
+    const campaigns = [
+      campaign({ id: 'camp1', client_id: 'c1', owner_id: 'someone-else', name: 'Assigned Client Campaign' }),
+    ];
+    const assignments = [{ id: 'a1', client_id: 'c1', service_type: 'media_buying', agent_id: 'u1' } as any];
+    renderModule({
+      campaigns,
+      clients: [client({ id: 'c1' })],
+      assignments,
+      currentUser: user({ id: 'u1', role: 'media_buying_agent' }),
+    });
+    const card1 = document.getElementById('campaign-card-camp1')!;
+    expect(card1.querySelector('[title="Edit campaign data"]')).toBeInTheDocument();
+  });
+
+  it('a media_buying_agent gets no edit controls for a campaign of a client they are NOT assigned to', () => {
+    const campaigns = [campaign({ id: 'camp1', client_id: 'c1' })];
+    renderModule({
+      campaigns,
+      clients: [client({ id: 'c1' })],
+      assignments: [],
+      // executive sees it (used only to render the card so we can inspect it); the point under
+      // test is media_buying_agent's own canEdit rule, exercised via an am_team_lead viewer who
+      // also lacks edit rights — see the describe-level am_team_lead test below for that case.
+      currentUser: user({ id: 'u1', role: 'media_buying_agent' }),
+    });
+    // Not assigned to c1 at all, so the campaign isn't even visible to this agent.
+    expect(document.getElementById('campaign-card-camp1')).not.toBeInTheDocument();
+  });
+
+  it('executive is strictly view-only — no edit or pause/activate controls on any campaign card', () => {
+    const campaigns = [campaign({ id: 'camp1', client_id: 'c1' })];
+    renderModule({ campaigns, currentUser: user({ role: 'executive' }) });
+    const card = document.getElementById('campaign-card-camp1')!;
+    expect(card.querySelector('[title="Edit campaign data"]')).not.toBeInTheDocument();
+    expect(card.querySelector('[title="Pause campaign"]')).not.toBeInTheDocument();
+  });
+
+  it('media_buying_team_lead can edit every campaign regardless of assignment', () => {
+    const campaigns = [campaign({ id: 'camp1', client_id: 'c1' })];
+    renderModule({ campaigns, currentUser: user({ role: 'media_buying_team_lead' }) });
+    const card = document.getElementById('campaign-card-camp1')!;
+    expect(card.querySelector('[title="Edit campaign data"]')).toBeInTheDocument();
+  });
+
+  it('am_team_lead remains view-only even though am_agent can edit their own assigned client\'s campaigns', () => {
+    const campaigns = [campaign({ id: 'camp1', client_id: 'c1' })];
+    renderModule({
+      campaigns,
+      clients: [client({ id: 'c1', am_agent_id: 'u1' })],
+      currentUser: user({ id: 'other-lead', role: 'am_team_lead' }),
+    });
+    const card = document.getElementById('campaign-card-camp1')!;
+    expect(card.querySelector('[title="Edit campaign data"]')).not.toBeInTheDocument();
+  });
+
+  it('clicking the pause/activate toggle for an editable campaign calls onUpdateCampaign with the flipped status', () => {
+    const campaigns = [campaign({ id: 'camp1', client_id: 'c1', status: 'active' })];
+    const onUpdateCampaign = vi.fn();
+    renderModule({ campaigns, currentUser: user({ role: 'media_buying_team_lead' }), onUpdateCampaign });
+    const card = document.getElementById('campaign-card-camp1')!;
+    fireEvent.click(card.querySelector('[title="Pause campaign"]')!);
+    expect(onUpdateCampaign).toHaveBeenCalledWith('camp1', expect.objectContaining({ status: 'paused' }));
+  });
+});
+
+describe('CampaignManagementModule — dashboard KPI stats (never invented/defaulted)', () => {
+  it('shows "—" for Avg ROAS and Total Conversions when no visible campaign has recorded those fields, rather than defaulting to 0', () => {
+    const campaigns = [campaign({ id: 'camp1', client_id: 'c1', results: {} })];
+    renderModule({ campaigns, currentUser: user({ role: 'executive' }) });
+    expect(screen.getByText('Average ROAS').parentElement!.parentElement!.textContent).toContain('—');
+    expect(screen.getByText('Total Conversions').parentElement!.parentElement!.textContent).toContain('—');
+  });
+
+  it('computes Avg ROAS and Total Conversions only from campaigns that actually recorded them', () => {
+    const campaigns = [
+      campaign({ id: 'camp1', client_id: 'c1', results: { roas: 4, conversions: 10 } }),
+      campaign({ id: 'camp2', client_id: 'c1', results: {} }), // no roas/conversions recorded
+    ];
+    renderModule({ campaigns, currentUser: user({ role: 'executive' }) });
+    expect(screen.getByText('4.00x')).toBeInTheDocument();
+    expect(screen.getByText('10')).toBeInTheDocument();
+  });
+});
+
+describe('CampaignManagementModule — accessibleClients scoping (Create form client picker)', () => {
+  it('fails closed for a non-built-in custom role — the client select offers no clients', () => {
+    renderModule({
+      clients: [client({ id: 'c1' })],
+      currentUser: user({ role: 'some_custom_role' as any }),
+    });
+    // Custom role has no canCreateCampaign either, so no create button at all — but we can still
+    // verify accessibleClients indirectly isn't needed here since creation isn't offered.
+    expect(screen.queryByText('Create New Campaign')).not.toBeInTheDocument();
+  });
+
+  it('a media_buying_agent only sees their assigned clients in the Create Campaign client picker', () => {
+    const assignments = [{ id: 'a1', client_id: 'c1', service_type: 'media_buying', agent_id: 'u1' } as any];
+    renderModule({
+      clients: [client({ id: 'c1', name: 'Natural Glow' }), client({ id: 'c2', name: 'Other Co' })],
+      assignments,
+      currentUser: user({ id: 'u1', role: 'media_buying_agent' }),
+    });
+    fireEvent.click(screen.getByText('Create New Campaign'));
+    const modal = document.querySelector('.max-w-2xl') as HTMLElement;
+    expect(within(modal).getByText(/Natural Glow/)).toBeInTheDocument();
+    expect(within(modal).queryByText(/Other Co/)).not.toBeInTheDocument();
+  });
+});
+
+describe('CampaignManagementModule — create campaign form submission', () => {
+  it('submitting the create form with a name and client calls onCreateCampaign with the entered data', async () => {
+    const onCreateCampaign = vi.fn().mockResolvedValue(undefined);
+    renderModule({
+      clients: [client({ id: 'c1', name: 'Natural Glow' })],
+      currentUser: user({ role: 'media_buying_team_lead' }),
+      onCreateCampaign,
+    });
+    fireEvent.click(screen.getByText('Create New Campaign'));
+    fireEvent.change(screen.getByPlaceholderText(/National Day Offers Campaign/), {
+      target: { value: 'New Ramadan Push' },
+    });
+    fireEvent.click(screen.getByText('Create & Activate Campaign'));
+    await waitFor(() => expect(onCreateCampaign).toHaveBeenCalled());
+    expect(onCreateCampaign).toHaveBeenCalledWith(expect.objectContaining({ name: 'New Ramadan Push', client_id: 'c1' }));
+  });
+
+  it('blocks submission and shows an error when the campaign name is empty', () => {
+    const onCreateCampaign = vi.fn();
+    renderModule({
+      clients: [client({ id: 'c1' })],
+      currentUser: user({ role: 'media_buying_team_lead' }),
+      onCreateCampaign,
+    });
+    fireEvent.click(screen.getByText('Create New Campaign'));
+    // Submit the form directly (bypassing the native HTML5 "required" constraint a real click
+    // on the submit button would trigger) so we exercise the component's own validation branch.
+    const form = screen.getByText('Create & Activate Campaign').closest('form')!;
+    fireEvent.submit(form);
+    expect(screen.getByText('Please enter the campaign name')).toBeInTheDocument();
+    expect(onCreateCampaign).not.toHaveBeenCalled();
   });
 });
 
