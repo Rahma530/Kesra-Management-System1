@@ -4,6 +4,19 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MiniChat } from './MiniChat';
 import type { UserRecord, ChatDirectoryEntry, ChatMessageRecord, ChatConversationClearRecord } from '../types/database';
 
+// emoji-picker-react renders a heavy real widget (fetches its own emoji data/images) that isn't
+// meaningful to exercise in jsdom; mock it so we can just assert MiniChat shows/hides it and wires
+// its onEmojiClick callback into the input text.
+vi.mock('emoji-picker-react', () => ({
+  __esModule: true,
+  default: ({ onEmojiClick }: any) => (
+    <div data-testid="mock-emoji-picker">
+      <button onClick={() => onEmojiClick({ emoji: '😀' })}>😀</button>
+    </div>
+  ),
+  Theme: { LIGHT: 'light', DARK: 'dark' },
+}));
+
 // New test file: MiniChat.tsx (750 lines) — the next-largest untested file after
 // ClientRegistrationModal.tsx finished. Only used directly in App.tsx (not mocked or embedded
 // anywhere else needing its own mock), so this is a standalone test file like most others this
@@ -311,6 +324,52 @@ describe('MiniChat — attachments', () => {
     const previewRow = screen.getByText('photo.png').closest('div.flex.items-start') as HTMLElement;
     fireEvent.click(previewRow.querySelector('button')!);
     expect(screen.queryByText('photo.png')).not.toBeInTheDocument();
+  });
+});
+
+describe('MiniChat — presence indicator', () => {
+  it('shows "متصل الآن" for a colleague in onlineUserIds', () => {
+    render(<MiniChat {...baseProps({ onlineUserIds: ['u2'] })} />);
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    expect(screen.getByText('متصل الآن')).toBeInTheDocument();
+  });
+
+  it('shows a recent relative-time string for an offline but recently-seen colleague', () => {
+    const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
+    render(
+      <MiniChat
+        {...baseProps({
+          users: [directoryEntry({ last_seen_at: fiveMinAgo })],
+          onlineUserIds: [],
+        })}
+      />
+    );
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    expect(screen.getByText('نشط منذ 5 دقيقة')).toBeInTheDocument();
+  });
+
+  it('shows "غير متصل" for a colleague with no last_seen_at and not online', () => {
+    render(<MiniChat {...baseProps({ users: [directoryEntry({ last_seen_at: null })], onlineUserIds: [] })} />);
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    expect(screen.getByText('غير متصل')).toBeInTheDocument();
+  });
+});
+
+describe('MiniChat — emoji picker', () => {
+  it('opens the emoji picker on click and inserts the picked emoji into the input', () => {
+    render(<MiniChat {...baseProps()} />);
+    openChat();
+    fireEvent.click(screen.getByText('Omar Khaled'));
+    expect(screen.queryByTestId('mock-emoji-picker')).not.toBeInTheDocument();
+    const smileButton = Array.from(document.querySelectorAll('button')).find((b) => b.querySelector('svg.lucide-smile'))!;
+    fireEvent.click(smileButton);
+    expect(screen.getByTestId('mock-emoji-picker')).toBeInTheDocument();
+    fireEvent.click(screen.getByText('😀'));
+    const input = screen.getByPlaceholderText('اكتب رسالتك هنا... و @ للمنشن') as HTMLInputElement;
+    expect(input.value).toBe('😀');
   });
 });
 
