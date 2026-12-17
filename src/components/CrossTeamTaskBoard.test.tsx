@@ -228,6 +228,94 @@ describe('CrossTeamTaskBoard — free-text search', () => {
   });
 });
 
+describe('CrossTeamTaskBoard — detailed dropdown filters (Table view)', () => {
+  it('Priority filter narrows the Table view to the selected priority', () => {
+    const tasks = [
+      task({ id: 't1', title: 'Urgent task', priority: 'urgent' }),
+      task({ id: 't2', title: 'Low task', priority: 'low' }),
+    ];
+    renderBoard({ tasks, currentUser: user({ id: 'me' }), currentUserId: 'me' });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.change(screen.getByDisplayValue('All Priorities'), { target: { value: 'urgent' } });
+    expect(screen.getByText('Urgent task')).toBeInTheDocument();
+    expect(screen.queryByText('Low task')).not.toBeInTheDocument();
+  });
+
+  it('Status filter narrows the Table view to the selected status', () => {
+    const tasks = [
+      task({ id: 't1', title: 'Todo task', status: 'todo' }),
+      task({ id: 't2', title: 'Blocked task', status: 'blocked' }),
+    ];
+    renderBoard({ tasks, currentUser: user({ id: 'me' }), currentUserId: 'me' });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.change(screen.getByDisplayValue('All Statuses'), { target: { value: 'blocked' } });
+    expect(screen.queryByText('Todo task')).not.toBeInTheDocument();
+    expect(screen.getByText('Blocked task')).toBeInTheDocument();
+  });
+
+  it('Client filter narrows the Table view to the selected client', () => {
+    const clients = [client({ id: 'c1', name: 'Natural Glow' }), client({ id: 'c2', name: 'Desert Rose' })];
+    const tasks = [
+      task({ id: 't1', title: 'Glow task', client_id: 'c1' }),
+      task({ id: 't2', title: 'Rose task', client_id: 'c2' }),
+    ];
+    renderBoard({ tasks, clients, currentUser: user({ id: 'me' }), currentUserId: 'me' });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.change(screen.getByDisplayValue('All Clients'), { target: { value: 'c2' } });
+    expect(screen.queryByText('Glow task')).not.toBeInTheDocument();
+    expect(screen.getByText('Rose task')).toBeInTheDocument();
+  });
+});
+
+describe('CrossTeamTaskBoard — Task Details: moving status (handleMoveStatus)', () => {
+  it('moves a task to a new status via the "Update Status" quick-pick grid', () => {
+    const tasks = [task({ id: 't1', title: 'Write SEO audit', status: 'todo' })];
+    const onUpdateTaskStatus = vi.fn().mockResolvedValue(undefined);
+    renderBoard({ tasks, onUpdateTaskStatus, currentUser: user({ id: 'me' }), currentUserId: 'me' });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(screen.getByText('Write SEO audit'));
+    fireEvent.click(screen.getByRole('button', { name: 'In Progress' }));
+    expect(onUpdateTaskStatus).toHaveBeenCalledWith('t1', 'in_progress');
+  });
+
+  it('"Edit" in the quick-pick grid creates an Edit subtask instead of changing the task\'s own status', () => {
+    const tasks = [task({ id: 't1', title: 'Write SEO audit', status: 'todo' })];
+    const onUpdateTaskStatus = vi.fn().mockResolvedValue(undefined);
+    const onCreateEditSubtask = vi.fn().mockResolvedValue(undefined);
+    renderBoard({
+      tasks,
+      onUpdateTaskStatus,
+      onCreateEditSubtask,
+      currentUser: user({ id: 'me' }),
+      currentUserId: 'me',
+    });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(screen.getByText('Write SEO audit'));
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+    expect(onCreateEditSubtask).toHaveBeenCalledWith(expect.objectContaining({ id: 't1' }));
+    expect(onUpdateTaskStatus).not.toHaveBeenCalled();
+  });
+
+  it('a Completed task can only be closed by its creator, an assignee, or an admin role', () => {
+    const tasks = [task({ id: 't1', title: 'Finished task', status: 'completed', created_by: 'other' })];
+    renderBoard({ tasks, currentUser: user({ id: 'me', role: 'seo_agent' }), currentUserId: 'me' });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(screen.getByText('Finished task'));
+    // Not the creator, not an assignee, not an admin role — "Close Task" is not even rendered.
+    expect(screen.queryByText('Close Task')).not.toBeInTheDocument();
+  });
+
+  it('the task\'s own creator sees and can click "Close Task" once it is Completed', () => {
+    const tasks = [task({ id: 't1', title: 'My finished task', status: 'completed', created_by: 'me' })];
+    const onUpdateTaskStatus = vi.fn().mockResolvedValue(undefined);
+    renderBoard({ tasks, onUpdateTaskStatus, currentUser: user({ id: 'me', role: 'seo_agent' }), currentUserId: 'me' });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(screen.getByText('My finished task'));
+    fireEvent.click(screen.getByText('Close Task'));
+    expect(onUpdateTaskStatus).toHaveBeenCalledWith('t1', 'closed');
+  });
+});
+
 describe('CrossTeamTaskBoard — KPI counts reflect the active filters', () => {
   it('"All" quick-filter count matches the number of tasks visible under the current scope', () => {
     const tasks = [task({ id: 't1' }), task({ id: 't2' })];
