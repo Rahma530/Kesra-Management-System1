@@ -3,7 +3,7 @@ import type { ComponentProps } from 'react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
 import { ReportsHub } from './ReportsHub';
-import type { UserRecord, ClientRecord, DailyLogRecord, TaskRecord } from '../types/database';
+import type { UserRecord, ClientRecord, DailyLogRecord, TaskRecord, ClientComparisonRecord } from '../types/database';
 
 // New test file: ReportsHub.tsx (1334 lines) had no test at all. It embeds two other very large
 // files — ReportDraftWorkspace.tsx (1715 lines) and reporting/ComparisonDisplay.tsx (1154 lines,
@@ -314,5 +314,103 @@ describe('ReportsHub — Activity Log tab', () => {
     expect(screen.getByText('Daily activity details')).toBeInTheDocument();
     expect(screen.getByText('Explicitly linked tasks (1)')).toBeInTheDocument();
     expect(screen.getByText('Fix the footer', { selector: 'span' })).toBeInTheDocument();
+  });
+});
+
+// Final batch for this file: the Anomalies panel. Uses the real detectClientAnomalies
+// (reportingEngine.ts, already unit-tested on its own) over real client_comparisons rows — this
+// batch only verifies ReportsHub.tsx's OWN logic of picking which clients are flagged
+// (myClients ∩ anomaliesByClientId) and rendering their flags, not detectClientAnomalies' math
+// itself.
+function mb(roas: number) {
+  return { spend: 1000, roas, conversions: 10, cpa: 100 };
+}
+
+function comparisonRow(overrides: Partial<ClientComparisonRecord> = {}): ClientComparisonRecord {
+  return {
+    id: 'comp1',
+    client_id: 'c1',
+    row_kind: 'period_summary',
+    period_current: '2026-10',
+    period_previous: null,
+    metrics_current: {},
+    metrics_previous: {},
+    delta: {},
+    ai_recommendations_text: null,
+    ...overrides,
+  } as ClientComparisonRecord;
+}
+
+describe('ReportsHub — Anomalies panel', () => {
+  it('flags a client whose latest ROAS is well below its own 3-period baseline, and shows the drop percentage', () => {
+    const clients = [client({ id: 'c1', name: 'Natural Glow', am_agent_id: 'agent1' } as any)];
+    const clientComparisons: ClientComparisonRecord[] = [
+      comparisonRow({ id: 'comp1', period_current: '2026-08', metrics_current: { media_buying: mb(4) } }),
+      comparisonRow({ id: 'comp2', period_current: '2026-09', metrics_current: { media_buying: mb(4) } }),
+      comparisonRow({ id: 'comp3', period_current: '2026-10', metrics_current: { media_buying: mb(1) } }),
+    ];
+    renderHub({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients, clientComparisons });
+
+    expect(screen.getByText('Anomalies — 1 client below baseline')).toBeInTheDocument();
+    expect(screen.getByText('Natural Glow')).toBeInTheDocument();
+    expect(screen.getByText(/media buying — ROAS:/)).toBeInTheDocument();
+    expect(screen.getByText(/75% below baseline/)).toBeInTheDocument();
+  });
+
+  it('shows no anomalies panel at all when no client is flagged', () => {
+    const clients = [client({ id: 'c1', name: 'Natural Glow', am_agent_id: 'agent1' } as any)];
+    const clientComparisons: ClientComparisonRecord[] = [
+      comparisonRow({ id: 'comp1', period_current: '2026-09', metrics_current: { media_buying: mb(4) } }),
+      comparisonRow({ id: 'comp2', period_current: '2026-10', metrics_current: { media_buying: mb(4) } }),
+    ];
+    renderHub({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients, clientComparisons });
+    expect(screen.queryByText(/Anomalies —/)).not.toBeInTheDocument();
+  });
+
+  it('never flags a client with fewer than 2 historical comparisons (nothing to baseline against yet)', () => {
+    const clients = [client({ id: 'c1', name: 'Natural Glow', am_agent_id: 'agent1' } as any)];
+    const clientComparisons: ClientComparisonRecord[] = [
+      comparisonRow({ id: 'comp1', period_current: '2026-10', metrics_current: { media_buying: mb(1) } }),
+    ];
+    renderHub({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients, clientComparisons });
+    expect(screen.queryByText(/Anomalies —/)).not.toBeInTheDocument();
+  });
+
+  it('never flags a client outside this viewer\'s own client scope, even if their data would otherwise trip the threshold', () => {
+    const clients = [
+      client({ id: 'c1', name: 'Natural Glow', am_agent_id: 'agent1' } as any),
+      client({ id: 'c2', name: 'Someone Else\'s Client', am_agent_id: 'other-agent' } as any),
+    ];
+    const clientComparisons: ClientComparisonRecord[] = [
+      comparisonRow({ id: 'comp1', client_id: 'c2', period_current: '2026-08', metrics_current: { media_buying: mb(4) } }),
+      comparisonRow({ id: 'comp2', client_id: 'c2', period_current: '2026-09', metrics_current: { media_buying: mb(4) } }),
+      comparisonRow({ id: 'comp3', client_id: 'c2', period_current: '2026-10', metrics_current: { media_buying: mb(1) } }),
+    ];
+    renderHub({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients, clientComparisons });
+    expect(screen.queryByText(/Anomalies —/)).not.toBeInTheDocument();
+  });
+
+  it('pluralizes the header correctly for 2+ flagged clients', () => {
+    const clients = [
+      client({ id: 'c1', name: 'Natural Glow', am_agent_id: 'agent1' } as any),
+      client({ id: 'c2', name: 'Desert Rose', am_agent_id: 'agent1' } as any),
+    ];
+    const dropSeries = (clientId: string): ClientComparisonRecord[] => [
+      comparisonRow({ id: `${clientId}-1`, client_id: clientId, period_current: '2026-08', metrics_current: { media_buying: mb(4) } }),
+      comparisonRow({ id: `${clientId}-2`, client_id: clientId, period_current: '2026-09', metrics_current: { media_buying: mb(4) } }),
+      comparisonRow({ id: `${clientId}-3`, client_id: clientId, period_current: '2026-10', metrics_current: { media_buying: mb(1) } }),
+    ];
+    renderHub({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients, clientComparisons: [...dropSeries('c1'), ...dropSeries('c2')] });
+    expect(screen.getByText('Anomalies — 2 clients below baseline')).toBeInTheDocument();
+  });
+
+  it('marks a baseline built from fewer than 3 prior periods as "low confidence"', () => {
+    const clients = [client({ id: 'c1', name: 'Natural Glow', am_agent_id: 'agent1' } as any)];
+    const clientComparisons: ClientComparisonRecord[] = [
+      comparisonRow({ id: 'comp1', period_current: '2026-09', metrics_current: { media_buying: mb(4) } }),
+      comparisonRow({ id: 'comp2', period_current: '2026-10', metrics_current: { media_buying: mb(1) } }),
+    ];
+    renderHub({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients, clientComparisons });
+    expect(screen.getByText(/\(low confidence\)/)).toBeInTheDocument();
   });
 });
