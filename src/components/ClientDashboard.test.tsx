@@ -179,3 +179,64 @@ describe('ClientDashboard — Overview tab (own inline content, not delegated to
     expect(screen.queryByText('Monthly Investment')).not.toBeInTheDocument();
   });
 });
+
+describe('ClientDashboard — Assigned Team tab', () => {
+  function openTeamTab(overrides: Partial<ComponentProps<typeof ClientDashboard>> = {}) {
+    renderDashboard({ initialTab: 'team', ...overrides });
+  }
+
+  it('an am_agent (not executive/head_of_technical) sees the AM/Team Lead read-only, with no "Update" controls', () => {
+    const users = [user({ id: 'amlead1', name: 'Laila Hassan', role: 'am_team_lead' })];
+    openTeamTab({
+      users,
+      client: client({ am_agent_id: 'me', am_team_lead_id: 'amlead1' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+    });
+    expect(screen.getByText('Laila Hassan')).toBeInTheDocument();
+    expect(screen.queryByText('Update Lead')).not.toBeInTheDocument();
+    expect(screen.queryByText('Update AM')).not.toBeInTheDocument();
+  });
+
+  it('an executive sees editable AM/Team Lead selects with "Update" buttons', () => {
+    const users = [user({ id: 'amlead1', name: 'Laila Hassan', role: 'am_team_lead' })];
+    openTeamTab({
+      users,
+      currentUser: user({ role: 'executive' }),
+      onAssignAMTeamLead: vi.fn().mockResolvedValue(undefined),
+      onAssignAMAgent: vi.fn().mockResolvedValue(undefined),
+    });
+    expect(screen.getByText('Update Lead')).toBeInTheDocument();
+    expect(screen.getByText('Update AM')).toBeInTheDocument();
+  });
+
+  it('a service specialist card (e.g. SEO Specialist) only renders when the client is actually subscribed to that service', () => {
+    openTeamTab({ client: client({ services: ['media_buying'] }), currentUser: user({ role: 'executive' }) });
+    expect(screen.queryByText('SEO Specialist')).not.toBeInTheDocument();
+    expect(screen.getByText('Media Buying Specialist')).toBeInTheDocument();
+  });
+
+  it('Graphic Designer card always renders, since every client gets graphic_design as a baseline service', () => {
+    openTeamTab({ client: client({ services: ['seo'] }), currentUser: user({ role: 'executive' }) });
+    expect(screen.getByText('Graphic Designer')).toBeInTheDocument();
+  });
+
+  it('an am_agent not assigned to this client cannot manage the Graphic Designer assignment (no specialist select offered)', () => {
+    openTeamTab({
+      client: client({ services: ['seo'], am_agent_id: 'other-agent' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+      onAssignServiceAgent: vi.fn().mockResolvedValue(undefined),
+    });
+    expect(screen.queryByText('Select a specialist...')).not.toBeInTheDocument();
+  });
+
+  it("an am_agent assigned to this client CAN manage its own client's Graphic Designer assignment", () => {
+    const users = [user({ id: 'designer1', name: 'Omar Said', role: 'graphic_designer' })];
+    openTeamTab({
+      users,
+      client: client({ services: ['seo'], am_agent_id: 'me' }),
+      currentUser: user({ id: 'me', role: 'am_agent' }),
+      onAssignServiceAgent: vi.fn().mockResolvedValue(undefined),
+    });
+    expect(screen.getByText('Select a specialist...')).toBeInTheDocument();
+  });
+});
