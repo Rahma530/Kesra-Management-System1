@@ -1724,6 +1724,80 @@ export async function fetchTasksInDateRange<T>(
   }, orderColumns);
 }
 
+// Fixes the Task Board's search blind spot (2026-12-18, owner-flagged while auditing the board for
+// pagination): CrossTeamTaskBoard's search box only ever filters `tasks` already loaded in the
+// browser (the 14-day window from fetchTasksWindowed + whatever ensureTasksInDateRange has
+// backfilled) — a real match outside that window silently returns nothing, no error, nothing to
+// suggest the task exists. This does NOT replace that client-side filter (still the one that
+// decides what's shown); it only makes sure a genuine match is loaded into `tasks` state FIRST, by
+// searching title/description/client-name/assignee-name directly against the database, unbounded
+// by any date window — same three fields the client-side filter already matches on, just run as a
+// real query instead of assumed to already be in memory.
+//
+// RLS-scoped throughout (uses the caller's own `client`, same as every other fetch here) — a
+// search can only ever surface tasks the caller could already see.
+//
+// Deliberately capped and gated by the caller (see CrossTeamTaskBoard's debounced, 2-char-minimum
+// call site) rather than here, since this does 1-3 extra round trips per call (clients/users
+// name lookups) and must never fire on every keystroke against an unbounded query — treat this as
+// "expensive, call sparingly," not a type-ahead primitive.
+export async function searchTasksAcrossAllTime<T extends { id: string; client_id: string | null }>(
+  client: SupabaseClient,
+  query: string,
+  select: string = '*'
+): Promise<{ data: T[] | null; error: { message?: string } | null }> {
+  const likeQuery = `%${query.replace(/[%_]/g, (m) => `\\${m}`)}%`;
+  const byId = new Map<string, T>();
+  let firstError: { message?: string } | null = null;
+
+  const collect = (rows: T[] | null, error: { message?: string } | null) => {
+    if (error && !firstError) firstError = error;
+    for (const row of rows || []) byId.set(row.id, row);
+  };
+
+  // 1) Direct title/description match.
+  const titleDescRes = await client
+    .from('tasks')
+    .select(select)
+    .or(`title.ilike.${likeQuery},description.ilike.${likeQuery}`)
+    .limit(200);
+  collect((titleDescRes.data as unknown as T[] | null) || null, titleDescRes.error);
+
+  // 2) Client-name match -> matching client ids -> their tasks.
+  const clientsRes = await client.from('clients').select('id').ilike('name', likeQuery).limit(50);
+  if (clientsRes.error) {
+    if (!firstError) firstError = clientsRes.error;
+  } else {
+    const clientIds = (clientsRes.data || []).map((c) => (c as { id: string }).id);
+    if (clientIds.length > 0) {
+      const byClientRes = await client.from('tasks').select(select).in('client_id', clientIds).limit(200);
+      collect((byClientRes.data as unknown as T[] | null) || null, byClientRes.error);
+    }
+  }
+
+  // 3) Assignee-name match -> matching user ids -> their assigned task ids -> those tasks.
+  const usersRes = await client.from('users').select('id').ilike('name', likeQuery).limit(50);
+  if (usersRes.error) {
+    if (!firstError) firstError = usersRes.error;
+  } else {
+    const userIds = (usersRes.data || []).map((u) => (u as { id: string }).id);
+    if (userIds.length > 0) {
+      const assigneesRes = await client.from('task_assignees').select('task_id').in('user_id', userIds).limit(500);
+      if (assigneesRes.error) {
+        if (!firstError) firstError = assigneesRes.error;
+      } else {
+        const taskIds = Array.from(new Set((assigneesRes.data || []).map((a) => (a as { task_id: string }).task_id)));
+        if (taskIds.length > 0) {
+          const byAssigneeRes = await client.from('tasks').select(select).in('id', taskIds).limit(200);
+          collect((byAssigneeRes.data as unknown as T[] | null) || null, byAssigneeRes.error);
+        }
+      }
+    }
+  }
+
+  return { data: Array.from(byId.values()), error: byId.size > 0 ? null : firstError };
+}
+
 // Dev-only: expose supabase globally for browser verification and direct security testing
 if (viteEnv.DEV && typeof window !== 'undefined') {
   (window as any).supabase = supabase;

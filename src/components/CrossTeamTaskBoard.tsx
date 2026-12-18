@@ -261,6 +261,15 @@ interface CrossTeamTaskBoardProps {
   // (just can't widen the window) if a caller doesn't pass it.
   onLoadTasksInRange?: (fromIso: string, toIso: string) => Promise<void>;
   tasksDefaultWindowDays?: number;
+  // Fixes the search box's blind spot (2026-12-18): the search below only ever filters `tasks`
+  // already loaded (the window above, or whatever onLoadTasksInRange has backfilled) — a real
+  // match outside that window used to silently show nothing. When present, a debounced effect
+  // below calls this with the raw search text once it's at least 2 characters, merging any
+  // matching tasks (title/description/client name/assignee name — see
+  // searchTasksAcrossAllTime's own comment in lib/supabase.ts) into App.tsx's `tasks` state so the
+  // existing client-side filter below finds them too. Optional so this component still renders
+  // (just keeps the pre-existing blind spot) if a caller doesn't pass it.
+  onSearchAllTasks?: (query: string) => Promise<void>;
 }
 
 // Which brief(s) an assignee's role points to, per the owner's explicit decision (2026-11-07,
@@ -572,6 +581,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
   briefFieldSchemas,
   onLoadTasksInRange,
   tasksDefaultWindowDays,
+  onSearchAllTasks,
 }) => {
   // View mode: Kanban board vs Table view
   const [viewMode, setViewMode] = useState<TaskViewMode>('kanban');
@@ -634,6 +644,19 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
   const [selectedPriority, setSelectedPriority] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  // Fixes the search blind spot (2026-12-18): debounced (400ms of no typing) and gated to 2+
+  // characters, so this never fires on every keystroke or on a query too short to usefully narrow
+  // an unbounded search. Merges any out-of-window matches into App.tsx's `tasks` state (see
+  // onSearchAllTasks's own comment above) — the filteredTasks logic below is untouched and simply
+  // sees more data once this resolves.
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!onSearchAllTasks || trimmed.length < 2) return;
+    const timeoutId = setTimeout(() => {
+      void onSearchAllTasks(trimmed);
+    }, 400);
+    return () => clearTimeout(timeoutId);
+  }, [searchQuery, onSearchAllTasks]);
   // Employee-name filter: a discrete "view exactly what one person is working on" picker,
   // separate from the free-text search box above. Its option list depends on the Team filter
   // (see employeeFilterOptions below) — a real department selected there fetches that
