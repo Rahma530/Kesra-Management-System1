@@ -7,6 +7,8 @@ import type {
   CampaignRecord,
   TaskRecord,
   AssignmentRecord,
+  TaskStatus,
+  TaskPriority,
 } from '../types/database';
 import {
   INITIAL_USERS,
@@ -1796,6 +1798,149 @@ export async function searchTasksAcrossAllTime<T extends { id: string; client_id
   }
 
   return { data: Array.from(byId.values()), error: byId.size > 0 ? null : firstError };
+}
+
+// --- Task Board pagination, step 1 of several (2026-12-18, owner-requested after the search-blind-
+// spot fix above): a real server-side query builder for CrossTeamTaskBoard's filters, so a future
+// paginated Table view can ask the database for one page of matching tasks instead of filtering an
+// already-fully-loaded array in the browser (today's `filteredTasks` in CrossTeamTaskBoard.tsx).
+//
+// This function is NOT wired into the UI yet — that is the next step, once this is reviewed. It
+// exists on its own first so it can be tested independently of any rendering change, same reasoning
+// as searchTasksAcrossAllTime above.
+//
+// Deliberately narrower than CrossTeamTaskBoard's full filter set for this first pass — covers every
+// filter that maps cleanly onto columns or a simple join, and leaves out the ones that need more
+// design work so this doesn't quietly ship wrong results:
+//   - COVERED: status, client, priority, team (literal tasks.team column only), assignee (ANY of
+//     selected, via task_assignees), platform (ANY of selected, via task_platform_links), due/
+//     completed date range (same OR semantics as the client-side filter), quickFilter's 'unassigned'
+//     and 'my_tasks' (created_by OR assignee match), and 'overdue' (mirrors
+//     isTaskOverdueForAssignee in employeeWork.ts exactly: workload-open status, revision_count = 0
+//     or null, due_date < today).
+//   - NOT YET COVERED (falls back to "no filter" if passed — caller must not rely on these yet):
+//     the 'Creative' synthetic team value (assignee-role-scoped, not a tasks.team value), the
+//     "team OR any assignee's team" half of the plain team filter (only the literal tasks.team
+//     column is matched here), quickFilter 'due_soon', the free-text search filter (already solved
+//     separately by searchTasksAcrossAllTime), and the userVisibleTasks "my_team" visibility-scope
+//     layer that CrossTeamTaskBoard applies before its own filters even run (RLS already restricts
+//     to what the caller may see at all; this pre-filter is a stricter, board-specific narrowing on
+//     top of that and still needs its own design before being pushed server-side).
+//   - Ordering: paginated by `id` ascending (keyset, same applyKeysetCursor technique as
+//     fetchPaginatedRows above) for this first version — simple and stable, but NOT the due-
+//     date/priority ordering the real Table view will want. Sortable-column pagination is follow-up
+//     work once this is wired into a view.
+export interface TaskBoardFilterParams {
+  status?: TaskStatus | 'all';
+  clientId?: string | 'all';
+  priority?: TaskPriority | 'all';
+  /** Literal tasks.team match only — see "NOT YET COVERED" above for 'Creative' and assignee-team matching. */
+  team?: string | 'all';
+  /** Matches ANY of the given assignees (empty/omitted = no filter). */
+  assigneeIds?: string[];
+  /** Matches ANY of the given platforms (empty/omitted = no filter). */
+  platformIds?: string[];
+  /** Same semantics as CrossTeamTaskBoard's resolvedDateRangeFilter: due_date in range OR completed_at's local date in range. */
+  dateRange?: { start: string; end: string } | null;
+  quickFilter?: 'all' | 'unassigned' | 'my_tasks' | 'overdue';
+  /** Required when quickFilter is 'my_tasks'. */
+  currentUserId?: string;
+  /** Required when quickFilter is 'overdue' — the caller's local "today" (YYYY-MM-DD), same as todayStr in CrossTeamTaskBoard.tsx. */
+  todayStr?: string;
+}
+
+const TASK_BOARD_WORKLOAD_OPEN_STATUSES: TaskStatus[] = ['todo', 'in_progress', 'blocked', 'edit'];
+
+export async function fetchTasksFilteredPage<T extends { id: string }>(
+  client: SupabaseClient,
+  filters: TaskBoardFilterParams,
+  cursor: string | null,
+  pageSize: number = 50,
+  select: string = '*'
+): Promise<{ data: T[] | null; error: { message?: string } | null }> {
+  // Assignee/platform "matches ANY" filters need a join Supabase's query builder can't express
+  // directly on `tasks` — resolve the candidate task ids first (same approach as
+  // searchTasksAcrossAllTime's assignee-name branch above), then intersect with everything else via
+  // `.in('id', ...)`.
+  let assigneeTaskIds: string[] | null = null;
+  if (filters.assigneeIds && filters.assigneeIds.length > 0) {
+    const res = await client.from('task_assignees').select('task_id').in('user_id', filters.assigneeIds).limit(2000);
+    if (res.error) return { data: null, error: res.error };
+    assigneeTaskIds = Array.from(new Set((res.data || []).map((r) => (r as { task_id: string }).task_id)));
+    if (assigneeTaskIds.length === 0) return { data: [], error: null };
+  }
+
+  let platformTaskIds: string[] | null = null;
+  if (filters.platformIds && filters.platformIds.length > 0) {
+    const res = await client
+      .from('task_platform_links')
+      .select('task_id')
+      .in('platform_id', filters.platformIds)
+      .limit(2000);
+    if (res.error) return { data: null, error: res.error };
+    platformTaskIds = Array.from(new Set((res.data || []).map((r) => (r as { task_id: string }).task_id)));
+    if (platformTaskIds.length === 0) return { data: [], error: null };
+  }
+
+  // "Unassigned" is an anti-join (id NOT IN any task_assignees row) rather than an ANY-match, so it's
+  // built as its own exclusion list instead of reusing assigneeTaskIds above. Supabase/PostgREST
+  // support a real `not(...).in(...)` filter (unlike a plain `.in()`, which can only express
+  // "is one of these"), so this is a correct exclusion, not an approximation — but it does mean
+  // fetching every currently-assigned task_id up front; fine at current table volume, revisit if
+  // this becomes the slow part once wired in and measured.
+  let excludeAssignedIds: string[] | null = null;
+  if (filters.quickFilter === 'unassigned') {
+    const res = await client.from('task_assignees').select('task_id').limit(10000);
+    if (res.error) return { data: null, error: res.error };
+    excludeAssignedIds = Array.from(new Set((res.data || []).map((r) => (r as { task_id: string }).task_id)));
+  }
+
+  let query = client.from('tasks').select(select);
+
+  if (filters.status && filters.status !== 'all') query = query.eq('status', filters.status);
+  if (filters.clientId && filters.clientId !== 'all') query = query.eq('client_id', filters.clientId);
+  if (filters.priority && filters.priority !== 'all') query = query.eq('priority', filters.priority);
+  if (filters.team && filters.team !== 'all' && filters.team !== 'Creative') query = query.eq('team', filters.team);
+
+  if (filters.dateRange) {
+    // Mirrors CrossTeamTaskBoard's dueMatch/completedMatch OR exactly, but server-side completed_at
+    // comparison is by UTC date (comparing a timestamptz column's ::date) rather than the browser's
+    // local calendar day — can disagree with the client-side filter near a day boundary. Acceptable
+    // for this first pass; flagged rather than silently assumed identical.
+    const { start, end } = filters.dateRange;
+    query = query.or(
+      `and(due_date.gte.${start},due_date.lte.${end}),and(completed_at.gte.${start}T00:00:00,completed_at.lte.${end}T23:59:59.999)`
+    );
+  }
+
+  if (filters.quickFilter === 'my_tasks' && filters.currentUserId) {
+    const ids = assigneeTaskIds
+      ? assigneeTaskIds
+      : (
+          await client.from('task_assignees').select('task_id').eq('user_id', filters.currentUserId).limit(2000)
+        ).data?.map((r) => (r as { task_id: string }).task_id) || [];
+    query = query.or(`created_by.eq.${filters.currentUserId},id.in.(${['__none__', ...ids].join(',')})`);
+  }
+
+  if (filters.quickFilter === 'overdue' && filters.todayStr) {
+    query = query
+      .in('status', TASK_BOARD_WORKLOAD_OPEN_STATUSES)
+      .or('revision_count.is.null,revision_count.eq.0')
+      .lt('due_date', filters.todayStr)
+      .not('due_date', 'is', null);
+  }
+
+  if (assigneeTaskIds) query = query.in('id', assigneeTaskIds);
+  if (platformTaskIds) query = query.in('id', platformTaskIds);
+  if (excludeAssignedIds && excludeAssignedIds.length > 0) {
+    query = query.not('id', 'in', `(${excludeAssignedIds.join(',')})`);
+  }
+
+  if (cursor) query = query.gt('id', cursor);
+  query = query.order('id', { ascending: true }).limit(pageSize);
+
+  const { data, error } = await query;
+  return { data: (data as unknown as T[] | null) || null, error };
 }
 
 // Dev-only: expose supabase globally for browser verification and direct security testing
