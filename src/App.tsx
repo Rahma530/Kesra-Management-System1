@@ -45,6 +45,7 @@ import {
   fetchRowsInRange,
   fetchTasksWindowed,
   fetchTasksInDateRange,
+  searchTasksAcrossAllTime,
 } from './lib/supabase';
 import { canRegisterClient, canUseEmployeeTestingMode, canImpersonateEmployees, isActiveEmployee, canAccessClientOnboarding } from './lib/permissions';
 import { isInhouseClient, isInhouseTask } from './lib/clientStatus';
@@ -2488,6 +2489,29 @@ export default function App() {
     if (!closedTasksWindowStartRef.current || fromIso < closedTasksWindowStartRef.current) {
       closedTasksWindowStartRef.current = fromIso;
     }
+  }, []);
+
+  // Fixes the Task Board search blind spot (2026-12-18): a search match outside the loaded window
+  // (14 days, or whatever ensureTasksInDateRange above has backfilled) used to silently show
+  // nothing, since the board's search box only ever filters `tasks` already in state. Same
+  // merge-by-id pattern as ensureTasksInDateRange — never replaces `tasks`, only adds matches the
+  // board couldn't otherwise see. See searchTasksAcrossAllTime's own comment in lib/supabase.ts for
+  // why the caller (CrossTeamTaskBoard) must debounce and gate this by a minimum query length
+  // rather than calling it on every keystroke.
+  const searchAllTasks = useCallback(async (query: string): Promise<void> => {
+    if (!isSupabaseConfigured() || !query.trim()) return;
+    const { data, error } = await searchTasksAcrossAllTime<TaskRecord>(supabaseRaw, query.trim());
+    if (error) {
+      console.error('Failed to search tasks across all time:', error);
+      return;
+    }
+    const fetched = data || [];
+    if (fetched.length === 0) return;
+    setTasks((current) => {
+      const byId = new Map(current.map((t) => [t.id, t]));
+      for (const task of fetched) byId.set(task.id, task);
+      return Array.from(byId.values());
+    });
   }, []);
 
   // Second on-demand backfill for CLOSED tasks, scoped by ASSIGNEE instead of date: a few views
@@ -11597,6 +11621,7 @@ export default function App() {
                   briefs={briefs}
                   briefFieldSchemas={briefFieldSchemas}
                   onLoadTasksInRange={ensureTasksInDateRange}
+                  onSearchAllTasks={searchAllTasks}
                   tasksDefaultWindowDays={OPEN_TASKS_DEFAULT_WINDOW_DAYS}
                 />
               </div>
@@ -11681,6 +11706,7 @@ export default function App() {
                     briefs={briefs}
                     briefFieldSchemas={briefFieldSchemas}
                     onLoadTasksInRange={ensureTasksInDateRange}
+                    onSearchAllTasks={searchAllTasks}
                     tasksDefaultWindowDays={OPEN_TASKS_DEFAULT_WINDOW_DAYS}
                   />
                 ) : (
