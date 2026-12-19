@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { MentorshipTrackerModule } from './MentorshipTrackerModule';
 import type { UserRecord } from '../types/database';
 
@@ -22,15 +22,13 @@ function mockRpc(result: { data?: any; error?: any }) {
   (supabaseRaw.rpc as any).mockResolvedValue({ data: result.data ?? null, error: result.error ?? null });
 }
 
-function mockFromSelectChain(result: { data?: any; error?: any }) {
-  // supabaseRaw.from('media_buying_insights').select(...).in(...).eq(...) — a thenable chain;
-  // simplest is to have each link return an object whose final method resolves the promise.
-  const chain = {
-    select: () => chain,
-    in: () => chain,
-    eq: () => Promise.resolve({ data: result.data ?? null, error: result.error ?? null }),
-  };
-  (supabaseRaw.from as any).mockReturnValue(chain);
+function mockEmptyInsightsTable() {
+  // The overview uses in().eq(), while the monthly form uses eq().eq().
+  const query = Object.assign(Promise.resolve({ data: [], error: null }), {
+    in: () => query,
+    eq: () => query,
+  });
+  return { select: () => query };
 }
 
 function user(overrides: Partial<UserRecord> = {}): UserRecord {
@@ -70,7 +68,7 @@ function snapshotRow(overrides: Partial<Record<string, any>> = {}) {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mockFromSelectChain({ data: [] });
+  (supabaseRaw.from as any).mockReturnValue(mockEmptyInsightsTable());
 });
 
 describe('MentorshipTrackerModule — snapshot loading and overview rendering', () => {
@@ -210,7 +208,7 @@ describe('MentorshipTrackerModule — Log Monthly Data form', () => {
     fireEvent.click(screen.getByText('Log Monthly Data'));
     const search = screen.getByPlaceholderText('Search client…');
     fireEvent.focus(search);
-    fireEvent.mouseDown(screen.getByText('Natural Glow'));
+    await act(async () => { fireEvent.mouseDown(screen.getByText('Natural Glow')); });
     fireEvent.click(screen.getByText('Save'));
     expect(screen.getByText('Check at least one platform.')).toBeInTheDocument();
   });
@@ -220,7 +218,7 @@ describe('MentorshipTrackerModule — Log Monthly Data form', () => {
     const upsert = vi.fn().mockResolvedValue({ error: null });
     (supabaseRaw.from as any).mockImplementation((table: string) => {
       if (table === 'media_buying_insights') {
-        return { select: () => ({ eq: () => ({ eq: () => Promise.resolve({ data: [], error: null }) }) }), upsert };
+        return { ...mockEmptyInsightsTable(), upsert };
       }
       return { select: () => ({ in: () => ({ eq: () => Promise.resolve({ data: [], error: null }) }) }) };
     });
@@ -228,7 +226,7 @@ describe('MentorshipTrackerModule — Log Monthly Data form', () => {
     await waitFor(() => expect(screen.getByText('Natural Glow')).toBeInTheDocument());
     fireEvent.click(screen.getByText('Log Monthly Data'));
     fireEvent.focus(screen.getByPlaceholderText('Search client…'));
-    fireEvent.mouseDown(screen.getByText('Natural Glow'));
+    await act(async () => { fireEvent.mouseDown(screen.getByText('Natural Glow')); });
     fireEvent.click(screen.getByText('tiktok'));
     fireEvent.click(screen.getByText('Save'));
     await waitFor(() =>
