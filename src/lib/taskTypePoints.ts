@@ -101,14 +101,14 @@ export function isTaskTypeRequiredForTeam(
   });
 }
 
-// 2026-12-19 bug fix (owner-reported): CrossTeamTaskBoard's Task Type dropdown used to compute
-// "is it required" from isTaskTypeRequiredForTeam above (whether ANYONE currently staffed on the
-// team has a task_types row — matches the DB trigger exactly, tasks_task_type_required_guard in
-// 20270217000000_task_type_required_dynamic.sql), but computed "which options to show" from a
-// DIFFERENT, narrower check (only the specific assignee(s) actually selected on this task). The
-// two could disagree: required = true (some OTHER role on the team has types) while the selected
-// assignee's own role has none — leaving a required dropdown with no real option to pick at all,
-// completely blocking task creation/editing.
+// 2026-12-19 bug fix, round 1 (owner-reported): CrossTeamTaskBoard's Task Type dropdown used to
+// compute "is it required" from isTaskTypeRequiredForTeam above (whether ANYONE currently staffed
+// on the team has a task_types row — matches the DB trigger exactly,
+// tasks_task_type_required_guard in 20270217000000_task_type_required_dynamic.sql), but computed
+// "which options to show" from a DIFFERENT, narrower check (only the specific assignee(s) actually
+// selected on this task). The two could disagree: required = true (some OTHER role on the team has
+// types) while the selected assignee's own role has none — leaving a required dropdown with no
+// real option to pick at all, completely blocking task creation/editing.
 //
 // The fix is deliberately NOT "make it optional when the selected assignee's role has no type" —
 // that would desync the frontend from the DB trigger, which has no visibility into which specific
@@ -120,25 +120,41 @@ export function isTaskTypeRequiredForTeam(
 // that safely needs its own follow-up (moving the check to where an assignee's role actually is
 // known, e.g. the set_task_assignees RPC) — flagged separately, not done here.
 //
-// Instead: whenever `isTaskTypeRequiredForTeam` says required, this guarantees at least one
-// pickable option exists by ALSO including every role-scoped task_types row for any role currently
-// staffed on the team (not just the specific assignee(s) chosen on this task) — the exact same set
-// the "required" check itself already considers, so the two can never disagree again. Combine the
-// result with whatever the caller's own narrower (assignee-specific) filter already found, so
-// nothing already showing is ever removed — this only ever adds options, never hides one.
-export function getTeamStaffedRoleTaskTypes<T extends Pick<TaskTypeRecord, 'id' | 'is_active' | 'scope_type' | 'scope_value'>>(
-  team: string | null | undefined,
-  taskTypes: T[],
-  allUsers: { team?: string | null; role: string }[]
-): T[] {
-  if (!team) return [];
-  const rolesOnTeam = new Set(allUsers.filter((u) => u.team === team).map((u) => u.role));
-  if (rolesOnTeam.size === 0) return [];
-  return taskTypes.filter((t) => {
-    if (!t.is_active || t.scope_type !== 'role') return false;
-    for (const role of rolesOnTeam) {
-      if (taskTypeScopeMatchesRole(t.scope_value, role)) return true;
-    }
-    return false;
-  });
+// Round 1 of this fix unioned in every role-scoped task_types row for ANY role staffed on the
+// team, not just the selected assignee — this does guarantee a pickable option exists whenever
+// required is true, but the owner caught a real problem with it: it surfaces another role's real,
+// unrelated options (e.g. a Graphic Designer's "Logo"/"Banners" types appearing on a task for a
+// Video Editor) — useless noise, not a fix. Removed; see buildGenericOtherTaskType below for round
+// 2's actual fix.
+//
+// Round 2 (this one): when nothing genuinely matches this task's own assignee(s)/team, fall back to
+// ONE generic "Other" option instead of any other role's real types — using the exact same
+// free-text mechanism every real is_other task_types row already has (the frontend already renders
+// a text box whenever the selected option's is_other flag is set — see the Task Type field's own
+// comment in CrossTeamTaskBoard.tsx). This lets the person creating/editing the task describe a
+// suitable type in their own words, instead of being shown someone else's irrelevant options or
+// blocked outright.
+export const GENERIC_OTHER_TASK_TYPE_ID = '__generic_other__';
+
+// A synthetic TaskTypeRecord, never written to task_types and never returned by any Supabase
+// query — purely a client-side fallback value for newTaskTypeOptions/editTaskTypeOptions in
+// CrossTeamTaskBoard.tsx (see their own comments, and the round-1/round-2 history above) to use
+// when Task Type is required but no real row matches. Submitting it works exactly like submitting
+// a real type id: tasks.task_type has no foreign key constraint (confirmed in
+// 20261031900000_task_types.sql, which only ever added task_type/task_type_other as plain nullable
+// text columns), so writing this sentinel id is schema-legal. It resolves like any other
+// unknown/retired id everywhere else in the codebase that looks one up (0 points via
+// getTaskTypePoints, no scope metadata) — the actual description the person typed lives in
+// task_type_other, the same column every other is_other selection already uses.
+export function buildGenericOtherTaskType(): TaskTypeRecord {
+  return {
+    id: GENERIC_OTHER_TASK_TYPE_ID,
+    scope_type: 'role',
+    scope_value: '',
+    label: 'Other',
+    is_other: true,
+    sort_order: 999,
+    is_active: true,
+    points: 0,
+  };
 }

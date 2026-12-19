@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   buildTaskTypePointsMap,
   getTaskTypePoints,
-  getTeamStaffedRoleTaskTypes,
+  buildGenericOtherTaskType,
+  GENERIC_OTHER_TASK_TYPE_ID,
   isTaskTypeRequiredForTeam,
   taskTypeScopeMatchesRole,
 } from './taskTypePoints';
@@ -116,70 +117,30 @@ describe('isTaskTypeRequiredForTeam', () => {
   });
 });
 
-describe('getTeamStaffedRoleTaskTypes', () => {
-  // 2026-12-19 bug fix: this is the helper that keeps CrossTeamTaskBoard's Task Type dropdown from
-  // ever being "required" with zero pickable options — see its own comment in taskTypePoints.ts for
-  // the full story. These tests mirror isTaskTypeRequiredForTeam's own fixtures above on purpose:
-  // whenever that function says required=true because of a role-scoped type, this one must return
-  // that exact type as a pickable option for the same team.
+describe('buildGenericOtherTaskType', () => {
+  // 2026-12-19 bug fix, round 2: this is the fallback CrossTeamTaskBoard's Task Type dropdown uses
+  // (in newTaskTypeOptions/editTaskTypeOptions) whenever Task Type is required for the task's team
+  // but nothing real matches the task's own assignee(s)/team — see its own comment in
+  // taskTypePoints.ts for the full story, including round 1's rejected approach (surfacing another
+  // role's real types, which the owner reported as useless noise on an unrelated role's task).
 
-  it('returns the role-scoped type for every case isTaskTypeRequiredForTeam considers required', () => {
-    const taskTypes = [{ id: 't1', is_active: true, scope_type: 'role' as const, scope_value: 'graphic_designer' }];
-    const allUsers = [{ team: 'Creative & Design', role: 'ui_ux_designer' }];
-
-    expect(isTaskTypeRequiredForTeam('Creative & Design', taskTypes, allUsers)).toBe(true);
-    const result = getTeamStaffedRoleTaskTypes('Creative & Design', taskTypes, allUsers);
-    expect(result.map((t) => t.id)).toEqual(['t1']);
+  it('is flagged is_other, so the frontend renders its free-text box', () => {
+    expect(buildGenericOtherTaskType().is_other).toBe(true);
   });
 
-  it('returns nothing for a team with nobody staffed on it', () => {
-    const taskTypes = [{ id: 't1', is_active: true, scope_type: 'role' as const, scope_value: 'graphic_designer' }];
-    expect(getTeamStaffedRoleTaskTypes('Creative & Design', taskTypes, [])).toEqual([]);
+  it('carries the well-known sentinel id, never a real task_types row id', () => {
+    expect(buildGenericOtherTaskType().id).toBe(GENERIC_OTHER_TASK_TYPE_ID);
   });
 
-  it('excludes a role-scoped type for a role on a different team (video_editor vs graphic_designer)', () => {
-    const taskTypes = [{ id: 't1', is_active: true, scope_type: 'role' as const, scope_value: 'graphic_designer' }];
-    const allUsers = [{ team: 'Video Production', role: 'video_editor' }];
-    expect(getTeamStaffedRoleTaskTypes('Video Production', taskTypes, allUsers)).toEqual([]);
+  it('resolves to 0 points via getTaskTypePoints, same as any other untracked/unknown id', () => {
+    const map = buildTaskTypePointsMap([{ id: 'real-1', points: 5 }]);
+    expect(getTaskTypePoints(GENERIC_OTHER_TASK_TYPE_ID, map)).toBe(0);
   });
 
-  it('excludes an inactive type even if its role is staffed on the team', () => {
-    const taskTypes = [{ id: 't1', is_active: false, scope_type: 'role' as const, scope_value: 'graphic_designer' }];
-    const allUsers = [{ team: 'Creative & Design', role: 'graphic_designer' }];
-    expect(getTeamStaffedRoleTaskTypes('Creative & Design', taskTypes, allUsers)).toEqual([]);
-  });
-
-  it('never includes a team-scoped type (only the role-scoped half — team-scoped types are already handled by the assignee-matched filter at the call site)', () => {
-    const taskTypes = [{ id: 't1', is_active: true, scope_type: 'team' as const, scope_value: 'Creative & Design' }];
-    const allUsers = [{ team: 'Creative & Design', role: 'graphic_designer' }];
-    expect(getTeamStaffedRoleTaskTypes('Creative & Design', taskTypes, allUsers)).toEqual([]);
-  });
-
-  it('returns an empty array for a null/undefined team rather than matching everything', () => {
-    const taskTypes = [{ id: 't1', is_active: true, scope_type: 'role' as const, scope_value: 'graphic_designer' }];
-    const allUsers = [{ team: 'Creative & Design', role: 'graphic_designer' }];
-    expect(getTeamStaffedRoleTaskTypes(null, taskTypes, allUsers)).toEqual([]);
-    expect(getTeamStaffedRoleTaskTypes(undefined, taskTypes, allUsers)).toEqual([]);
-  });
-
-  it('reproduces the exact bug scenario: required=true for the team, but the specific assignee has no type of their own — the union still offers something pickable', () => {
-    // Two roles on the same team: graphic_designer (has a configured type) and a hypothetical
-    // second role on that team with none of its own. The task's selected assignee is the second
-    // role — the old assignee-only filter found nothing, while isTaskTypeRequiredForTeam still said
-    // required=true because graphic_designer is also staffed there. This is exactly what blocked
-    // task creation in production (2026-12-19).
-    const taskTypes = [{ id: 't1', is_active: true, scope_type: 'role' as const, scope_value: 'graphic_designer' }];
-    const allUsers = [
-      { team: 'Creative & Design', role: 'graphic_designer' },
-      { team: 'Creative & Design', role: 'am_team_lead' },
-    ];
-    expect(isTaskTypeRequiredForTeam('Creative & Design', taskTypes, allUsers)).toBe(true);
-    // The assignee-matched filter a caller runs for the specific assignee ('am_team_lead') would
-    // find nothing on its own (am_team_lead doesn't share graphic_designer's team) — but the union
-    // with this helper's result must never be empty when required is true.
-    const assigneeMatched = taskTypes.filter((t) => taskTypeScopeMatchesRole(t.scope_value, 'am_team_lead'));
-    expect(assigneeMatched).toEqual([]);
-    const teamStaffed = getTeamStaffedRoleTaskTypes('Creative & Design', taskTypes, allUsers);
-    expect(teamStaffed.length).toBeGreaterThan(0);
+  it('is active and labeled plainly as "Other", with no scope tying it to a specific role', () => {
+    const fallback = buildGenericOtherTaskType();
+    expect(fallback.is_active).toBe(true);
+    expect(fallback.label).toBe('Other');
+    expect(fallback.scope_value).toBe('');
   });
 });

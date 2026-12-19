@@ -68,7 +68,12 @@ import {
   type DragEndEvent,
 } from '@dnd-kit/core';
 import { CAPACITY_UNKNOWN_INDICATOR, resolveCapacityLimit } from '../lib/capacity';
-import { taskTypeScopeMatchesRole, isTaskTypeRequiredForTeam, getTeamStaffedRoleTaskTypes } from '../lib/taskTypePoints';
+import {
+  taskTypeScopeMatchesRole,
+  isTaskTypeRequiredForTeam,
+  buildGenericOtherTaskType,
+  GENERIC_OTHER_TASK_TYPE_ID,
+} from '../lib/taskTypePoints';
 import { isActiveEmployee, canHardDeleteTasks } from '../lib/permissions';
 import { compareByClientStatus, isExternalClient, isInhouseClient, isWoundDownClient } from '../lib/clientStatus';
 import {
@@ -1363,23 +1368,38 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [newCreativeAssigneeKey, onGetUserScheduleLoad, onGetServerToday, activeRecovery, newCopiesCount]);
 
+  // Render-time mirror of the same check handleCreateSubmit already enforces (see that function's
+  // own comment) — without this, the "(optional)" label below never changed even once a team
+  // actually became mandatory, which is misleading: the submit-time block was already live, the
+  // label just never reflected it. Same team resolution as submit time (addSubtaskParent wins).
+  // Moved above newTaskTypeOptions (2026-12-19) so both the options list and the required flag
+  // resolve the team the exact same way — see that fix's own comment below.
+  const newTaskTypeTeam = addSubtaskParent ? addSubtaskParent.team : newTeam;
+  const newTaskTypeRequired = useMemo(
+    () => isTaskTypeRequiredForTeam(newTaskTypeTeam, taskTypes, taskDirectoryUsers),
+    [newTaskTypeTeam, taskTypes, taskDirectoryUsers]
+  );
   const newTaskTypeOptions = useMemo(() => {
-    const assigneeMatched = taskTypes.filter(
+    const matched = taskTypes.filter(
       (t) =>
         t.is_active &&
-        ((t.scope_type === 'team' && t.scope_value === newTeam) ||
+        ((t.scope_type === 'team' && t.scope_value === newTaskTypeTeam) ||
           (t.scope_type === 'role' && newAssigneeRoles.some((r) => taskTypeScopeMatchesRole(t.scope_value, r))))
     );
-    // 2026-12-19 bug fix — see getTeamStaffedRoleTaskTypes's own comment in lib/taskTypePoints.ts:
-    // "required" (below) is computed from who's staffed on the whole TEAM, not just the assignee(s)
-    // picked on this task, so it must never be able to say "required" while leaving zero options
-    // to actually pick. Unions in every role-scoped type for anyone staffed on the team — adds to
-    // the list above, never removes from it.
-    const teamStaffed = getTeamStaffedRoleTaskTypes(newTeam, taskTypes, taskDirectoryUsers);
-    const merged = new Map<string, (typeof taskTypes)[number]>(assigneeMatched.map((t) => [t.id, t]));
-    teamStaffed.forEach((t) => merged.set(t.id, t));
-    return Array.from(merged.values());
-  }, [taskTypes, newTeam, newAssigneeRoles.join('|'), taskDirectoryUsers]);
+    // 2026-12-19 bug fix, round 2 (owner-reported, with a follow-up correction from the owner
+    // herself): "required" above is computed from who's staffed on the whole TEAM, not just the
+    // assignee(s) picked on this task, so it must never leave zero options to pick. Round 1 of this
+    // fix unioned in every role-scoped type for ANYONE staffed on the team — but that surfaced
+    // another role's real, irrelevant options (e.g. a Graphic Designer's "Logo"/"Banners" types
+    // showing up on a task for a Video Editor), which is useless noise, not a fix. Round 2: when
+    // nothing actually matches this task's own assignee(s)/team, fall back to ONE generic "Other"
+    // entry instead — same free-text box every real is_other type already uses (see
+    // buildGenericOtherTaskType's own comment in lib/taskTypePoints.ts) — so the person creating the
+    // task can describe a suitable type in their own words rather than being shown someone else's
+    // unrelated options or blocked outright.
+    if (matched.length === 0 && newTaskTypeRequired) return [buildGenericOtherTaskType()];
+    return matched;
+  }, [taskTypes, newTaskTypeTeam, newAssigneeRoles.join('|'), newTaskTypeRequired]);
   const newSelectedTaskType = newTaskTypeOptions.find((t) => t.id === newTaskType);
   // See lastAutoFilledTaskTypeTitleRef's own comment above for why this exists. Only touches
   // the title when it's empty or still exactly what we last auto-filled — a title the user
@@ -1396,15 +1416,6 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
       return picked.label;
     });
   };
-  // Render-time mirror of the same check handleCreateSubmit already enforces (see that function's
-  // own comment) — without this, the "(optional)" label below never changed even once a team
-  // actually became mandatory, which is misleading: the submit-time block was already live, the
-  // label just never reflected it. Same team resolution as submit time (addSubtaskParent wins).
-  const newTaskTypeTeam = addSubtaskParent ? addSubtaskParent.team : newTeam;
-  const newTaskTypeRequired = useMemo(
-    () => isTaskTypeRequiredForTeam(newTaskTypeTeam, taskTypes, taskDirectoryUsers),
-    [newTaskTypeTeam, taskTypes, taskDirectoryUsers]
-  );
 
   // Same as above for the edit form, with one addition: the task's CURRENT task_type is always
   // included even if it's since been deactivated or no longer matches the (possibly since-changed)
@@ -1509,34 +1520,38 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editCreativeAssigneeKey, onGetUserScheduleLoad, onGetServerToday, editingTask?.id]);
 
+  // Render-time mirror of the same check handleEditSubmit already enforces — see newTaskTypeRequired
+  // above for why this is needed (the "(optional)" label must not lag behind the real rule). Moved
+  // above editTaskTypeOptions (2026-12-19) so both resolve "required" the same way.
+  const editTaskTypeRequired = useMemo(
+    () => isTaskTypeRequiredForTeam(editTeam, taskTypes, taskDirectoryUsers),
+    [editTeam, taskTypes, taskDirectoryUsers]
+  );
   const editTaskTypeOptions = useMemo(() => {
-    const assigneeMatched = taskTypes.filter(
+    const matched = taskTypes.filter(
       (t) =>
         t.is_active &&
         ((t.scope_type === 'team' && t.scope_value === editTeam) ||
           (t.scope_type === 'role' && editAssigneeRoles.some((r) => taskTypeScopeMatchesRole(t.scope_value, r))))
     );
-    // 2026-12-19 bug fix — same reasoning as newTaskTypeOptions above (see that comment, and
-    // getTeamStaffedRoleTaskTypes's own comment in lib/taskTypePoints.ts): "required" is computed
-    // from who's staffed on the whole team, not just this task's current assignee(s), so it must
-    // never leave zero pickable options. Union, never removes anything already showing.
-    const teamStaffed = getTeamStaffedRoleTaskTypes(editTeam, taskTypes, taskDirectoryUsers);
-    const merged = new Map<string, (typeof taskTypes)[number]>(assigneeMatched.map((t) => [t.id, t]));
-    teamStaffed.forEach((t) => merged.set(t.id, t));
-    const active = Array.from(merged.values());
+    // 2026-12-19 bug fix, round 2 — same reasoning as newTaskTypeOptions above (see that comment,
+    // and buildGenericOtherTaskType's own comment in lib/taskTypePoints.ts). Falls back to one
+    // generic "Other" entry (never another role's real, irrelevant types) when required is true but
+    // nothing matches this task's own assignee(s)/team.
+    const active = matched.length === 0 && editTaskTypeRequired ? [buildGenericOtherTaskType()] : matched;
     if (editTaskType && !active.some((t) => t.id === editTaskType)) {
-      const current = taskTypes.find((t) => t.id === editTaskType);
+      // The task's current task_type may be the synthetic generic-Other id (never a real
+      // task_types row — see buildGenericOtherTaskType's own comment), so look there first before
+      // falling through to the real taskTypes list.
+      const current =
+        editTaskType === GENERIC_OTHER_TASK_TYPE_ID
+          ? buildGenericOtherTaskType()
+          : taskTypes.find((t) => t.id === editTaskType);
       if (current) return [...active, current];
     }
     return active;
-  }, [taskTypes, editTeam, editAssigneeRoles.join('|'), editTaskType, taskDirectoryUsers]);
+  }, [taskTypes, editTeam, editAssigneeRoles.join('|'), editTaskType, editTaskTypeRequired]);
   const editSelectedTaskType = editTaskTypeOptions.find((t) => t.id === editTaskType);
-  // Render-time mirror of the same check handleEditSubmit already enforces — see newTaskTypeRequired
-  // above for why this is needed (the "(optional)" label must not lag behind the real rule).
-  const editTaskTypeRequired = useMemo(
-    () => isTaskTypeRequiredForTeam(editTeam, taskTypes, taskDirectoryUsers),
-    [editTeam, taskTypes, taskDirectoryUsers]
-  );
 
   // Operational task assignees: strictly exclude Executive Management and Head of Technical —
   // neither receives personally-assigned task work (both see every task org-wide instead, via
