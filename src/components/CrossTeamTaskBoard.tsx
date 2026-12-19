@@ -68,7 +68,7 @@ import {
   type DragEndEvent,
 } from '@dnd-kit/core';
 import { CAPACITY_UNKNOWN_INDICATOR, resolveCapacityLimit } from '../lib/capacity';
-import { taskTypeScopeMatchesRole, isTaskTypeRequiredForTeam } from '../lib/taskTypePoints';
+import { taskTypeScopeMatchesRole, isTaskTypeRequiredForTeam, getTeamStaffedRoleTaskTypes } from '../lib/taskTypePoints';
 import { isActiveEmployee, canHardDeleteTasks } from '../lib/permissions';
 import { compareByClientStatus, isExternalClient, isInhouseClient, isWoundDownClient } from '../lib/clientStatus';
 import {
@@ -1363,16 +1363,23 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [newCreativeAssigneeKey, onGetUserScheduleLoad, onGetServerToday, activeRecovery, newCopiesCount]);
 
-  const newTaskTypeOptions = useMemo(
-    () =>
-      taskTypes.filter(
-        (t) =>
-          t.is_active &&
-          ((t.scope_type === 'team' && t.scope_value === newTeam) ||
-            (t.scope_type === 'role' && newAssigneeRoles.some((r) => taskTypeScopeMatchesRole(t.scope_value, r))))
-      ),
-    [taskTypes, newTeam, newAssigneeRoles.join('|')]
-  );
+  const newTaskTypeOptions = useMemo(() => {
+    const assigneeMatched = taskTypes.filter(
+      (t) =>
+        t.is_active &&
+        ((t.scope_type === 'team' && t.scope_value === newTeam) ||
+          (t.scope_type === 'role' && newAssigneeRoles.some((r) => taskTypeScopeMatchesRole(t.scope_value, r))))
+    );
+    // 2026-12-19 bug fix — see getTeamStaffedRoleTaskTypes's own comment in lib/taskTypePoints.ts:
+    // "required" (below) is computed from who's staffed on the whole TEAM, not just the assignee(s)
+    // picked on this task, so it must never be able to say "required" while leaving zero options
+    // to actually pick. Unions in every role-scoped type for anyone staffed on the team — adds to
+    // the list above, never removes from it.
+    const teamStaffed = getTeamStaffedRoleTaskTypes(newTeam, taskTypes, taskDirectoryUsers);
+    const merged = new Map<string, (typeof taskTypes)[number]>(assigneeMatched.map((t) => [t.id, t]));
+    teamStaffed.forEach((t) => merged.set(t.id, t));
+    return Array.from(merged.values());
+  }, [taskTypes, newTeam, newAssigneeRoles.join('|'), taskDirectoryUsers]);
   const newSelectedTaskType = newTaskTypeOptions.find((t) => t.id === newTaskType);
   // See lastAutoFilledTaskTypeTitleRef's own comment above for why this exists. Only touches
   // the title when it's empty or still exactly what we last auto-filled — a title the user
@@ -1503,18 +1510,26 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
   }, [editCreativeAssigneeKey, onGetUserScheduleLoad, onGetServerToday, editingTask?.id]);
 
   const editTaskTypeOptions = useMemo(() => {
-    const active = taskTypes.filter(
+    const assigneeMatched = taskTypes.filter(
       (t) =>
         t.is_active &&
         ((t.scope_type === 'team' && t.scope_value === editTeam) ||
           (t.scope_type === 'role' && editAssigneeRoles.some((r) => taskTypeScopeMatchesRole(t.scope_value, r))))
     );
+    // 2026-12-19 bug fix — same reasoning as newTaskTypeOptions above (see that comment, and
+    // getTeamStaffedRoleTaskTypes's own comment in lib/taskTypePoints.ts): "required" is computed
+    // from who's staffed on the whole team, not just this task's current assignee(s), so it must
+    // never leave zero pickable options. Union, never removes anything already showing.
+    const teamStaffed = getTeamStaffedRoleTaskTypes(editTeam, taskTypes, taskDirectoryUsers);
+    const merged = new Map<string, (typeof taskTypes)[number]>(assigneeMatched.map((t) => [t.id, t]));
+    teamStaffed.forEach((t) => merged.set(t.id, t));
+    const active = Array.from(merged.values());
     if (editTaskType && !active.some((t) => t.id === editTaskType)) {
       const current = taskTypes.find((t) => t.id === editTaskType);
       if (current) return [...active, current];
     }
     return active;
-  }, [taskTypes, editTeam, editAssigneeRoles.join('|'), editTaskType]);
+  }, [taskTypes, editTeam, editAssigneeRoles.join('|'), editTaskType, taskDirectoryUsers]);
   const editSelectedTaskType = editTaskTypeOptions.find((t) => t.id === editTaskType);
   // Render-time mirror of the same check handleEditSubmit already enforces — see newTaskTypeRequired
   // above for why this is needed (the "(optional)" label must not lag behind the real rule).

@@ -100,3 +100,45 @@ export function isTaskTypeRequiredForTeam(
     return false;
   });
 }
+
+// 2026-12-19 bug fix (owner-reported): CrossTeamTaskBoard's Task Type dropdown used to compute
+// "is it required" from isTaskTypeRequiredForTeam above (whether ANYONE currently staffed on the
+// team has a task_types row — matches the DB trigger exactly, tasks_task_type_required_guard in
+// 20270217000000_task_type_required_dynamic.sql), but computed "which options to show" from a
+// DIFFERENT, narrower check (only the specific assignee(s) actually selected on this task). The
+// two could disagree: required = true (some OTHER role on the team has types) while the selected
+// assignee's own role has none — leaving a required dropdown with no real option to pick at all,
+// completely blocking task creation/editing.
+//
+// The fix is deliberately NOT "make it optional when the selected assignee's role has no type" —
+// that would desync the frontend from the DB trigger, which has no visibility into which specific
+// assignee a task will get (tasks.task_type/team are known at INSERT time; assignees are attached
+// afterward via a separate RPC, task_assignees, per that migration's own header comment — this was
+// the owner's own prior, deliberate design decision, not an oversight). Loosening "required" here
+// without also changing that trigger would just swap today's clean, blocked-up-front UI error for
+// a confusing raw database rejection on submit in exactly the cases that still need a type. Doing
+// that safely needs its own follow-up (moving the check to where an assignee's role actually is
+// known, e.g. the set_task_assignees RPC) — flagged separately, not done here.
+//
+// Instead: whenever `isTaskTypeRequiredForTeam` says required, this guarantees at least one
+// pickable option exists by ALSO including every role-scoped task_types row for any role currently
+// staffed on the team (not just the specific assignee(s) chosen on this task) — the exact same set
+// the "required" check itself already considers, so the two can never disagree again. Combine the
+// result with whatever the caller's own narrower (assignee-specific) filter already found, so
+// nothing already showing is ever removed — this only ever adds options, never hides one.
+export function getTeamStaffedRoleTaskTypes<T extends Pick<TaskTypeRecord, 'id' | 'is_active' | 'scope_type' | 'scope_value'>>(
+  team: string | null | undefined,
+  taskTypes: T[],
+  allUsers: { team?: string | null; role: string }[]
+): T[] {
+  if (!team) return [];
+  const rolesOnTeam = new Set(allUsers.filter((u) => u.team === team).map((u) => u.role));
+  if (rolesOnTeam.size === 0) return [];
+  return taskTypes.filter((t) => {
+    if (!t.is_active || t.scope_type !== 'role') return false;
+    for (const role of rolesOnTeam) {
+      if (taskTypeScopeMatchesRole(t.scope_value, role)) return true;
+    }
+    return false;
+  });
+}
