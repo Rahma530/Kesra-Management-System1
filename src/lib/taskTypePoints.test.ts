@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { buildTaskTypePointsMap, getTaskTypePoints, isTaskTypeRequiredForTeam, taskTypeScopeMatchesRole } from './taskTypePoints';
+import {
+  buildTaskTypePointsMap,
+  getTaskTypePoints,
+  buildGenericOtherTaskType,
+  GENERIC_OTHER_TASK_TYPE_ID,
+  isTaskTypeRequiredForTeam,
+  taskTypeScopeMatchesRole,
+} from './taskTypePoints';
 
 // New tests (Phase 2 of the coverage roadmap, continued): taskTypePoints.ts was still at 0%
 // coverage. Pure module, no network/in-memory-state dependency. Role/team fixtures use real
@@ -107,5 +114,33 @@ describe('isTaskTypeRequiredForTeam', () => {
     const taskTypes = [{ is_active: true, scope_type: 'role' as const, scope_value: 'graphic_designer' }];
     const allUsers = [{ team: null, role: 'graphic_designer' }];
     expect(isTaskTypeRequiredForTeam('Creative & Design', taskTypes, allUsers)).toBe(false);
+  });
+});
+
+describe('buildGenericOtherTaskType', () => {
+  // 2026-12-19 bug fix, round 2: this is the fallback CrossTeamTaskBoard's Task Type dropdown uses
+  // (in newTaskTypeOptions/editTaskTypeOptions) whenever Task Type is required for the task's team
+  // but nothing real matches the task's own assignee(s)/team — see its own comment in
+  // taskTypePoints.ts for the full story, including round 1's rejected approach (surfacing another
+  // role's real types, which the owner reported as useless noise on an unrelated role's task).
+
+  it('is flagged is_other, so the frontend renders its free-text box', () => {
+    expect(buildGenericOtherTaskType().is_other).toBe(true);
+  });
+
+  it('carries the well-known sentinel id, never a real task_types row id', () => {
+    expect(buildGenericOtherTaskType().id).toBe(GENERIC_OTHER_TASK_TYPE_ID);
+  });
+
+  it('resolves to 0 points via getTaskTypePoints, same as any other untracked/unknown id', () => {
+    const map = buildTaskTypePointsMap([{ id: 'real-1', points: 5 }]);
+    expect(getTaskTypePoints(GENERIC_OTHER_TASK_TYPE_ID, map)).toBe(0);
+  });
+
+  it('is active and labeled plainly as "Other", with no scope tying it to a specific role', () => {
+    const fallback = buildGenericOtherTaskType();
+    expect(fallback.is_active).toBe(true);
+    expect(fallback.label).toBe('Other');
+    expect(fallback.scope_value).toBe('');
   });
 });
