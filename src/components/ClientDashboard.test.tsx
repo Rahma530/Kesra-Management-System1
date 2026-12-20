@@ -14,7 +14,6 @@ import type { UserRecord, ClientRecord } from '../types/database';
 // currentUser.role + the client's own assignment fields, read directly out of the component), and
 // the Overview tab's own inline content (not delegated to any child).
 vi.mock('./DynamicBriefForm', () => ({ DynamicBriefForm: () => <div data-testid="mock-brief-form" /> }));
-vi.mock('./reporting/PeriodSelector', () => ({ PeriodSelector: () => <div data-testid="mock-period-selector" /> }));
 vi.mock('./reporting/ComparisonDisplay', () => ({
   ComparisonCard: () => <div data-testid="mock-comparison-card" />,
   FiledReportsList: () => <div data-testid="mock-filed-reports" />,
@@ -887,5 +886,186 @@ describe('ClientDashboard — Graphic Designer workload modal', () => {
     });
     fireEvent.click(screen.getByText("View all designers' workload"));
     expect(screen.getByText('No active Graphic Designers found.')).toBeInTheDocument();
+  });
+});
+
+function changeDashboardField(input: Element, value: string) {
+  fireEvent.change(input, { target: { value } });
+}
+
+function overviewCard(title: RegExp) {
+  return within(screen.getByRole('heading', { name: title }).parentElement!.parentElement!);
+}
+
+describe('ClientDashboard — editing overview data', () => {
+  const currentUser = user({ role: 'executive' });
+
+  it('preserves the dates on a failed save and sends a blank date as null on retry', async () => {
+    const onUpdateClientDates = vi.fn()
+      .mockRejectedValueOnce(new Error('Dates could not be saved'))
+      .mockResolvedValueOnce(undefined);
+    const onUpdateClientStatus = vi.fn();
+    renderDashboard({
+      currentUser, client: client({ start_date: '2026-01-01', renewal_date: '2027-01-01' }),
+      onUpdateClientDates, onUpdateClientStatus,
+    });
+    const card = overviewCard(/Client Dates/);
+    fireEvent.click(card.getByRole('button', { name: 'Edit' }));
+    changeDashboardField(card.getByLabelText('Start Date'), '');
+    changeDashboardField(card.getByLabelText('Renewal Date'), '2027-02-01');
+    const save = card.getByRole('button', { name: 'Save' });
+
+    fireEvent.click(save);
+    expect(await card.findByText('Dates could not be saved')).toBeInTheDocument();
+    expect(card.getByLabelText('Renewal Date')).toHaveValue('2027-02-01');
+    fireEvent.click(save);
+    expect(await card.findByRole('button', { name: 'Edit' })).toBeInTheDocument();
+    expect(onUpdateClientDates).toHaveBeenCalledTimes(2);
+    expect(onUpdateClientDates).toHaveBeenLastCalledWith('c1', { start_date: null, renewal_date: '2027-02-01' });
+    expect(onUpdateClientStatus).not.toHaveBeenCalled();
+  });
+
+  it('clears both client dates in one update and closes the editor', async () => {
+    const onUpdateClientDates = vi.fn().mockRejectedValueOnce(new Error()).mockResolvedValueOnce(undefined);
+    renderDashboard({ currentUser, client: client({ start_date: '2026-01-01', renewal_date: '2027-01-01' }), onUpdateClientDates });
+    const card = overviewCard(/Client Dates/);
+    fireEvent.click(card.getByRole('button', { name: 'Edit' }));
+    const clear = card.getByRole('button', { name: 'Clear' });
+
+    fireEvent.click(clear);
+    expect(await card.findByText('Unable to clear these dates.')).toBeInTheDocument();
+    expect(card.getByLabelText('Start Date')).toHaveValue('2026-01-01');
+    fireEvent.click(clear);
+    expect(await card.findByRole('button', { name: 'Edit' })).toBeInTheDocument();
+    expect(onUpdateClientDates).toHaveBeenCalledTimes(2);
+    expect(onUpdateClientDates).toHaveBeenLastCalledWith('c1', { start_date: null, renewal_date: null });
+  });
+
+  it('discards unsaved payment edits and preserves zero separately from a cleared amount', async () => {
+    const onUpdatePaymentTracking = vi.fn().mockResolvedValue(undefined);
+    renderDashboard({
+      currentUser: user({ role: 'am_team_lead' }),
+      client: client({ due_value: 400, remaining_value: 175, contract_duration_months: 6 }),
+      onUpdatePaymentTracking,
+    });
+    const card = overviewCard(/Payment Tracking/);
+    fireEvent.click(card.getByRole('button', { name: 'Edit' }));
+    changeDashboardField(card.getByLabelText('Due Value (SAR)'), '900');
+    fireEvent.click(card.getByRole('button', { name: 'Cancel' }));
+    expect(onUpdatePaymentTracking).not.toHaveBeenCalled();
+
+    fireEvent.click(card.getByRole('button', { name: 'Edit' }));
+    expect(card.getByLabelText('Due Value (SAR)')).toHaveValue(400);
+    changeDashboardField(card.getByLabelText('Due Value (SAR)'), '0');
+    changeDashboardField(card.getByLabelText('Remaining Value (SAR)'), '');
+    changeDashboardField(card.getByLabelText('Contract Duration (months)'), '12');
+    fireEvent.click(card.getByRole('button', { name: 'Save' }));
+    expect(await card.findByRole('button', { name: 'Edit' })).toBeInTheDocument();
+    expect(onUpdatePaymentTracking).toHaveBeenCalledExactlyOnceWith('c1', {
+      due_value: 0, remaining_value: null, contract_duration_months: 12,
+    });
+  });
+
+  it('preserves existing services when adding an upsell and keeps the selection on failure', async () => {
+    const onUpdateClientDetails = vi.fn()
+      .mockRejectedValueOnce(new Error('Service save failed'))
+      .mockResolvedValueOnce(undefined);
+    renderDashboard({ currentUser, client: client({ services: ['seo'], other_services: ['Photography'] }), onUpdateClientDetails });
+    const select = screen.getByDisplayValue('Upsell — add a service...');
+    expect(within(select).queryByRole('option', { name: /^seo$/i })).not.toBeInTheDocument();
+    const add = screen.getByRole('button', { name: /^Add$/ });
+    expect(add).toBeDisabled();
+    changeDashboardField(select, 'media_buying');
+
+    fireEvent.click(add);
+    expect(await screen.findByText('Service save failed')).toBeInTheDocument();
+    expect(select).toHaveValue('media_buying');
+    fireEvent.click(add);
+    await waitFor(() => expect(select).toHaveValue(''));
+    expect(onUpdateClientDetails).toHaveBeenCalledTimes(2);
+    expect(onUpdateClientDetails).toHaveBeenLastCalledWith('c1', {
+      services: ['seo', 'media_buying'], other_services: ['graphic_design', 'Photography'],
+    });
+  });
+});
+
+describe('ClientDashboard — lifecycle confirmation and retry', () => {
+  it('requires a later renewal date and submits the explicitly chosen date', async () => {
+    const onConfirmClientRenewal = vi.fn().mockResolvedValue(undefined);
+    const { container } = renderDashboard({
+      client: client({ status: 'renewal', renewal_date: '2026-12-25' }),
+      currentUser: user({ role: 'executive' }), onConfirmClientRenewal,
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm Renewal' }));
+    const date = container.querySelector('input[type="date"]')!;
+    const confirm = screen.getByRole('button', { name: /^Confirm$/ });
+    changeDashboardField(date, '2026-12-25');
+    fireEvent.click(confirm);
+    expect(screen.getByText(/new renewal date must be after/)).toBeInTheDocument();
+    expect(onConfirmClientRenewal).not.toHaveBeenCalled();
+
+    changeDashboardField(date, '2027-03-25');
+    fireEvent.click(confirm);
+    expect(await screen.findByRole('button', { name: 'Confirm Renewal' })).toBeInTheDocument();
+    expect(onConfirmClientRenewal).toHaveBeenCalledExactlyOnceWith('c1', '2027-03-25');
+  });
+
+  it('displays a failed reopen attempt and retries with the same valid date', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      const onReopenClient = vi.fn().mockRejectedValueOnce(new Error('Reopen failed')).mockResolvedValueOnce(undefined);
+      const { container } = renderDashboard({
+        client: client({ status: 'closed', churned_at: '2026-11-01T00:00:00Z' }),
+        currentUser: user({ role: 'am_team_lead' }), onReopenClient,
+      });
+      fireEvent.click(screen.getByRole('button', { name: 'Reopen Client' }));
+      const date = container.querySelector('input[type="date"]')!;
+      const confirm = screen.getByRole('button', { name: 'Confirm Reopen' });
+      changeDashboardField(date, '2026-11-03');
+      fireEvent.click(confirm);
+      expect(await screen.findByRole('alert')).toHaveTextContent('Unable to reopen this client. Please try again.');
+      expect(date).toHaveValue('2026-11-03');
+      fireEvent.click(confirm);
+      expect(await screen.findByRole('button', { name: 'Reopen Client' })).toBeInTheDocument();
+      expect(onReopenClient).toHaveBeenCalledTimes(2);
+      expect(onReopenClient).toHaveBeenLastCalledWith('c1', '2026-11-03');
+    } finally {
+      error.mockRestore();
+    }
+  });
+});
+
+describe('ClientDashboard — generating reports for a custom range', () => {
+  it('requires both ranges for a comparison and only the current range for a period report', async () => {
+    const onGenerateComparison = vi.fn().mockResolvedValue(null);
+    renderDashboard({ initialTab: 'reports', currentUser: user({ role: 'executive' }), onGenerateComparison });
+    fireEvent.click(screen.getByRole('button', { name: 'Custom Range' }));
+    const currentRange = { start: '2026-12-01', end: '2026-12-15' };
+    const previousRange = { start: '2026-11-01', end: '2026-11-15' };
+    const enterRange = (label: string, range: { start: string; end: string }) => {
+      const [start, end] = screen.getByText(label, { exact: true }).parentElement!.querySelectorAll('input[type="date"]');
+      changeDashboardField(start, range.start);
+      changeDashboardField(end, range.end);
+    };
+    const comparison = screen.getByRole('button', { name: 'Generate Comparison' });
+    enterRange('Current Period', currentRange);
+    fireEvent.click(comparison);
+    expect(onGenerateComparison).not.toHaveBeenCalled();
+    enterRange('Previous Period', previousRange);
+    fireEvent.click(comparison);
+    await waitFor(() => expect(comparison).toBeEnabled());
+
+    fireEvent.click(screen.getByRole('button', { name: 'Period Report' }));
+    expect(screen.queryByText('Previous Period', { exact: true })).not.toBeInTheDocument();
+    const report = screen.getByRole('button', { name: 'Generate Period Report' });
+    fireEvent.click(report);
+    await waitFor(() => expect(report).toBeEnabled());
+    expect(onGenerateComparison).toHaveBeenCalledTimes(2);
+    expect(onGenerateComparison).toHaveBeenNthCalledWith(1, { type: 'client', clientId: 'c1' }, 'comparison', 'custom', {
+      currentRange, previousRange,
+    });
+    expect(onGenerateComparison).toHaveBeenNthCalledWith(2, { type: 'client', clientId: 'c1' }, 'period_summary', 'custom', {
+      currentRange, previousRange: undefined,
+    });
   });
 });
