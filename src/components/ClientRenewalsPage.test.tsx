@@ -3,7 +3,10 @@ import type { ComponentProps } from 'react';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { ClientRenewalsPage } from './ClientRenewalsPage';
-import type { UserRecord, ClientRecord, ClientRenewalPaymentRecord } from '../types/database';
+import type {
+  UserRecord, ClientRecord, ClientRenewalPaymentRecord, ClientRenewalEventRecord,
+  ClientUpsellEventRecord, ClientPercentageAgreementRecord,
+} from '../types/database';
 
 const { createSignedUrl } = vi.hoisted(() => ({
   createSignedUrl: vi.fn(async (path: string) => ({ data: { signedUrl: `https://files.example/${path}` } })),
@@ -732,5 +735,262 @@ describe('ClientRenewalsPage — performance settings', () => {
     fireEvent.click(save);
     expect(await row.findByText('Saved ✓')).toBeInTheDocument();
     expect(onSetServiceTeamSize.mock.calls).toEqual([['seo', 2], ['seo', 2]]);
+  });
+});
+
+function showEventTab(name: 'New Client' | 'Upsell' | 'Percentage') {
+  setRenewalRange('2026-11-24', '2026-12-23');
+  fireEvent.click(screen.getByRole('button', { name: new RegExp(`^${name} \\(`) }));
+}
+
+// jsdom renders both the desktop table and the mobile cards.
+function eventAction(name: string, layout: 'desktop' | 'mobile') {
+  const button = screen.getAllByRole('button', { name }).find(
+    (candidate) => Boolean(candidate.closest('table')) === (layout === 'desktop'),
+  );
+  if (!button) throw new Error(`Missing ${layout} ${name} action`);
+  return button;
+}
+
+const legacyRenewal: ClientRenewalEventRecord = {
+  id: 'legacy-renewal', client_id: 'c1', renewal_sequence: 1,
+  completed_target_date: '2026-11-27', actual_renewal_date: '2026-12-01',
+  created_at: '2026-12-01T00:00:00Z', recorded_by: 'agent1',
+};
+const existingUpsell: ClientUpsellEventRecord = {
+  id: 'upsell-1', client_id: 'c1', services_added: [], other_services_added: ['Newsletter'],
+  previous_renewal_value: 1200, new_renewal_value: 1700, added_value: 500, payment_channel: 'kesra',
+  created_at: '2026-12-03T00:00:00Z', recorded_by: 'agent1',
+};
+const existingAgreement: ClientPercentageAgreementRecord = {
+  id: 'agreement-1', client_id: 'c1', target_value: 15000, agreement_start_date: '2026-11-01',
+  agreement_end_date: '2026-12-01', duration_months: null, calculation_mode: 'fixed_amount',
+  percentage_rate: null, commission_amount: 750, payment_channel: 'kesra',
+  transfer_screenshot_path: 'c1/agreement-proof.png', contract_id: 'prior-contract',
+  created_at: '2026-12-03T00:00:00Z', recorded_by: 'agent1',
+};
+
+describe('ClientRenewalsPage — correcting a legacy renewal', () => {
+  function openLegacyHistory() {
+    setRenewalRange('2026-12-01', '2026-12-31');
+    fireEvent.click(screen.getAllByTitle("View this client's full renewal history")[0]);
+    return popover('Renewal History');
+  }
+
+  it('requires both dates and supporting files before updating a legacy renewal', async () => {
+    const props = openWorkflow({ clientRenewalEventsByClientId: { c1: [legacyRenewal] } });
+    const history = openLegacyHistory();
+    expect(history.getByText('No screenshot attached')).toBeInTheDocument();
+    fireEvent.click(history.getByRole('button', { name: 'Edit' }));
+    const save = history.getByRole('button', { name: 'Save' });
+    const target = history.getByLabelText('Target date');
+    expect(target).toHaveValue('2026-11-27');
+    enter(target, '');
+    fireEvent.click(save);
+    expect(history.getByText('Both dates are required.')).toBeInTheDocument();
+    enter(target, '2026-11-29');
+    enter(history.getByLabelText('Confirmed date'), '2026-12-02');
+    fireEvent.click(save);
+    expect(history.getByText('A transfer screenshot is required.')).toBeInTheDocument();
+
+    const [proofInput, contractInput] = save.closest('div.space-y-2')!.querySelectorAll<HTMLInputElement>('input[type="file"]');
+    const proof = receipt();
+    attach(proofInput, proof);
+    fireEvent.click(save);
+    expect(history.getByText(/A contract file is required/)).toBeInTheDocument();
+    expect(props.onUpdateRenewalEvent).not.toHaveBeenCalled();
+
+    const replacement = new File(['contract'], 'legacy-contract.pdf', { type: 'application/pdf' });
+    attach(contractInput, replacement);
+    fireEvent.click(save);
+    expect(await history.findByRole('button', { name: 'Edit' })).toBeInTheDocument();
+    expect(props.onUploadClientContract).toHaveBeenCalledExactlyOnceWith('c1', replacement);
+    expect(props.onUpdateRenewalEvent).toHaveBeenCalledExactlyOnceWith(legacyRenewal.id, {
+      completed_target_date: '2026-11-29', actual_renewal_date: '2026-12-02',
+      transferScreenshot: proof, newContract: replacement,
+    });
+  });
+
+  it('keeps existing proof and contract, and retains the date after a failed update', async () => {
+    const onUpdateRenewalEvent = vi.fn().mockRejectedValueOnce(new Error('Renewal update failed')).mockResolvedValueOnce(undefined);
+    const props = openWorkflow({
+      clientContracts: [contract], onUpdateRenewalEvent,
+      clientRenewalEventsByClientId: { c1: [{ ...legacyRenewal, transfer_screenshot_path: 'c1/legacy-proof.png' }] },
+    });
+    const history = openLegacyHistory();
+    expect(history.getByText('Screenshot attached')).toBeInTheDocument();
+    fireEvent.click(history.getByRole('button', { name: 'Edit' }));
+    expect(history.getByRole('radio', { name: 'Keep existing contract' })).toBeChecked();
+    expect(await history.findByRole('img', { name: 'Transfer screenshot' })).toHaveAttribute('src', 'https://files.example/c1/legacy-proof.png');
+    const date = history.getByLabelText('Confirmed date');
+    enter(date, '2026-12-04');
+    const save = history.getByRole('button', { name: 'Save' });
+    fireEvent.click(save);
+    expect(await history.findByText('Renewal update failed')).toBeInTheDocument();
+    expect(date).toHaveValue('2026-12-04');
+    fireEvent.click(save);
+    expect(await history.findByRole('button', { name: 'Edit' })).toBeInTheDocument();
+    expect(onUpdateRenewalEvent).toHaveBeenCalledTimes(2);
+    expect(onUpdateRenewalEvent).toHaveBeenLastCalledWith(legacyRenewal.id, {
+      completed_target_date: '2026-11-27', actual_renewal_date: '2026-12-04',
+      transferScreenshot: null, newContract: null,
+    });
+    expect(props.onUploadClientContract).not.toHaveBeenCalled();
+  });
+
+  it('honors cancellation and reports a rejected deletion of a legacy renewal', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true);
+    try {
+      const onDeleteRenewalEvent = vi.fn().mockRejectedValue(new Error('Renewal deletion failed'));
+      openWorkflow({ clientRenewalEventsByClientId: { c1: [legacyRenewal] }, onDeleteRenewalEvent });
+      const history = openLegacyHistory();
+      const remove = history.getByTitle('Delete this renewal record');
+      fireEvent.click(remove);
+      expect(onDeleteRenewalEvent).not.toHaveBeenCalled();
+      fireEvent.click(remove);
+      expect(await history.findByText('Renewal deletion failed')).toBeInTheDocument();
+      expect(onDeleteRenewalEvent).toHaveBeenCalledExactlyOnceWith(legacyRenewal.id);
+      expect(remove).toBeEnabled();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+});
+
+describe('ClientRenewalsPage — editing registered sales events', () => {
+  it.each(['desktop', 'mobile'] as const)('updates a new-client payment channel from the %s layout', async (layout) => {
+    const onUpdateClientDetails = vi.fn().mockRejectedValueOnce(new Error('Channel update failed')).mockResolvedValueOnce(undefined);
+    openWorkflow({
+      clients: [client({ am_renewal_registered_by: 'agent1', created_at: '2026-12-03T00:00:00Z' })],
+      onUpdateClientDetails,
+    });
+    showEventTab('New Client');
+    fireEvent.click(eventAction('Edit', layout));
+    const save = eventAction('Save', layout);
+    fireEvent.click(save);
+    expect(screen.getAllByText('Pick a payment channel.').length).toBeGreaterThan(0);
+    expect(onUpdateClientDetails).not.toHaveBeenCalled();
+    const select = within(save.parentElement!.parentElement!).getByRole('combobox');
+    enter(select, 'tabby');
+    fireEvent.click(save);
+    expect((await screen.findAllByText('Channel update failed')).length).toBeGreaterThan(0);
+    expect(select).toHaveValue('tabby');
+    fireEvent.click(save);
+    await waitFor(() => expect(save).not.toBeInTheDocument());
+    expect(onUpdateClientDetails).toHaveBeenCalledTimes(2);
+    expect(onUpdateClientDetails).toHaveBeenLastCalledWith('c1', { am_renewal_registration_payment_channel: 'tabby' });
+  });
+
+  it.each(['desktop', 'mobile'] as const)('confirms undoing only the registration from the %s layout', async (layout) => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true);
+    try {
+      const onUndoClientRenewalRegistration = vi.fn().mockRejectedValueOnce(new Error('Registration undo failed')).mockResolvedValueOnce(undefined);
+      openWorkflow({
+        clients: [client({ am_renewal_registered_by: 'agent1', created_at: '2026-12-03T00:00:00Z' })],
+        onUndoClientRenewalRegistration,
+      });
+      showEventTab('New Client');
+      const undo = eventAction('Undo', layout);
+      fireEvent.click(undo);
+      expect(onUndoClientRenewalRegistration).not.toHaveBeenCalled();
+      fireEvent.click(undo);
+      expect((await screen.findAllByText('Registration undo failed')).length).toBeGreaterThan(0);
+      await act(async () => { fireEvent.click(undo); });
+      expect(onUndoClientRenewalRegistration.mock.calls).toEqual([['c1'], ['c1']]);
+      expect(screen.queryByText('Registration undo failed')).not.toBeInTheDocument();
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+
+  it('edits an Upsell delta and keeps the existing service associations', async () => {
+    const onUpdateUpsellEvent = vi.fn().mockRejectedValueOnce(new Error('Upsell update failed')).mockResolvedValueOnce(undefined);
+    openWorkflow({
+      clients: [client({ services: ['seo'], other_services: ['Newsletter'] })],
+      clientUpsellEvents: [existingUpsell], onUpdateUpsellEvent,
+    });
+    showEventTab('Upsell');
+    fireEvent.click(eventAction('Edit', 'desktop'));
+    const save = eventAction('Save', 'desktop');
+    const row = within(save.closest('tr')!);
+    const value = row.getByRole('spinbutton');
+    expect(value).toHaveValue(500);
+    enter(value, '0');
+    fireEvent.click(save);
+    expect(row.getByText('Enter a positive added value.')).toBeInTheDocument();
+    expect(onUpdateUpsellEvent).not.toHaveBeenCalled();
+    enter(value, '650');
+    enter(row.getByRole('combobox'), '');
+    expect(row.getByText((1850).toLocaleString())).toBeInTheDocument();
+    fireEvent.click(save);
+    expect(await row.findByText('Upsell update failed')).toBeInTheDocument();
+    fireEvent.click(save);
+    await waitFor(() => expect(row.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument());
+    expect(onUpdateUpsellEvent).toHaveBeenCalledTimes(2);
+    expect(onUpdateUpsellEvent).toHaveBeenLastCalledWith(existingUpsell.id, {
+      services: ['seo', 'graphic_design'], other_services: ['Newsletter'], added_value: 650,
+      added_service: null, added_other_service: 'Newsletter', payment_channel: null,
+    });
+  });
+
+  it('opens agreement proof and saves an edited commission while retaining the existing attachments', async () => {
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    try {
+      const onUpdatePercentageAgreement = vi.fn().mockRejectedValueOnce(new Error('Agreement update failed')).mockResolvedValueOnce(undefined);
+      const props = openWorkflow({ clientPercentageAgreements: [existingAgreement], onUpdatePercentageAgreement });
+      showEventTab('Percentage');
+      fireEvent.click(eventAction('View', 'desktop'));
+      await waitFor(() => expect(open).toHaveBeenCalledExactlyOnceWith(
+        'https://files.example/c1/agreement-proof.png', '_blank', 'noopener,noreferrer',
+      ));
+      fireEvent.click(eventAction('Edit', 'desktop'));
+      const form = popover('Edit Percentage Agreement');
+      expect(form.getByLabelText('Target Value')).toHaveValue(15000);
+      expect(form.getByRole('radio', { name: 'Fixed amount' })).toBeChecked();
+      const amount = form.getByPlaceholderText('e.g. 3000');
+      const save = form.getByRole('button', { name: 'Save Changes' });
+      enter(amount, '0');
+      fireEvent.click(save);
+      expect(form.getByText('Enter a positive commission amount.')).toBeInTheDocument();
+      expect(onUpdatePercentageAgreement).not.toHaveBeenCalled();
+      enter(amount, '900');
+      fireEvent.click(save);
+      expect(await form.findByText('Agreement update failed')).toBeInTheDocument();
+      expect(amount).toHaveValue(900);
+      fireEvent.click(save);
+      await waitFor(() => expect(save).not.toBeInTheDocument());
+      expect(onUpdatePercentageAgreement).toHaveBeenCalledTimes(2);
+      expect(onUpdatePercentageAgreement).toHaveBeenLastCalledWith(existingAgreement.id, {
+        targetValue: 15000, agreementStartDate: '2026-11-01', agreementEndDate: '2026-12-01',
+        durationMonths: null, calculationMode: 'fixed_amount', percentageRate: null, commissionAmount: 900,
+        paymentChannel: 'kesra', contractId: 'prior-contract', transferScreenshot: null,
+      });
+      expect(props.onRecordPercentageAgreement).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it.each(['Upsell', 'Percentage'] as const)('confirms deletion and surfaces a rejected %s delete', async (tab) => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true);
+    try {
+      const removeEvent = vi.fn().mockRejectedValueOnce(new Error('Event deletion failed')).mockResolvedValueOnce(undefined);
+      openWorkflow({
+        clientUpsellEvents: [existingUpsell], clientPercentageAgreements: [existingAgreement],
+        ...(tab === 'Upsell' ? { onDeleteUpsellEvent: removeEvent } : { onDeletePercentageAgreement: removeEvent }),
+      });
+      showEventTab(tab);
+      const remove = eventAction('Delete', 'desktop');
+      fireEvent.click(remove);
+      expect(removeEvent).not.toHaveBeenCalled();
+      fireEvent.click(remove);
+      expect((await screen.findAllByText('Event deletion failed')).length).toBeGreaterThan(0);
+      fireEvent.click(remove);
+      await waitFor(() => expect(remove).toBeEnabled());
+      const id = tab === 'Upsell' ? existingUpsell.id : existingAgreement.id;
+      expect(removeEvent.mock.calls).toEqual([[id], [id]]);
+    } finally {
+      confirm.mockRestore();
+    }
   });
 });
