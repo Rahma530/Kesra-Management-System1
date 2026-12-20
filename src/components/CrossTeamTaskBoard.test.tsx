@@ -1,18 +1,11 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react';
-import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import { CrossTeamTaskBoard } from './CrossTeamTaskBoard';
-import type { UserRecord, ClientRecord, TaskRecord, TaskAssigneeRecord } from '../types/database';
-
-// New test file: CrossTeamTaskBoard.tsx (5323 lines) — the Tasks module's Kanban/Table board,
-// shared across every department. This is the biggest and (per TESTING_LOG.md) most
-// incident-flagged file in the project, so this first batch deliberately stays on the board's
-// top-level, pure-logic pieces that are cheap to verify and carry the most risk if they silently
-// regress: role/scope-based task visibility (userVisibleTasks), the Quick Filter pills (overdue/
-// unassigned/assigned-to-me), free-text search, and the KPI counts derived from the filtered set.
-// It does NOT touch the Create/Edit Task modals, drag-and-drop reorder, bulk actions, or the
-// Calendar view — each of those is its own, much larger unit better suited to a dedicated batch.
+import { clearTaskCreateRecovery, readTaskCreateRecovery } from '../lib/taskCreateRecovery';
+import { GENERIC_OTHER_TASK_TYPE_ID } from '../lib/taskTypePoints';
+import type { UserRecord, ClientRecord, TaskRecord, TaskAssigneeRecord, TaskTypeRecord } from '../types/database';
 
 vi.mock('./TaskCalendarView', () => ({ TaskCalendarView: () => null }));
 vi.mock('./KanbanColumn', () => ({
@@ -34,7 +27,6 @@ vi.mock('./TaskCommentThread', () => ({ TaskCommentThread: () => null }));
 vi.mock('./TaskAttachmentList', () => ({ TaskAttachmentList: () => null }));
 vi.mock('./TaskHistoryTab', () => ({ TaskHistoryTab: () => null }));
 vi.mock('./TaskAttachmentPicker', () => ({ TaskAttachmentPicker: () => null }));
-vi.mock('./SearchableMultiSelect', () => ({ SearchableMultiSelect: () => null }));
 vi.mock('./BriefFieldsReadOnly', () => ({ BriefFieldsReadOnly: () => null }));
 vi.mock('./DateRangeFilterControl', () => ({ DateRangeFilterControl: () => null }));
 
@@ -338,5 +330,222 @@ describe('CrossTeamTaskBoard — KPI counts reflect the active filters', () => {
     const taskAssignees = [{ id: 'ta1', task_id: 't1', user_id: 'agent1' } as TaskAssigneeRecord];
     renderBoard({ tasks, taskAssignees, currentUser: user({ id: 'me' }), currentUserId: 'me' });
     expect(screen.getByText('Unassigned (1)')).toBeInTheDocument();
+  });
+});
+
+const formUser = user({ id: 'form-user' });
+const secondClient = client({ id: 'c2', name: 'Desert Rose' });
+
+function renderTaskWorkflow(overrides: Partial<ComponentProps<typeof CrossTeamTaskBoard>> = {}) {
+  renderBoard({ clients: [client(), secondClient], currentUser: formUser, currentUserId: formUser.id, ...overrides });
+}
+
+function taskForm(heading: string) {
+  return within(screen.getByRole('heading', { name: heading }).closest('div.space-y-4')!);
+}
+
+function field(form: ReturnType<typeof within>, label: string) {
+  return within(form.getByText(label, { selector: 'label' }).parentElement!);
+}
+
+function change(input: HTMLElement, value: string) {
+  fireEvent.change(input, { target: { value } });
+}
+
+function fillNewTask(form: ReturnType<typeof within>) {
+  change(form.getByPlaceholderText('e.g., SEO Technical Audit or Campaign Launch'), '  Review landing page  ');
+  change(form.getByPlaceholderText('Provide technical specifications and deliverables...'), '  Check redirects  ');
+  const dueDate = field(form, 'Due Date:').getByDisplayValue(/^\d{4}-\d{2}-\d{2}$/);
+  change(dueDate, '2027-01-22');
+}
+
+function chooseClients(form: ReturnType<typeof within>, ...names: string[]) {
+  fireEvent.click(form.getByRole('button', { name: 'Select clients…' }));
+  const list = within(screen.getByRole('listbox'));
+  names.forEach((name) => fireEvent.click(list.getByRole('option', { name: new RegExp(name) })));
+  fireEvent.keyDown(list.getByRole('textbox'), { key: 'Escape' });
+}
+
+const scrollIntoView = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
+
+beforeAll(() => {
+  if (!scrollIntoView) {
+    Object.defineProperty(Element.prototype, 'scrollIntoView', { configurable: true, value: vi.fn() });
+  }
+});
+
+afterAll(() => {
+  if (!scrollIntoView) Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
+});
+
+afterEach(() => {
+  clearTaskCreateRecovery(formUser.id);
+  vi.restoreAllMocks();
+});
+
+describe('CrossTeamTaskBoard — task creation', () => {
+  it('requires a client selection and submits just the explicitly selected clients', async () => {
+    const onCreateTask = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({ onCreateTask });
+    fireEvent.click(screen.getByRole('button', { name: 'New Task' }));
+    const form = taskForm('Create New Task');
+    const submit = form.getByRole('button', { name: 'Create Task' });
+
+    fillNewTask(form);
+    fireEvent.click(submit);
+    expect(form.getAllByText(/at least one client/)[0]).toBeInTheDocument();
+    expect(onCreateTask).not.toHaveBeenCalled();
+
+    chooseClients(form, 'Desert Rose');
+    fireEvent.click(submit);
+    expect(await screen.findByText('1 task copy was created successfully.')).toBeInTheDocument();
+    expect(onCreateTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      clientIds: ['c2'], parentTaskId: null, title: 'Review landing page',
+      description: 'Check redirects', dueDate: '2027-01-22', status: undefined,
+    }));
+  });
+
+  it('requires an explanation for the generic Other type when no configured option matches the task', async () => {
+    const onCreateTask = vi.fn().mockResolvedValue(undefined);
+    const roleType: TaskTypeRecord = {
+      id: 'audit', label: 'SEO audit type', scope_type: 'role', scope_value: 'seo_agent',
+      is_other: false, is_active: true, sort_order: 0, points: 1,
+    };
+    renderTaskWorkflow({ onCreateTask, taskTypes: [roleType], taskDirectoryUsers: [formUser] });
+    fireEvent.click(screen.getByRole('button', { name: 'New Task' }));
+    const form = taskForm('Create New Task');
+    const submit = form.getByRole('button', { name: 'Create Task' });
+    fillNewTask(form);
+    chooseClients(form, 'Natural Glow');
+
+    fireEvent.click(submit);
+    expect(form.getAllByText('Task Type is required for this team.')[0]).toBeInTheDocument();
+    expect(form.queryByRole('option', { name: roleType.label })).not.toBeInTheDocument();
+    change(form.getByDisplayValue('-- Select a Task Type --'), GENERIC_OTHER_TASK_TYPE_ID);
+    expect(form.getByPlaceholderText('e.g., SEO Technical Audit or Campaign Launch')).toHaveValue('  Review landing page  ');
+    fireEvent.submit(submit.closest('form')!);
+    expect(form.getAllByText(/Please specify the task type/)[0]).toBeInTheDocument();
+    expect(onCreateTask).not.toHaveBeenCalled();
+
+    change(form.getByPlaceholderText('Describe the task type...'), '  Redirect review  ');
+    fireEvent.click(submit);
+    expect(await screen.findByText('1 task copy was created successfully.')).toBeInTheDocument();
+    expect(onCreateTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      taskType: GENERIC_OTHER_TASK_TYPE_ID, taskTypeOther: 'Redirect review', title: 'Review landing page',
+    }));
+  });
+
+  it('creates a subtask with the parent client and task ID', async () => {
+    const onCreateTask = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({ tasks: [task({ client_id: 'c2' })], onCreateTask });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(screen.getByText('Write SEO audit'));
+    fireEvent.click(screen.getByRole('button', { name: 'Add Subtask' }));
+    const form = taskForm('Add Subtask');
+
+    expect(form.getByText('Desert Rose')).toBeInTheDocument();
+    expect(form.queryByRole('button', { name: 'Select clients…' })).not.toBeInTheDocument();
+    fillNewTask(form);
+    fireEvent.click(form.getByRole('button', { name: 'Create Task' }));
+    expect(await screen.findByText('Subtask created successfully.')).toBeInTheDocument();
+    expect(onCreateTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      clientIds: ['c2'], parentTaskId: 't1', team: 'SEO',
+    }));
+  });
+
+  it('resumes a failed multi-client batch using the original ID and locked fields', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onCreateTask = vi.fn()
+      .mockRejectedValueOnce(new Error('Save unavailable'))
+      .mockImplementation(async ({ batchId }) => clearTaskCreateRecovery(formUser.id, batchId));
+    renderTaskWorkflow({ onCreateTask });
+    fireEvent.click(screen.getByRole('button', { name: 'New Task' }));
+    const form = taskForm('Create New Task');
+    fillNewTask(form);
+    chooseClients(form, 'Natural Glow', 'Desert Rose');
+    fireEvent.click(form.getByRole('button', { name: 'Create Task' }));
+
+    expect((await form.findAllByText('Failed to create task: Save unavailable'))[0]).toBeInTheDocument();
+    const savedBatch = readTaskCreateRecovery(formUser.id);
+    expect(savedBatch).toEqual(expect.objectContaining({
+      batchId: expect.any(String), input: expect.objectContaining({ clientIds: ['c1', 'c2'] }),
+    }));
+    fireEvent.click(form.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Resume batch' }));
+    const resumed = taskForm('Create New Task');
+    const title = resumed.getByPlaceholderText('e.g., SEO Technical Audit or Campaign Launch');
+    expect(title).toBeDisabled();
+    expect(title).toHaveValue('Review landing page');
+
+    fireEvent.click(resumed.getByRole('button', { name: 'Create Task' }));
+    expect(await screen.findByText('2 task copies were created successfully.')).toBeInTheDocument();
+    expect(onCreateTask).toHaveBeenCalledTimes(2);
+    expect(onCreateTask.mock.calls[1][0]).toEqual(onCreateTask.mock.calls[0][0]);
+    expect(readTaskCreateRecovery(formUser.id)).toBeNull();
+  });
+});
+
+describe('CrossTeamTaskBoard — task updates', () => {
+  it('validates, preserves legacy assignees and platforms, and updates the open details after retry', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const onUpdateTask = vi.fn().mockRejectedValueOnce(new Error('Update unavailable')).mockResolvedValue(undefined);
+    renderTaskWorkflow({
+      tasks: [task({ description: 'Original deliverables', assigned_to: 'legacy' })],
+      taskDirectoryUsers: [user({ id: 'legacy' })],
+      platforms: [{ id: 'platform-1', name: 'Website', active: true, sort_order: 0 }],
+      taskPlatformLinks: [{ task_id: 't1', platform_id: 'platform-1' }],
+      onUpdateTask,
+    });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(screen.getByText('Write SEO audit'));
+    fireEvent.click(within(screen.getByRole('table')).getByTitle('Edit Task'));
+    const form = taskForm('Edit Task');
+    const submit = form.getByRole('button', { name: 'Update Task' });
+    const title = field(form, 'Task Title:').getByRole('textbox');
+
+    change(title, '   ');
+    fireEvent.click(submit);
+    expect(form.getAllByText(/none can be cleared/)[0]).toBeInTheDocument();
+    expect(onUpdateTask).not.toHaveBeenCalled();
+
+    change(title, '  Updated audit  ');
+    fireEvent.click(submit);
+    expect((await form.findAllByText('Error updating task: Update unavailable'))[0]).toBeInTheDocument();
+    expect(title).toHaveValue('  Updated audit  ');
+    fireEvent.click(submit);
+    expect(await screen.findByRole('heading', { name: 'Updated audit' })).toBeInTheDocument();
+    expect(onUpdateTask).toHaveBeenCalledTimes(2);
+    expect(onUpdateTask).toHaveBeenLastCalledWith('t1', expect.objectContaining({
+      title: 'Updated audit', description: 'Original deliverables', status: 'todo', client_id: 'c1',
+    }), ['legacy'], [], ['platform-1']);
+  });
+
+  it('confirms bulk priority changes and reports a partial failure while clearing the selection', async () => {
+    const onUpdateTask = vi.fn()
+      .mockRejectedValueOnce(new Error('Task update unavailable'))
+      .mockResolvedValueOnce(undefined);
+    renderTaskWorkflow({
+      tasks: [task({ id: 't1', title: 'First task' }), task({ id: 't2', title: 'Second task' })],
+      onUpdateTask,
+    });
+    fireEvent.click(screen.getByText('Task List'));
+    const selectAll = screen.getByRole('checkbox', { name: 'Select all tasks' });
+    fireEvent.click(selectAll);
+    const toolbar = within(screen.getByText('2 task(s) selected').parentElement!.parentElement!.parentElement!);
+    fireEvent.click(toolbar.getByRole('button', { name: 'Priority' }));
+    change(toolbar.getByRole('combobox'), 'urgent');
+    fireEvent.click(toolbar.getByRole('button', { name: 'Apply' }));
+    expect(screen.getByText('Change priority to "Urgent" for 2 task(s)?')).toBeInTheDocument();
+    expect(onUpdateTask).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(await screen.findByRole('heading', { name: 'Change priority — result' })).toBeInTheDocument();
+    expect(screen.getByText('Succeeded 1')).toBeInTheDocument();
+    expect(screen.getByText('Failed 1')).toBeInTheDocument();
+    expect(screen.getByText(/Task update unavailable/)).toBeInTheDocument();
+    expect(onUpdateTask).toHaveBeenCalledTimes(2);
+    expect(onUpdateTask).toHaveBeenCalledWith('t1', { priority: 'urgent' });
+    expect(onUpdateTask).toHaveBeenCalledWith('t2', { priority: 'urgent' });
+    expect(selectAll).not.toBeChecked();
   });
 });

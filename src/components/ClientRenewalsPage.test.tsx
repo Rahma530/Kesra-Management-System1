@@ -1,9 +1,14 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react';
-import { describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { ClientRenewalsPage } from './ClientRenewalsPage';
 import type { UserRecord, ClientRecord, ClientRenewalPaymentRecord } from '../types/database';
+
+const { createSignedUrl } = vi.hoisted(() => ({
+  createSignedUrl: vi.fn(async (path: string) => ({ data: { signedUrl: `https://files.example/${path}` } })),
+}));
+vi.mock('../lib/supabase', () => ({ supabase: { storage: { from: () => ({ createSignedUrl }) } } }));
 
 // New test file: ClientRenewalsPage.tsx (5082 lines) — the AM Renewal page (Due/Achievements/New
 // Client/Upsell/Percentage/Team Performance tabs). No ClientDashboard or @dnd-kit dependency here
@@ -214,5 +219,262 @@ describe('ClientRenewalsPage — sub-tab segmented control', () => {
     });
     // 1 renewal + 1 upsell + 1 new-client registration + 0 percentage agreements = 3.
     expect(screen.getByText(/^Achievements \(/)).toHaveTextContent('Achievements (3)');
+  });
+});
+
+const contract = {
+  id: 'contract-1', client_id: 'c1', filename: 'agreement.pdf', storage_path: 'c1/agreement.pdf',
+  file_size: 100, mime_type: 'application/pdf', uploaded_by: 'agent1', uploaded_at: '2026-12-01T00:00:00Z',
+};
+const catalogOption = { id: 'custom-1', label: 'Newsletter', created_by: 'agent1', created_at: '2026-12-01T00:00:00Z' };
+
+function openWorkflow(overrides: Partial<ComponentProps<typeof ClientRenewalsPage>> = {}) {
+  const props = baseProps({
+    clients: [client({ services: ['seo'], contract_value: 1200, renewal_value: 900 })],
+    currentUser: user({ id: 'agent1' }),
+    ...overrides,
+  });
+  render(<ClientRenewalsPage {...props} />);
+  return props;
+}
+
+function popover(title: string) {
+  return within(screen.getByRole('heading', { name: `${title} — Natural Glow` }).parentElement!.parentElement!);
+}
+
+function openRegisteredEvent(name: 'Upsell' | 'Percentage') {
+  fireEvent.click(screen.getByRole('button', { name: 'Register Event' }));
+  fireEvent.click(screen.getByText(name, { selector: 'button span' }));
+  const search = screen.getByPlaceholderText('Search your clients...');
+  enter(search, 'natural');
+  fireEvent.click(within(search.parentElement!.parentElement!).getByRole('button', { name: 'Natural Glow' }));
+}
+
+function openPayment(name: 'Record Payment' | 'Add Payment') {
+  // The same row action appears in both the desktop and mobile layouts.
+  fireEvent.click(screen.getAllByRole('button', { name })[0]);
+  return popover(name);
+}
+
+function enter(input: HTMLElement, value: string) {
+  fireEvent.change(input, { target: { value } });
+}
+
+function attach(input: HTMLElement, file: File) {
+  fireEvent.change(input, { target: { files: [file] } });
+}
+
+function receipt() {
+  return new File(['fixture'], 'receipt.png', { type: 'image/png' });
+}
+
+beforeAll(() => {
+  vi.stubGlobal('URL', class extends URL {
+    static createObjectURL = vi.fn(() => 'blob:https://example.test/receipt');
+    static revokeObjectURL = vi.fn();
+  });
+});
+
+afterAll(() => { vi.unstubAllGlobals(); });
+
+describe('ClientRenewalsPage — recording payments', () => {
+  it('validates required payment fields in order and uploads the new contract before saving', async () => {
+    const props = openWorkflow({ clients: [client({ services: [] })] });
+    const form = openPayment('Record Payment');
+    const save = form.getByRole('button', { name: 'Record Payment' });
+    const screenshot = receipt();
+    const file = new File(['agreement'], 'new-agreement.pdf', { type: 'application/pdf' });
+
+    fireEvent.click(save);
+    expect(form.getByText('Renewal value is required.')).toBeInTheDocument();
+    enter(form.getByLabelText('Renewal Value'), '2000');
+    fireEvent.click(save);
+    expect(form.getByText('Amount paid is required.')).toBeInTheDocument();
+    enter(form.getByLabelText('Amount Paid Now'), '500');
+    fireEvent.click(save);
+    expect(form.getByText('A transfer screenshot is required.')).toBeInTheDocument();
+    attach(form.getByLabelText(/Transfer Screenshot/), screenshot);
+    fireEvent.click(save);
+    expect(form.getByText('The next renewal date is required.')).toBeInTheDocument();
+    enter(form.getByLabelText(/Next Renewal Date/), '2027-03-25');
+    fireEvent.click(save);
+    expect(form.getByText(/A contract file is required/)).toBeInTheDocument();
+    expect(props.onRecordRenewalPayment).not.toHaveBeenCalled();
+
+    const contractInput = [...form.getByText('Contract (required)').parentElement!.querySelectorAll('input')]
+      .find((input) => input.type === 'file')!;
+    attach(contractInput, file);
+    enter(form.getByLabelText('Paid To'), 'kesra');
+    enter(form.getByLabelText('Renewal Duration'), '3');
+    fireEvent.click(save);
+
+    await waitFor(() => expect(screen.queryByRole('heading', { name: /Record Payment —/ })).not.toBeInTheDocument());
+    expect(props.onUploadClientContract).toHaveBeenCalledExactlyOnceWith('c1', file);
+    expect(props.onRecordRenewalPayment).toHaveBeenCalledExactlyOnceWith('c1', {
+      renewalValue: 2000, amountPaid: 500, paymentChannel: 'kesra', renewalDurationMonths: 3,
+      transferScreenshot: screenshot, nextRenewalDate: '2027-03-25', newContract: file,
+    });
+    expect(props.onUploadClientContract.mock.invocationCallOrder[0]).toBeLessThan(props.onRecordRenewalPayment.mock.invocationCallOrder[0]);
+  });
+
+  it('prefills the current contract value and keeps the newest existing contract', async () => {
+    const old = { ...contract, id: 'old-contract', filename: 'old.pdf', storage_path: 'c1/old.pdf', uploaded_at: '2026-01-01T00:00:00Z' };
+    const props = openWorkflow({ clientContracts: [old, contract] });
+    const form = openPayment('Record Payment');
+
+    expect(form.getByLabelText('Renewal Value')).toHaveValue(1200);
+    expect(form.getByLabelText(/Next Renewal Date/)).toHaveValue('');
+    expect(form.getByRole('radio', { name: 'Keep existing contract' })).toBeChecked();
+    await waitFor(() => expect(createSignedUrl).toHaveBeenCalledWith(contract.storage_path, 300));
+    enter(form.getByLabelText('Amount Paid Now'), '300');
+    enter(form.getByLabelText(/Next Renewal Date/), '2027-01-25');
+    attach(form.getByLabelText(/Transfer Screenshot/), receipt());
+    fireEvent.click(form.getByRole('button', { name: 'Record Payment' }));
+
+    await waitFor(() => expect(props.onRecordRenewalPayment).toHaveBeenCalledWith('c1', expect.objectContaining({
+      renewalValue: 1200, amountPaid: 300, paymentChannel: 'mahdy', renewalDurationMonths: 1, newContract: null,
+    })));
+    expect(props.onUploadClientContract).not.toHaveBeenCalled();
+  });
+
+  it('shows a payment failure and leaves the entered data available for retry', async () => {
+    const onRecordRenewalPayment = vi.fn().mockRejectedValue({ message: 'Payment could not be saved.' });
+    openWorkflow({ clientContracts: [contract], onRecordRenewalPayment });
+    const form = openPayment('Record Payment');
+    enter(form.getByLabelText('Amount Paid Now'), '300');
+    enter(form.getByLabelText(/Next Renewal Date/), '2027-01-25');
+    attach(form.getByLabelText(/Transfer Screenshot/), receipt());
+    fireEvent.click(form.getByRole('button', { name: 'Record Payment' }));
+
+    expect(await form.findByText('Payment could not be saved.')).toBeInTheDocument();
+    expect(form.getByLabelText('Amount Paid Now')).toHaveValue(300);
+    expect(form.getByRole('button', { name: 'Record Payment' })).toBeEnabled();
+  });
+
+  it('adds a subsequent installment with its proof without starting a new renewal', async () => {
+    const props = openWorkflow({
+      clients: [client({ services: ['seo'], renewal_history_count: 1 })], clientRenewalPayments: [payment()],
+    });
+    fireEvent.click(screen.getByRole('button', { name: /^Renewal \(/ }));
+    const form = openPayment('Add Payment');
+    const save = form.getByRole('button', { name: 'Add Payment' });
+    const screenshot = receipt();
+
+    fireEvent.click(save);
+    expect(form.getByText('Amount paid is required.')).toBeInTheDocument();
+    enter(form.getByLabelText('Amount Paid Now'), '275');
+    fireEvent.click(save);
+    expect(form.getByText('A transfer screenshot is required.')).toBeInTheDocument();
+    attach(form.getByLabelText(/Transfer Screenshot/), screenshot);
+    await act(async () => { fireEvent.click(save); });
+
+    expect(props.onAddRenewalInstallment).toHaveBeenCalledExactlyOnceWith('c1', {
+      amountPaid: 275, paymentChannel: 'mahdy', transferScreenshot: screenshot,
+    });
+    expect(props.onRecordRenewalPayment).not.toHaveBeenCalled();
+    expect(screen.queryByRole('heading', { name: /Add Payment —/ })).not.toBeInTheDocument();
+  });
+});
+
+describe('ClientRenewalsPage — registering sales events', () => {
+  it.each([
+    { choice: 'media_buying', core: ['seo', 'media_buying'], other: ['graphic_design'], addedService: 'media_buying', addedOther: null },
+    { choice: 'custom:Newsletter', core: ['seo'], other: ['graphic_design', 'Newsletter'], addedService: null, addedOther: 'Newsletter' },
+  ])('logs the added value and classifies the chosen service ($choice)', async ({ choice, core, other, addedService, addedOther }) => {
+    const props = openWorkflow({ upsellServiceOptions: [catalogOption] });
+    openRegisteredEvent('Upsell');
+    const form = popover('Upsell');
+    const save = form.getByRole('button', { name: 'Add Upsell' });
+
+    fireEvent.click(save);
+    expect(form.getByText('Select a service to add.')).toBeInTheDocument();
+    expect(form.queryByRole('option', { name: /^SEO$/i })).not.toBeInTheDocument();
+    enter(form.getByLabelText('Add Service'), choice);
+    fireEvent.click(save);
+    expect(form.getByText('Enter the value this Upsell is adding.')).toBeInTheDocument();
+    enter(form.getByLabelText(/^Added Value/), '650');
+    await act(async () => { fireEvent.click(save); });
+
+    expect(props.onRecordUpsell).toHaveBeenCalledExactlyOnceWith('c1', {
+      services: core, other_services: other, added_value: 650, added_service: addedService,
+      added_other_service: addedOther, payment_channel: 'mahdy',
+    });
+    expect(screen.queryByRole('heading', { name: /Upsell —/ })).not.toBeInTheDocument();
+  });
+
+  it('lets agents add trimmed catalog labels and hides the removal control', async () => {
+    const props = openWorkflow({ upsellServiceOptions: [catalogOption] });
+    openRegisteredEvent('Upsell');
+    const form = popover('Upsell');
+    const label = form.getByPlaceholderText('e.g. Moderation');
+    const add = form.getByRole('button', { name: 'Add' });
+
+    fireEvent.click(add);
+    expect(form.getByText('Type a service name first.')).toBeInTheDocument();
+    enter(label, '  Creative Audit  ');
+    await act(async () => { fireEvent.click(add); });
+
+    expect(props.onAddUpsellServiceOption).toHaveBeenCalledExactlyOnceWith('Creative Audit');
+    expect(label).toHaveValue('');
+    expect(form.queryByTitle('Remove "Newsletter" from the catalog')).not.toBeInTheDocument();
+  });
+
+  it('validates percentage agreements and records the duration, percentage and receipt', async () => {
+    const callback = vi.fn().mockResolvedValue(undefined);
+    openWorkflow({ onRecordPercentageAgreement: callback });
+    openRegisteredEvent('Percentage');
+    const form = popover('Percentage Agreement');
+    const save = form.getByRole('button', { name: 'Record Agreement' });
+    const screenshot = receipt();
+
+    fireEvent.click(save);
+    expect(form.getByText('Enter a positive target value.')).toBeInTheDocument();
+    enter(form.getByLabelText('Target Value'), '50000');
+    enter(form.getByLabelText('Agreement Start Date'), '2026-12-01');
+    enter(form.getByPlaceholderText('e.g. 10'), '125');
+    fireEvent.click(save);
+    expect(form.getByText('Enter a percentage rate between 0 and 100.')).toBeInTheDocument();
+    enter(form.getByPlaceholderText('e.g. 10'), '10');
+    fireEvent.click(save);
+    expect(form.getByText('Upload the transfer proof screenshot.')).toBeInTheDocument();
+    expect(callback).not.toHaveBeenCalled();
+    attach(form.getByLabelText(/Transfer Screenshot/), screenshot);
+    await act(async () => { fireEvent.click(save); });
+
+    expect(callback).toHaveBeenCalledExactlyOnceWith('c1', {
+      targetValue: 50000, agreementStartDate: '2026-12-01', agreementEndDate: null, durationMonths: 1,
+      calculationMode: 'percentage', percentageRate: 10, commissionAmount: null, paymentChannel: 'mahdy',
+      contractId: null, transferScreenshot: screenshot,
+    });
+  });
+
+  it('validates date order and records a fixed commission with the existing contract', async () => {
+    const callback = vi.fn().mockResolvedValue(undefined);
+    openWorkflow({ clientContracts: [contract], onRecordPercentageAgreement: callback });
+    openRegisteredEvent('Percentage');
+    const form = popover('Percentage Agreement');
+    const save = form.getByRole('button', { name: 'Record Agreement' });
+    const start = form.getByLabelText('Agreement Start Date');
+
+    enter(form.getByLabelText('Target Value'), '50000');
+    enter(start, '2026-12-01');
+    fireEvent.click(form.getByRole('radio', { name: 'Exact end date' }));
+    fireEvent.click(form.getByRole('radio', { name: 'Fixed amount' }));
+    const end = Array.from(start.closest('label')!.parentElement!.querySelectorAll<HTMLInputElement>('input[type="date"]'))
+      .find(input => input !== start)!;
+    enter(end, '2026-11-30');
+    fireEvent.click(save);
+    expect(form.getByText('The end date cannot be before the start date.')).toBeInTheDocument();
+    enter(end, '2026-12-31');
+    enter(form.getByPlaceholderText('e.g. 3000'), '3250');
+    attach(form.getByLabelText(/Transfer Screenshot/), receipt());
+    fireEvent.click(form.getByRole('button', { name: 'View' }));
+    expect(await form.findByRole('link', { name: 'Open contract in a new tab' })).toHaveAttribute('href', 'https://files.example/c1/agreement.pdf');
+    await act(async () => { fireEvent.click(save); });
+
+    expect(callback).toHaveBeenCalledExactlyOnceWith('c1', expect.objectContaining({
+      agreementEndDate: '2026-12-31', durationMonths: null, calculationMode: 'fixed_amount',
+      percentageRate: null, commissionAmount: 3250, contractId: contract.id,
+    }));
   });
 });
