@@ -251,6 +251,37 @@ describe('client-portal-design-files execution', () => {
     expect(response.status).toBe(500);
     expect(await response.json()).toEqual({ error: 'Could not look up work logs.' });
   });
+
+  it('returns an empty list without looking up attachments when none of the work logs belong to design', async () => {
+    const from = fromTables({
+      client_portal_users: [query({ client_id: 'client-1' })],
+      daily_logs: [query([{ id: 'log-1', user_id: 'seo-user', date: '2026-01-01', linked_task_ids: [] }])],
+      users: [query([{ id: 'seo-user', team: 'SEO' }])],
+    });
+    mockClients({ from });
+
+    const response = await runEnabled('client-portal-design-files', {});
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ files: [] });
+    expect(from).not.toHaveBeenCalledWith('daily_log_attachments');
+  });
+
+  it('returns a controlled error without signing files when the attachment lookup fails', async () => {
+    const storageFrom = vi.fn();
+    mockClients({ from: fromTables({
+      client_portal_users: [query({ client_id: 'client-1' })],
+      daily_logs: [query([{ id: 'log-1', user_id: 'design-user', date: '2026-01-01', linked_task_ids: [] }])],
+      users: [query([{ id: 'design-user', team: 'Creative & Design' }])],
+      daily_log_attachments: [query(null, { message: 'Read failed' })],
+    }), storage: { from: storageFrom } });
+
+    const response = await runEnabled('client-portal-design-files', {});
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'Could not look up design files.' });
+    expect(storageFrom).not.toHaveBeenCalled();
+  });
 });
 
 describe('client-portal-login-remove execution', () => {
@@ -310,6 +341,35 @@ describe('client-portal-login-remove execution', () => {
     expect(response.status).toBe(403);
     expect(from).toHaveBeenCalledExactlyOnceWith('users');
   });
+
+  it('stops when the client record no longer exists', async () => {
+    const from = fromTables({ users: [query(actor)], clients: [query(null)] });
+    mockClients({ from });
+
+    const response = await runEnabled('client-portal-login-remove', input);
+
+    expect(response.status).toBe(404);
+    expect(await response.json()).toEqual({ error: 'Client not found.' });
+    expect(from).not.toHaveBeenCalledWith('client_portal_users');
+  });
+
+  it('reports a database cleanup failure after the linked Auth record was removed', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const removeRows = query(null, { message: 'Database unavailable' });
+    const from = fromTables({
+      users: [query(actor)], clients: [query({ id: input.clientId })],
+      client_portal_users: [query([{ id: 'row-1', auth_id: 'portal-auth' }]), removeRows],
+    });
+    const deleteUser = vi.fn().mockResolvedValue(result(null));
+    mockClients({ from, auth: { admin: { deleteUser } } });
+
+    const response = await runEnabled('client-portal-login-remove', input);
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'Could not remove the portal login.' });
+    expect(deleteUser).toHaveBeenCalledExactlyOnceWith('portal-auth');
+    expect(deleteUser.mock.invocationCallOrder[0]).toBeLessThan(removeRows.delete.mock.invocationCallOrder[0]);
+  });
 });
 
 describe('employee-impersonation execution', () => {
@@ -352,6 +412,33 @@ describe('employee-impersonation execution', () => {
     expect(response.status).toBe(409);
     expect(await response.json()).toEqual({ error: 'Linked Auth account is disabled.' });
     expect(generateLink).not.toHaveBeenCalled();
+  });
+
+  it('requires manual review when the employee’s Auth record cannot be resolved', async () => {
+    const from = fromTables({ users: [query(actor), query(employee)] });
+    const getUserById = vi.fn().mockResolvedValue(result({ user: null }));
+    const generateLink = vi.fn();
+    mockClients({ from, auth: { admin: { getUserById, generateLink } } });
+
+    const response = await runEnabled('employee-impersonation', input);
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: 'Linked Auth account requires manual review.' });
+    expect(generateLink).not.toHaveBeenCalled();
+    expect(from).not.toHaveBeenCalledWith('impersonation_sessions');
+  });
+
+  it('does not record an impersonation session when the link cannot be generated', async () => {
+    const from = fromTables({ users: [query(actor), query(employee)] });
+    const getUserById = vi.fn().mockResolvedValue(result({ user: linkedAuth }));
+    const generateLink = vi.fn().mockResolvedValue(result(null, { message: 'Link unavailable' }));
+    mockClients({ from, auth: { admin: { getUserById, generateLink } } });
+
+    const response = await runEnabled('employee-impersonation', input);
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'Could not generate an impersonation link.' });
+    expect(from).not.toHaveBeenCalledWith('impersonation_sessions');
   });
 });
 
@@ -406,6 +493,33 @@ describe('employee-invitation execution', () => {
     expect(response.status).toBe(409);
     expect(generateLink).not.toHaveBeenCalled();
   });
+
+  it('does not issue an invitation when linking an existing Auth account fails', async () => {
+    const link = query(null, { message: 'Write unavailable' });
+    const from = fromTables({ users: [query(actor), query({ ...employee, auth_id: null }), link] });
+    const listUsers = vi.fn().mockResolvedValue(result({ users: [linkedAuth] }));
+    const generateLink = vi.fn();
+    mockClients({ from, auth: { admin: { listUsers, generateLink } } });
+
+    const response = await runEnabled('employee-invitation', input, env);
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'Could not link the new Auth account to this employee.' });
+    expect(link.update).toHaveBeenCalledWith({ auth_id: employee.auth_id });
+    expect(generateLink).not.toHaveBeenCalled();
+  });
+
+  it('returns a controlled error when Auth cannot generate the recovery link', async () => {
+    const from = fromTables({ users: [query(actor), query(employee)] });
+    const getUserById = vi.fn().mockResolvedValue(result({ user: linkedAuth }));
+    const generateLink = vi.fn().mockResolvedValue(result(null, { message: 'Link unavailable' }));
+    mockClients({ from, auth: { admin: { getUserById, generateLink } } });
+
+    const response = await runEnabled('employee-invitation', input, env);
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({ error: 'Could not generate an invitation link.' });
+  });
 });
 
 describe('employee-test-account execution', () => {
@@ -441,6 +555,32 @@ describe('employee-test-account execution', () => {
     expect(await response.json()).toMatchObject({ status: 'ready', authId: protectedId,
       canGenerateTestPassword: false, testPasswordBlockReason: 'protected' });
     expect(updateUserById).not.toHaveBeenCalled();
+  });
+
+  it('rejects a password change for a protected test account', async () => {
+    const from = fromTables({ users: [query(actor), query({ ...employee, auth_id: protectedId })] });
+    const getUserById = vi.fn().mockResolvedValue(result({ user: { ...linkedAuth, id: protectedId } }));
+    const updateUserById = vi.fn();
+    mockClients({ from, auth: { admin: { getUserById, updateUserById } } });
+
+    const response = await runEnabled('employee-test-account', { action: 'generate_test_password', employeeId: employee.id }, protectedEnv);
+
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ error: "This employee's existing password is protected and cannot be changed here." });
+    expect(updateUserById).not.toHaveBeenCalled();
+  });
+
+  it('leaves an existing unlinked Auth account for manual review during test account setup', async () => {
+    const from = fromTables({ users: [query(actor), query(pendingEmployee)] });
+    const listUsers = vi.fn().mockResolvedValue(result({ users: [linkedAuth] }));
+    const createUser = vi.fn();
+    mockClients({ from, auth: { admin: { listUsers, createUser } } });
+
+    const response = await runEnabled('employee-test-account', { action: 'setup', employeeId: employee.id, password: 'mock-password-only' });
+
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: 'An unlinked Auth account already uses this email. Manual review is required.' });
+    expect(createUser).not.toHaveBeenCalled();
   });
 
   it('does not change a password if the employee linkage changed after the first read', async () => {
@@ -618,6 +758,28 @@ describe('ai-router execution', () => {
     expect(response.status).toBe(status);
     expect(rpc).toHaveBeenCalledTimes(permissionChecked ? 1 : 0);
     expect(from).not.toHaveBeenCalledWith('report_source_items');
+    expect(runRegistryTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { data: null, error: { message: 'Read failed' }, status: 503, body: {
+      error: 'Report source evidence is unavailable.', code: 'REPORT_SOURCES_READ_FAILED',
+    } },
+    { data: [{ source_kind: 'daily_log', source_date: '2026-01-01', snapshot: null }], error: null,
+      status: 422, body: { error: 'Saved report evidence cannot be safely rewritten.' } },
+  ])('does not dispatch a rewrite when saved evidence is unreadable or invalid ($status)', async ({ data, error, status, body }) => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const from = fromTables({
+      users: [query(actor)], report_content_versions: [query(savedVersion)], reports: [query(savedReport)],
+      report_source_items: [query(data, error)],
+    });
+    const rpc = vi.fn().mockResolvedValue(result(true));
+    mockClients({ from }, rpc);
+
+    const response = await runEnabled('ai-router', { task: 'REPORT_REWRITE', payload: rewrite });
+
+    expect(response.status).toBe(status);
+    expect(await response.json()).toEqual(body);
     expect(runRegistryTask).not.toHaveBeenCalled();
   });
 });
