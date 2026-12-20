@@ -1,16 +1,37 @@
 // @vitest-environment jsdom
 import type { ComponentProps } from 'react';
+import type { DndContextProps, DragEndEvent } from '@dnd-kit/core';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { render, screen, fireEvent, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { CrossTeamTaskBoard } from './CrossTeamTaskBoard';
 import { clearTaskCreateRecovery, readTaskCreateRecovery } from '../lib/taskCreateRecovery';
 import { GENERIC_OTHER_TASK_TYPE_ID } from '../lib/taskTypePoints';
+import { getOperationalTeams, type AssignableEmployee } from '../lib/departmentStaffing';
 import type { UserRecord, ClientRecord, TaskRecord, TaskAssigneeRecord, TaskTypeRecord } from '../types/database';
 
+const { captureDragContext, fetchAssignableEmployees } = vi.hoisted(() => ({
+  captureDragContext: vi.fn<(props: DndContextProps) => void>(),
+  fetchAssignableEmployees: vi.fn(async (_team: string): Promise<AssignableEmployee[]> => []),
+}));
+
+vi.mock('@dnd-kit/core', async (importOriginal) => {
+  const original = await importOriginal<typeof import('@dnd-kit/core')>();
+  return {
+    ...original,
+    DndContext: (props: DndContextProps) => {
+      captureDragContext(props);
+      return <original.DndContext {...props} />;
+    },
+  };
+});
+vi.mock('../lib/departmentStaffing', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../lib/departmentStaffing')>(),
+  fetchAssignableEmployees,
+}));
 vi.mock('./TaskCalendarView', () => ({ TaskCalendarView: () => null }));
 vi.mock('./KanbanColumn', () => ({
   KanbanColumn: (props: any) => (
-    <div data-testid={`kanban-column-${props.status}`}>
+    <div data-testid={`kanban-column-${props.column.id}`} data-reorder-enabled={props.canReorder}>
       {(props.tasks || []).map((t: TaskRecord) => (
         <div key={t.id}>{t.title}</div>
       ))}
@@ -380,6 +401,8 @@ afterAll(() => {
 
 afterEach(() => {
   clearTaskCreateRecovery(formUser.id);
+  captureDragContext.mockClear();
+  fetchAssignableEmployees.mockReset();
   vi.restoreAllMocks();
 });
 
@@ -547,5 +570,204 @@ describe('CrossTeamTaskBoard — task updates', () => {
     expect(onUpdateTask).toHaveBeenCalledWith('t1', { priority: 'urgent' });
     expect(onUpdateTask).toHaveBeenCalledWith('t2', { priority: 'urgent' });
     expect(selectAll).not.toBeChecked();
+  });
+});
+
+async function dropTask(activeId: string, overId: string | null) {
+  // Deliver a sensor result at the DndContext boundary. The board still renders the
+  // real context and sortable rows, so enabling and disabling the handles is observable.
+  const context = captureDragContext.mock.lastCall?.[0];
+  if (!context?.onDragEnd) throw new Error('Task drag context is missing');
+  const event = { active: { id: activeId }, over: overId === null ? null : { id: overId } } as DragEndEvent;
+  await act(async () => {
+    context.onDragStart?.(event);
+    context.onDragEnd?.(event);
+  });
+}
+
+describe('CrossTeamTaskBoard — drag and drop', () => {
+  const tasks = [
+    task({ id: 'audit', title: 'Audit', sort_order: 0 }),
+    task({ id: 'brief', title: 'Brief', sort_order: 1 }),
+    task({ id: 'check', title: 'Check', sort_order: 2 }),
+    task({ id: 'draft', title: 'Draft', sort_order: 3, status: 'in_progress' }),
+  ];
+
+  it('reorders within a Kanban column and writes only changed positions', async () => {
+    const onReorderTasks = vi.fn().mockResolvedValue(undefined);
+    const onUpdateTaskStatus = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({ tasks, onReorderTasks, onUpdateTaskStatus });
+    expect(screen.getByTestId('kanban-column-todo')).toHaveAttribute('data-reorder-enabled', 'true');
+    await dropTask('audit', 'brief');
+    expect(onReorderTasks).toHaveBeenCalledExactlyOnceWith([
+      { id: 'brief', sort_order: 0 }, { id: 'audit', sort_order: 1 },
+    ]);
+    expect(onUpdateTaskStatus).not.toHaveBeenCalled();
+  });
+
+  it.each(['draft', 'in_progress'])('changes status when dropped on another column or its task (%s)', async (target) => {
+    const onReorderTasks = vi.fn().mockResolvedValue(undefined);
+    const onUpdateTaskStatus = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({ tasks, onReorderTasks, onUpdateTaskStatus });
+    await dropTask('audit', target);
+    expect(onUpdateTaskStatus).toHaveBeenCalledExactlyOnceWith('audit', 'in_progress');
+    expect(onReorderTasks).not.toHaveBeenCalled();
+  });
+
+  it('reorders the flat table across statuses without changing task status', async () => {
+    const onReorderTasks = vi.fn().mockResolvedValue(undefined);
+    const onUpdateTaskStatus = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({ tasks, onReorderTasks, onUpdateTaskStatus });
+    fireEvent.click(screen.getByText('Task List'));
+    await dropTask('check', 'draft');
+    expect(onReorderTasks).toHaveBeenCalledExactlyOnceWith([
+      { id: 'draft', sort_order: 2 }, { id: 'check', sort_order: 3 },
+    ]);
+    expect(onUpdateTaskStatus).not.toHaveBeenCalled();
+  });
+
+  it('ignores cancelled drops, missing tasks and unchanged positions', async () => {
+    const onReorderTasks = vi.fn().mockResolvedValue(undefined);
+    const onUpdateTaskStatus = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({ tasks, onReorderTasks, onUpdateTaskStatus });
+    await dropTask('audit', null);
+    await dropTask('missing', 'todo');
+    await dropTask('audit', 'missing');
+    await dropTask('audit', 'audit');
+    await dropTask('audit', 'todo');
+    fireEvent.click(screen.getByText('Task List'));
+    await dropTask('audit', 'missing');
+    await dropTask('audit', 'audit');
+    expect(onReorderTasks).not.toHaveBeenCalled();
+    expect(onUpdateTaskStatus).not.toHaveBeenCalled();
+  });
+
+  it('disables reorder for a filtered board and a column-sorted table', async () => {
+    const onReorderTasks = vi.fn().mockResolvedValue(undefined);
+    const onUpdateTaskStatus = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({ tasks, onReorderTasks, onUpdateTaskStatus });
+    const search = screen.getByPlaceholderText('Search tasks, clients, team members...');
+    change(search, 'Audit');
+    expect(screen.getByTestId('kanban-column-todo')).toHaveAttribute('data-reorder-enabled', 'false');
+    await dropTask('audit', 'in_progress');
+    expect(onUpdateTaskStatus).toHaveBeenCalledExactlyOnceWith('audit', 'in_progress');
+    expect(onReorderTasks).not.toHaveBeenCalled();
+
+    change(search, '');
+    fireEvent.click(screen.getByText('Task List'));
+    const table = screen.getByRole('table');
+    expect(table.querySelectorAll('[aria-roledescription="draggable"]')).toHaveLength(tasks.length);
+    fireEvent.click(within(table).getByTitle('Sort by Task'));
+    expect(table.querySelector('[aria-roledescription="draggable"]')).not.toBeInTheDocument();
+    expect(onReorderTasks).not.toHaveBeenCalled();
+  });
+});
+
+describe('CrossTeamTaskBoard — changing assignees', () => {
+  const creator = user({ id: formUser.id, name: 'Task Creator' });
+  const member = user({ id: 'member', name: 'Existing Assignee' });
+  const teammate: AssignableEmployee = {
+    id: 'teammate', name: 'New Teammate', role: 'seo_agent', team: 'SEO', capacity_limit: 6,
+  };
+  const designer: AssignableEmployee = {
+    id: 'designer', name: 'Creative Teammate', role: 'graphic_designer', team: 'Creative & Design', capacity_limit: 6,
+  };
+
+  function showTaskAssignees(overrides: Partial<ComponentProps<typeof CrossTeamTaskBoard>> = {}) {
+    renderTaskWorkflow({
+      tasks: [task({ created_by: creator.id, assigned_to: member.id })],
+      initialOpenTaskId: 't1',
+      currentUser: creator,
+      taskDirectoryUsers: [creator, member],
+      ...overrides,
+    });
+    return within(screen.getByText('Assignees:', { selector: 'label' }).parentElement!);
+  }
+
+  async function openAssigneePicker(panel: ReturnType<typeof within>) {
+    fireEvent.click(panel.getByRole('button', { name: 'Add assignee' }));
+    fireEvent.click(await panel.findByRole('button', { name: 'Pick someone to add…' }));
+    return within(screen.getByRole('listbox'));
+  }
+
+  it('loads the roster lazily, excludes duplicate and ineligible choices, and retries adding to a legacy assignment', async () => {
+    fetchAssignableEmployees.mockResolvedValue([
+      { ...teammate, id: member.id, name: member.name },
+      teammate, { ...teammate, id: 'executive', name: 'Executive User', role: 'executive' },
+    ]);
+    const onUpdateTask = vi.fn().mockRejectedValueOnce(new Error('Assignment save failed')).mockResolvedValueOnce(undefined);
+    const onGetCapacitySnapshot = vi.fn().mockResolvedValue({ [teammate.id]: 2 });
+    const panel = showTaskAssignees({ onUpdateTask, onGetCapacitySnapshot });
+    // The create/edit forms preload their own teams. The Details picker loads the full roster on demand.
+    const rosterCallsBeforeOpening = fetchAssignableEmployees.mock.calls.length;
+    expect(onGetCapacitySnapshot).not.toHaveBeenCalled();
+    expect(panel.getByText(member.name)).toBeInTheDocument();
+
+    const roster = await openAssigneePicker(panel);
+    expect(fetchAssignableEmployees.mock.calls.slice(rosterCallsBeforeOpening).map(([team]) => team)).toEqual(getOperationalTeams());
+    const option = roster.getByRole('option', { name: /New Teammate/ });
+    expect(roster.getAllByRole('option')).toHaveLength(1);
+    await waitFor(() => expect(option).toHaveTextContent('2/6'));
+    fireEvent.click(option);
+    expect(await panel.findByText('Assignment save failed')).toBeInTheDocument();
+    fireEvent.click(roster.getByRole('option', { name: /New Teammate/ }));
+    await waitFor(() => expect(panel.queryByText('Assignment save failed')).not.toBeInTheDocument());
+    expect(onUpdateTask.mock.calls).toEqual([
+      ['t1', {}, [member.id, teammate.id]], ['t1', {}, [member.id, teammate.id]],
+    ]);
+  });
+
+  it('retains the creator and other members when removing one assignee', async () => {
+    const onUpdateTask = vi.fn().mockRejectedValueOnce(new Error('Removal failed')).mockResolvedValueOnce(undefined);
+    const other = user({ id: 'other', name: 'Other Assignee' });
+    const panel = showTaskAssignees({
+      onUpdateTask, taskDirectoryUsers: [creator, member, other],
+      taskAssignees: [creator, member, other].map((assignee) => ({
+        task_id: 't1', user_id: assignee.id, added_by: creator.id, created_at: '2026-12-03T00:00:00Z',
+      })),
+    });
+    expect(within(panel.getByText('(creator)').parentElement!).queryByTitle('Remove assignee')).not.toBeInTheDocument();
+    expect(panel.getAllByText('Assigned by Task Creator · 2026-12-03')).toHaveLength(3);
+    const remove = within(panel.getByText(member.name)).getByTitle('Remove assignee');
+    fireEvent.click(remove);
+    expect(await panel.findByText('Removal failed')).toBeInTheDocument();
+    fireEvent.click(remove);
+    await waitFor(() => expect(panel.queryByText('Removal failed')).not.toBeInTheDocument());
+    expect(onUpdateTask.mock.calls).toEqual([
+      ['t1', {}, [creator.id, other.id]], ['t1', {}, [creator.id, other.id]],
+    ]);
+  });
+
+  it('shows assignees without edit actions to a viewer outside the task', () => {
+    const onUpdateTask = vi.fn();
+    const panel = showTaskAssignees({ currentUser: user({ id: 'unrelated' }), onUpdateTask });
+    expect(panel.getByText(member.name)).toBeInTheDocument();
+    expect(panel.queryByRole('button', { name: 'Add assignee' })).not.toBeInTheDocument();
+    expect(panel.queryByTitle('Remove assignee')).not.toBeInTheDocument();
+    expect(onUpdateTask).not.toHaveBeenCalled();
+  });
+
+  it('offers a creative scheduling suggestion and writes the new date only after Apply', async () => {
+    fetchAssignableEmployees.mockResolvedValue([designer]);
+    const onGetServerToday = vi.fn().mockResolvedValue('2026-12-20');
+    const onGetUserScheduleLoad = vi.fn().mockResolvedValue({ loadByDate: {}, carriedOverCount: 1 });
+    const onUpdateTask = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('Schedule update failed'))
+      .mockResolvedValueOnce(undefined);
+    const panel = showTaskAssignees({ onGetServerToday, onGetUserScheduleLoad, onUpdateTask });
+    const roster = await openAssigneePicker(panel);
+    fireEvent.click(roster.getByRole('option', { name: /Creative Teammate/ }));
+    expect(await panel.findByText(/Suggested for Creative Teammate: 2026-12-20, 1\.33h/)).toBeInTheDocument();
+    expect(onGetUserScheduleLoad).toHaveBeenCalledWith(designer.id, '2026-12-20', '2027-02-18');
+    expect(onUpdateTask).toHaveBeenCalledExactlyOnceWith('t1', {}, [member.id, designer.id]);
+
+    const apply = panel.getByRole('button', { name: 'Apply' });
+    fireEvent.click(apply);
+    expect(await panel.findByText('Schedule update failed')).toBeInTheDocument();
+    fireEvent.click(apply);
+    await waitFor(() => expect(panel.queryByRole('button', { name: 'Apply' })).not.toBeInTheDocument());
+    expect(onUpdateTask).toHaveBeenCalledTimes(3);
+    expect(onUpdateTask).toHaveBeenLastCalledWith('t1', { due_date: '2026-12-20', estimated_hours: 1.33 });
   });
 });
