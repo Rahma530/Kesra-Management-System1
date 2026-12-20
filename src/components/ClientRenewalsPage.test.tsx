@@ -10,14 +10,6 @@ const { createSignedUrl } = vi.hoisted(() => ({
 }));
 vi.mock('../lib/supabase', () => ({ supabase: { storage: { from: () => ({ createSignedUrl }) } } }));
 
-// New test file: ClientRenewalsPage.tsx (5082 lines) — the AM Renewal page (Due/Achievements/New
-// Client/Upsell/Percentage/Team Performance tabs). No ClientDashboard or @dnd-kit dependency here
-// (confirmed via grep), so no large-embedded-child mock is needed; this file is self-contained.
-// This first batch covers the page's own core, pure logic — the pieces every tab and every row
-// depends on — without opening any of the heavier Record Payment/Upsell/Percentage popovers:
-// agent/team-lead/management visibility scoping (visibleAgentIds / amRenewalClients), the Due vs.
-// Achievements (Renewal) classification, and the sub-tab segmented control's own counts.
-
 function user(overrides: Partial<UserRecord> = {}): UserRecord {
   return {
     id: 'u1',
@@ -51,11 +43,14 @@ function payment(overrides: Partial<ClientRenewalPaymentRecord> = {}): ClientRen
     renewal_sequence: 1,
     amount_paid: 1000,
     payment_date: '2026-12-01',
-    payment_channel: 'bank_transfer',
+    payment_channel: 'mahdy',
+    renewal_value: 1200,
+    renewal_duration_months: 1,
+    transfer_screenshot_path: '',
     created_at: '2026-12-01T00:00:00Z',
     recorded_by: 'agent1',
     ...overrides,
-  } as ClientRenewalPaymentRecord;
+  };
 }
 
 function baseProps(overrides: Partial<ComponentProps<typeof ClientRenewalsPage>> = {}) {
@@ -476,5 +471,266 @@ describe('ClientRenewalsPage — registering sales events', () => {
       agreementEndDate: '2026-12-31', durationMonths: null, calculationMode: 'fixed_amount',
       percentageRate: null, commissionAmount: 3250, contractId: contract.id,
     }));
+  });
+});
+
+function setRenewalRange(from: string, to: string) {
+  enter(screen.getByLabelText('From'), from);
+  enter(screen.getByLabelText('To'), to);
+}
+
+function openRenewalTab() {
+  setRenewalRange('2026-11-24', '2026-12-23');
+  fireEvent.click(screen.getByRole('button', { name: /^Renewal \(/ }));
+}
+
+describe('ClientRenewalsPage — editing and deleting payment history', () => {
+  const paymentClient = client({ renewal_history_count: 1, services: ['seo'] });
+  const first = payment({ id: 'first', amount_paid: 250, payment_date: '2026-12-01' });
+  const latest = payment({
+    id: 'latest', amount_paid: 500, payment_date: '2026-12-03', created_at: '2026-12-03T12:00:00Z',
+    payment_channel: 'kesra', renewal_duration_months: 3, transfer_screenshot_path: 'c1/old-proof.png',
+  });
+
+  it('opens the latest payment for editing, validates the amounts, and saves the replacement files', async () => {
+    const props = openWorkflow({ clients: [paymentClient], clientContracts: [contract], clientRenewalPayments: [latest, first] });
+    openRenewalTab();
+    fireEvent.click(screen.getAllByTitle('Edit Renewal #1 payment')[0]);
+    const form = popover('Payment History');
+    const value = form.getByLabelText('Renewal value');
+    const paid = form.getByLabelText('Amount paid');
+    const save = form.getByRole('button', { name: 'Save' });
+    expect(value).toHaveValue(1200);
+    expect(paid).toHaveValue(500);
+    expect(form.getByLabelText('Paid to')).toHaveValue('kesra');
+    expect(form.getByLabelText('Renewal duration')).toHaveValue('3');
+
+    enter(value, '0');
+    fireEvent.click(save);
+    expect(form.getByText('Renewal value must be a positive amount.')).toBeInTheDocument();
+    enter(value, '1600');
+    enter(paid, '-5');
+    fireEvent.click(save);
+    expect(form.getByText('Amount paid must be a positive amount.')).toBeInTheDocument();
+    enter(paid, '650');
+    fireEvent.click(form.getByRole('radio', { name: 'Upload a new contract' }));
+    fireEvent.click(save);
+    expect(form.getByText(/Please choose a new contract file/)).toBeInTheDocument();
+    expect(props.onUpdateRenewalPayment).not.toHaveBeenCalled();
+
+    const screenshot = receipt();
+    const replacement = new File(['replacement'], 'replacement.pdf', { type: 'application/pdf' });
+    const editor = save.closest('div.space-y-2')!;
+    const [proofInput, contractInput] = editor.querySelectorAll<HTMLInputElement>('input[type="file"]');
+    attach(proofInput, screenshot);
+    attach(contractInput, replacement);
+    enter(form.getByLabelText('Paid to'), 'mahdy');
+    enter(form.getByLabelText('Renewal duration'), '6');
+    fireEvent.click(save);
+
+    await waitFor(() => expect(form.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument());
+    expect(props.onUploadClientContract).toHaveBeenCalledExactlyOnceWith('c1', replacement);
+    expect(props.onUpdateRenewalPayment).toHaveBeenCalledExactlyOnceWith('latest', {
+      renewalValue: 1600, amountPaid: 650, paymentChannel: 'mahdy', renewalDurationMonths: 6,
+      transferScreenshot: screenshot, newContract: replacement,
+    });
+    expect(props.onUploadClientContract.mock.invocationCallOrder[0]).toBeLessThan(
+      props.onUpdateRenewalPayment.mock.invocationCallOrder[0],
+    );
+  });
+
+  it('sorts history with newest first and keeps an edit available when saving fails', async () => {
+    const onUpdateRenewalPayment = vi.fn().mockRejectedValueOnce(new Error('Payment update failed')).mockResolvedValueOnce(undefined);
+    const props = openWorkflow({
+      clients: [paymentClient], clientContracts: [contract], clientRenewalPayments: [first, latest], onUpdateRenewalPayment,
+    });
+    openRenewalTab();
+    fireEvent.click(screen.getAllByTitle("View, edit or delete this client's logged payments")[0]);
+    const history = popover('Payment History');
+    expect(history.getAllByText(/^Renewal #1 ·/).map((row) => row.textContent)).toEqual([
+      'Renewal #1 · 2026-12-03', 'Renewal #1 · 2026-12-01',
+    ]);
+    fireEvent.click(history.getAllByRole('button', { name: 'Edit' })[1]);
+    const amount = history.getByLabelText('Amount paid');
+    enter(amount, '300');
+    const save = history.getByRole('button', { name: 'Save' });
+    fireEvent.click(save);
+    expect(await history.findByText('Payment update failed')).toBeInTheDocument();
+    expect(amount).toHaveValue(300);
+    fireEvent.click(save);
+    await waitFor(() => expect(history.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument());
+    expect(onUpdateRenewalPayment).toHaveBeenCalledTimes(2);
+    expect(onUpdateRenewalPayment).toHaveBeenLastCalledWith('first', {
+      renewalValue: 1200, amountPaid: 300, paymentChannel: 'mahdy', renewalDurationMonths: 1,
+      transferScreenshot: null, newContract: null,
+    });
+    expect(props.onUploadClientContract).not.toHaveBeenCalled();
+  });
+
+  it('only deletes after confirmation and targets the selected payment in each entry point', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValue(true);
+    try {
+      const onDeleteRenewalPayment = vi.fn()
+        .mockRejectedValueOnce(new Error('Latest payment could not be deleted'))
+        .mockRejectedValueOnce(new Error('Historical payment could not be deleted'))
+        .mockResolvedValueOnce(undefined);
+      openWorkflow({ clients: [paymentClient], clientRenewalPayments: [first, latest], onDeleteRenewalPayment });
+      openRenewalTab();
+      const removeLatest = screen.getAllByTitle('Delete Renewal #1 payment')[0];
+
+      fireEvent.click(removeLatest);
+      expect(onDeleteRenewalPayment).not.toHaveBeenCalled();
+      fireEvent.click(removeLatest);
+      expect((await screen.findAllByText('Latest payment could not be deleted'))[0]).toBeInTheDocument();
+      expect(onDeleteRenewalPayment).toHaveBeenCalledExactlyOnceWith('latest');
+
+      fireEvent.click(screen.getAllByTitle("View, edit or delete this client's logged payments")[0]);
+      const history = popover('Payment History');
+      const removeFirst = history.getAllByRole('button', { name: 'Delete' })[1];
+      fireEvent.click(removeFirst);
+      expect(await history.findByText('Historical payment could not be deleted')).toBeInTheDocument();
+      fireEvent.click(removeFirst);
+      await waitFor(() => expect(removeFirst).toBeEnabled());
+      expect(onDeleteRenewalPayment.mock.calls).toEqual([['latest'], ['first'], ['first']]);
+    } finally {
+      confirm.mockRestore();
+    }
+  });
+});
+
+describe('ClientRenewalsPage — full client history', () => {
+  function openFullHistory() {
+    fireEvent.click(screen.getAllByTitle("View this client's full renewal details: contract, invoices, duration, dates and payment method")[0]);
+    return within(screen.getByRole('heading', { name: 'Natural Glow — Full Details' }).parentElement!.parentElement!);
+  }
+
+  it('merges each renewal once, keeps its event date and proof, and uses metadata from its latest payment', async () => {
+    openWorkflow({
+      clientContracts: [contract],
+      clients: [client({
+        renewal_history_count: 1, am_renewal_registered_by: 'agent1',
+        created_at: '2026-11-24T12:00:00Z', am_renewal_registration_payment_channel: 'tabby',
+      })],
+      clientRenewalEventsByClientId: { c1: [{
+        id: 'e1', client_id: 'c1', completed_target_date: '2026-11-27', actual_renewal_date: '2026-11-28',
+        renewal_sequence: 1, created_at: '2026-11-28T00:00:00Z', recorded_by: 'agent1',
+        transfer_screenshot_path: 'c1/renewal-event.png',
+      }] },
+      clientRenewalPayments: [
+        payment({ id: 'old', transfer_screenshot_path: 'c1/old-payment.png' }),
+        payment({
+          id: 'new', created_at: '2026-12-05T00:00:00Z', payment_date: '2026-12-05',
+          renewal_duration_months: 6, payment_channel: 'kesra', transfer_screenshot_path: 'c1/new-payment.png',
+          new_contract_path: 'c1/renewal-contract.png',
+        }),
+      ],
+      clientUpsellEvents: [{
+        id: 'u1', client_id: 'c1', services_added: [], other_services_added: ['Newsletter'],
+        previous_renewal_value: 1200, added_value: 500, new_renewal_value: 1700,
+        payment_channel: 'mahdy', recorded_by: 'agent1', created_at: '2026-12-07T00:00:00Z',
+      }],
+    });
+    openRenewalTab();
+    const history = openFullHistory();
+    const rows = within(history.getByRole('columnheader', { name: 'Event' }).closest('table')!).getAllByRole('row').slice(1);
+    expect(rows.map(row => within(row).getAllByRole('cell')[0].textContent)).toEqual(['Upsell', 'Renewal #1', 'New Client']);
+    const renewal = within(rows[1]);
+    expect(renewal.getByText('2026-11-28')).toBeInTheDocument();
+    expect(renewal.getByText(/^6 months$/i)).toBeInTheDocument();
+    expect(renewal.getByText(/Kesra/i)).toBeInTheDocument();
+    expect(await renewal.findByRole('img', { name: 'Transfer screenshot' })).toHaveAttribute('src', 'https://files.example/c1/renewal-event.png');
+    expect(await renewal.findByRole('img', { name: 'Contract uploaded with this renewal' })).toHaveAttribute('src', 'https://files.example/c1/renewal-contract.png');
+    expect(within(rows[0]).getByText('Newsletter')).toBeInTheDocument();
+    expect(history.getByText('agreement.pdf')).toBeInTheDocument();
+  });
+
+  it('shows a clear empty state when the client has no events or contract', () => {
+    openWorkflow();
+    setRenewalRange('2026-12-01', '2026-12-31');
+    const history = openFullHistory();
+    expect(history.getByText('No contract on file for this client')).toBeInTheDocument();
+    expect(history.getByText(/No renewals, Upsells or New Client registration/)).toBeInTheDocument();
+  });
+});
+
+describe('ClientRenewalsPage — performance settings', () => {
+  const agent = user({ id: 'agent1', name: 'Account Manager' });
+  const management = user({ id: 'manager', role: 'executive' });
+
+  it('sums achieved amounts and targets over the selected cycles and edits only the first cycle', async () => {
+    const onSetEmployeeTarget = vi.fn().mockRejectedValueOnce(new Error('Target could not be saved')).mockResolvedValueOnce(undefined);
+    openWorkflow({
+      currentUser: management, users: [agent], canManageTargets: true, onSetEmployeeTarget,
+      clientRenewalPayments: [
+        payment({ id: 'dec', amount_paid: 500, payment_date: '2026-12-20' }),
+        payment({ id: 'jan', amount_paid: 300, payment_date: '2027-01-05' }),
+        payment({ id: 'nov', amount_paid: 999, payment_date: '2026-11-23' }),
+      ],
+      renewalEmployeeTargets: [
+        { id: 'dec-target', employee_id: agent.id, month: '2026-12-01', target_value: 600, set_by: management.id, created_at: '', updated_at: '' },
+        { id: 'jan-target', employee_id: agent.id, month: '2027-01-01', target_value: 700, set_by: management.id, created_at: '', updated_at: '' },
+      ],
+    });
+    setRenewalRange('2026-11-24', '2027-01-23');
+    fireEvent.click(screen.getByRole('button', { name: 'Team Performance' }));
+    const row = within(screen.getByRole('row', { name: /Account Manager/ }));
+    expect(row.getAllByRole('cell').slice(1, 3).map(cell => cell.textContent)).toEqual(['800', (1300).toLocaleString()]);
+    const draft = row.getByRole('spinbutton');
+    const save = row.getByRole('button', { name: 'Save' });
+    enter(draft, '-1');
+    fireEvent.click(save);
+    expect(row.getByText('Enter a target of 0 or more.')).toBeInTheDocument();
+    expect(onSetEmployeeTarget).not.toHaveBeenCalled();
+
+    enter(draft, '0');
+    fireEvent.click(save);
+    expect(await row.findByText('Target could not be saved')).toBeInTheDocument();
+    fireEvent.click(save);
+    expect(await row.findByText('Saved ✓')).toBeInTheDocument();
+    expect(onSetEmployeeTarget.mock.calls).toEqual([['agent1', '2026-12-01', 0], ['agent1', '2026-12-01', 0]]);
+  });
+
+  it('validates the overall target and supports keyboard save and cancel', async () => {
+    const onSetOverallTarget = vi.fn().mockRejectedValueOnce(new Error('Overall target failed')).mockResolvedValueOnce(undefined);
+    openWorkflow({ currentUser: management, users: [agent], canManageTargets: true, onSetOverallTarget });
+    setRenewalRange('2026-11-24', '2026-12-23');
+    const edit = () => fireEvent.click(screen.getByTitle("Click to edit this month's overall target"));
+    edit();
+    const draft = screen.getByRole('spinbutton');
+    enter(draft, '-1');
+    fireEvent.keyDown(draft, { key: 'Enter' });
+    expect(screen.getByText('Enter a target of 0 or more.')).toBeInTheDocument();
+    fireEvent.keyDown(draft, { key: 'Escape' });
+    expect(screen.queryByRole('spinbutton')).not.toBeInTheDocument();
+    expect(onSetOverallTarget).not.toHaveBeenCalled();
+
+    edit();
+    const reopened = screen.getByRole('spinbutton');
+    enter(reopened, '900');
+    fireEvent.keyDown(reopened, { key: 'Enter' });
+    expect(await screen.findByText('Overall target failed')).toBeInTheDocument();
+    fireEvent.keyDown(reopened, { key: 'Enter' });
+    expect(await screen.findByTitle("Click to edit this month's overall target")).toBeInTheDocument();
+    expect(onSetOverallTarget.mock.calls).toEqual([['2026-12-01', 900], ['2026-12-01', 900]]);
+  });
+
+  it('updates a service headcount after validation and a failed save', async () => {
+    const onSetServiceTeamSize = vi.fn().mockRejectedValueOnce(new Error('Headcount save failed')).mockResolvedValueOnce(undefined);
+    openWorkflow({ currentUser: management, users: [agent], onSetServiceTeamSize });
+    fireEvent.click(screen.getByRole('button', { name: 'Team Performance' }));
+    const row = within(screen.getByRole('row', { name: /^SEO\b/i }));
+    const draft = row.getByRole('spinbutton');
+    const save = row.getByRole('button', { name: 'Save' });
+    fireEvent.click(save);
+    expect(row.getByText('Enter 0 or more.')).toBeInTheDocument();
+    expect(onSetServiceTeamSize).not.toHaveBeenCalled();
+
+    enter(draft, '2');
+    fireEvent.click(save);
+    expect(await row.findByText('Headcount save failed')).toBeInTheDocument();
+    expect(draft).toHaveValue(2);
+    fireEvent.click(save);
+    expect(await row.findByText('Saved ✓')).toBeInTheDocument();
+    expect(onSetServiceTeamSize.mock.calls).toEqual([['seo', 2], ['seo', 2]]);
   });
 });
