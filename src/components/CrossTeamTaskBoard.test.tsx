@@ -42,7 +42,6 @@ vi.mock('./KanbanTaskCard', () => ({ KanbanTaskCardContent: () => null }));
 vi.mock('./TaskTypeManager', () => ({ TaskTypeManager: () => null }));
 vi.mock('./TaskTypeInlineManager', () => ({ TaskTypeInlineManager: () => null }));
 vi.mock('./PlatformManager', () => ({ PlatformManager: () => null }));
-vi.mock('./TaskDeleteConfirmModal', () => ({ TaskDeleteConfirmModal: () => null }));
 vi.mock('./SubtaskList', () => ({ SubtaskList: () => null }));
 vi.mock('./TaskCommentThread', () => ({ TaskCommentThread: () => null }));
 vi.mock('./TaskAttachmentList', () => ({ TaskAttachmentList: () => null }));
@@ -570,6 +569,158 @@ describe('CrossTeamTaskBoard — task updates', () => {
     expect(onUpdateTask).toHaveBeenCalledWith('t1', { priority: 'urgent' });
     expect(onUpdateTask).toHaveBeenCalledWith('t2', { priority: 'urgent' });
     expect(selectAll).not.toBeChecked();
+  });
+});
+
+describe('CrossTeamTaskBoard — permanent task deletion', () => {
+  const tasks = [
+    task({ id: 'parent', title: 'Parent audit', created_by: formUser.id }),
+    task({ id: 'child', title: 'Child audit', parent_task_id: 'parent' }),
+    task({ id: 'grandchild', title: 'Grandchild audit', parent_task_id: 'child' }),
+    task({ id: 'separate', title: 'Separate audit' }),
+    task({ id: 'untouched', title: 'Untouched audit' }),
+  ];
+  const taskComments = ['parent', 'grandchild', 'untouched'].map((taskId) => ({
+    id: `comment-${taskId}`, task_id: taskId, author_id: formUser.id, body: 'Review notes',
+    created_at: '2026-12-03T00:00:00Z',
+  }));
+  const taskAttachments = ['child', 'untouched'].map((taskId) => ({
+    id: `file-${taskId}`, task_id: taskId, storage_path: `${taskId}/audit.pdf`, filename: 'audit.pdf',
+    file_size: 12, mime_type: 'application/pdf', uploaded_by: formUser.id, uploaded_at: '2026-12-03T00:00:00Z',
+  }));
+  const singleHeading = 'Delete task permanently?';
+  const bulkHeading = 'Delete 2 tasks permanently?';
+
+  function renderDeletionBoard(overrides: Partial<ComponentProps<typeof CrossTeamTaskBoard>> = {}) {
+    renderTaskWorkflow({
+      tasks, taskComments, taskAttachments, currentUser: user({ id: formUser.id, role: 'executive' }),
+      ...overrides,
+    });
+    fireEvent.click(screen.getByText('Task List'));
+  }
+
+  function openTaskDetails(title: string) {
+    fireEvent.click(within(screen.getByRole('table')).getByText(title));
+  }
+
+  function selectTask(title: string) {
+    const checkbox = screen.getByRole('checkbox', { name: `Select ${title}` });
+    fireEvent.click(checkbox);
+    return checkbox;
+  }
+
+  it('requires the exact confirmation word and resets the prompt after cancellation', () => {
+    const onHardDeleteTasks = vi.fn();
+    renderDeletionBoard({ onHardDeleteTasks });
+    openTaskDetails('Parent audit');
+    fireEvent.click(screen.getByTitle('Delete Task'));
+    const modal = taskForm(singleHeading);
+    const confirm = modal.getByRole('button', { name: 'Delete Permanently' });
+    const input = modal.getByPlaceholderText('DELETE');
+    expect(confirm).toBeDisabled();
+    change(input, 'delete');
+    fireEvent.click(confirm);
+    expect(confirm).toBeDisabled();
+    change(input, 'DELETE');
+    expect(confirm).toBeEnabled();
+    fireEvent.click(modal.getByRole('button', { name: 'Cancel' }));
+
+    expect(screen.queryByRole('heading', { name: singleHeading })).not.toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Parent audit' })).toBeInTheDocument();
+    expect(onHardDeleteTasks).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTitle('Delete Task'));
+    expect(taskForm(singleHeading).getByPlaceholderText('DELETE')).toHaveValue('');
+    expect(taskForm(singleHeading).getByRole('button', { name: 'Delete Permanently' })).toBeDisabled();
+  });
+
+  it('previews nested dependencies, prevents duplicate requests, and keeps unrelated selections', async () => {
+    let finishDelete!: () => void;
+    const pendingDelete = new Promise<void>((resolve) => { finishDelete = resolve; });
+    const onHardDeleteTasks = vi.fn().mockReturnValue(pendingDelete);
+    renderDeletionBoard({ onHardDeleteTasks });
+    const parent = selectTask('Parent audit');
+    const unrelated = selectTask('Untouched audit');
+    openTaskDetails('Parent audit');
+    fireEvent.click(screen.getByTitle('Delete Task'));
+    const modal = taskForm(singleHeading);
+    expect(modal.getByText('Parent audit')).toBeInTheDocument();
+    expect(modal.getByText('2 subtasks')).toBeInTheDocument();
+    expect(modal.getByText('2 comments')).toBeInTheDocument();
+    expect(modal.getByText('1 attachment')).toBeInTheDocument();
+
+    const input = modal.getByPlaceholderText('DELETE');
+    change(input, ' DELETE ');
+    fireEvent.click(modal.getByRole('button', { name: 'Delete Permanently' }));
+    const deleting = await modal.findByRole('button', { name: 'Deleting...' });
+    expect(deleting).toBeDisabled();
+    expect(input).toBeDisabled();
+    expect(modal.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    fireEvent.click(deleting);
+    expect(onHardDeleteTasks).toHaveBeenCalledExactlyOnceWith(['parent']);
+
+    await act(async () => { finishDelete(); });
+    expect(screen.queryByRole('heading', { name: singleHeading })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Parent audit' })).not.toBeInTheDocument();
+    expect(parent).not.toBeChecked();
+    expect(unrelated).toBeChecked();
+  });
+
+  it('shows a bulk deletion error and retries the same selection on confirmation', async () => {
+    const onHardDeleteTasks = vi.fn()
+      .mockRejectedValueOnce({ message: 'Task records are locked', code: 'fixture-error' })
+      .mockResolvedValueOnce(undefined);
+    renderDeletionBoard({ currentUser: user({ role: 'head_of_technical' }), onHardDeleteTasks });
+    const parent = selectTask('Parent audit');
+    const separate = selectTask('Separate audit');
+    fireEvent.click(screen.getByRole('button', { name: 'Delete (2)' }));
+    const modal = taskForm(bulkHeading);
+    expect(modal.getByText('Parent audit')).toBeInTheDocument();
+    expect(modal.getByText('Separate audit')).toBeInTheDocument();
+    expect(modal.queryByText('Untouched audit')).not.toBeInTheDocument();
+    expect(modal.getByText('2 subtasks')).toBeInTheDocument();
+    expect(onHardDeleteTasks).not.toHaveBeenCalled();
+
+    change(modal.getByPlaceholderText('DELETE'), 'DELETE');
+    fireEvent.click(modal.getByRole('button', { name: 'Delete Permanently' }));
+    expect(await modal.findByText('Task records are locked')).toBeInTheDocument();
+    expect(parent).toBeChecked();
+    expect(separate).toBeChecked();
+    expect(modal.getByPlaceholderText('DELETE')).toHaveValue('DELETE');
+    fireEvent.click(modal.getByRole('button', { name: 'Delete Permanently' }));
+    await waitFor(() => expect(screen.queryByRole('heading', { name: bulkHeading })).not.toBeInTheDocument());
+    expect(onHardDeleteTasks.mock.calls).toEqual([
+      [['parent', 'separate']], [['parent', 'separate']],
+    ]);
+    expect(parent).not.toBeChecked();
+    expect(separate).not.toBeChecked();
+  });
+
+  it('shows a fallback for an unknown failure and clears it on reopening', async () => {
+    const onHardDeleteTasks = vi.fn().mockRejectedValue(undefined);
+    renderDeletionBoard({ onHardDeleteTasks });
+    openTaskDetails('Parent audit');
+    fireEvent.click(screen.getByTitle('Delete Task'));
+    const modal = taskForm(singleHeading);
+    change(modal.getByPlaceholderText('DELETE'), 'DELETE');
+    fireEvent.click(modal.getByRole('button', { name: 'Delete Permanently' }));
+    expect(await modal.findByText('Unable to delete the selected task(s).')).toBeInTheDocument();
+    fireEvent.click(modal.getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(screen.getByTitle('Delete Task'));
+    expect(taskForm(singleHeading).queryByText('Unable to delete the selected task(s).')).not.toBeInTheDocument();
+    expect(taskForm(singleHeading).getByRole('button', { name: 'Delete Permanently' })).toBeDisabled();
+    expect(onHardDeleteTasks).toHaveBeenCalledExactlyOnceWith(['parent']);
+  });
+
+  it('hides both deletion entry points from a task creator without delete permission', () => {
+    const onHardDeleteTasks = vi.fn();
+    renderDeletionBoard({ currentUser: formUser, onHardDeleteTasks });
+    selectTask('Parent audit');
+    expect(screen.getByText('1 task(s) selected')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete (1)' })).not.toBeInTheDocument();
+    openTaskDetails('Parent audit');
+    expect(screen.getByRole('heading', { name: 'Parent audit' })).toBeInTheDocument();
+    expect(screen.queryByTitle('Delete Task')).not.toBeInTheDocument();
+    expect(onHardDeleteTasks).not.toHaveBeenCalled();
   });
 });
 
