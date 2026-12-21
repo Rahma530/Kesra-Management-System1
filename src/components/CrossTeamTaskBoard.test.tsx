@@ -663,6 +663,101 @@ describe('CrossTeamTaskBoard — drag and drop', () => {
   });
 });
 
+describe('CrossTeamTaskBoard — task types when editing a task', () => {
+  const graphicDesigner = user({ id: 'designer', role: 'graphic_designer', team: 'Creative & Design' });
+  const videoEditor = user({ id: 'editor', role: 'video_editor', team: 'Creative & Design' });
+  const graphicType: TaskTypeRecord = {
+    id: 'logo-design', label: 'Logo Design', scope_type: 'role', scope_value: 'graphic_designer',
+    is_other: false, is_active: true, sort_order: 0, points: 1,
+  };
+  const videoType: TaskTypeRecord = {
+    ...graphicType, id: 'video-cut', label: 'Video Cut', scope_value: 'video_editor',
+  };
+
+  function openTaskTypeEditor(taskTypes: TaskTypeRecord[], overrides: Partial<TaskRecord> = {}) {
+    const onUpdateTask = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({
+      tasks: [task({
+        team: 'Creative & Design', description: 'Edit the product footage', assigned_to: videoEditor.id,
+        created_by: formUser.id, ...overrides,
+      })],
+      taskDirectoryUsers: [graphicDesigner, videoEditor],
+      taskTypes,
+      onUpdateTask,
+    });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(within(screen.getByRole('table')).getByTitle('Edit Task'));
+    const form = taskForm('Edit Task');
+    const typeField = form.getByText(/^Task Type/, { selector: 'label' }).parentElement!;
+    return {
+      form, typeField, select: within(typeField).getByRole('combobox'),
+      submit: form.getByRole('button', { name: 'Update Task' }), onUpdateTask,
+    };
+  }
+
+  it('requires a description for Other when types exist on the team but none match the assignee role', async () => {
+    const { form, typeField, select, submit, onUpdateTask } = openTaskTypeEditor([graphicType]);
+    expect(typeField).toHaveTextContent('(required)');
+    expect(within(select).getAllByRole('option').map(option => option.textContent)).toEqual([
+      '-- Select a Task Type --', 'Other',
+    ]);
+    fireEvent.click(submit);
+    expect(form.getAllByText('Task Type is required for this team.')).not.toHaveLength(0);
+    change(select, GENERIC_OTHER_TASK_TYPE_ID);
+    fireEvent.click(submit);
+    expect(form.getAllByText('Please specify the task type for the "Other" option.')).not.toHaveLength(0);
+    expect(onUpdateTask).not.toHaveBeenCalled();
+
+    change(form.getByPlaceholderText('Describe the task type...'), '  Product teaser  ');
+    fireEvent.click(submit);
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Edit Task' })).not.toBeInTheDocument());
+    expect(onUpdateTask).toHaveBeenCalledExactlyOnceWith('t1', expect.objectContaining({
+      task_type: GENERIC_OTHER_TASK_TYPE_ID, task_type_other: 'Product teaser',
+    }), [videoEditor.id], [], []);
+  });
+
+  it.each([
+    {
+      label: 'a previously saved generic Other', taskType: GENERIC_OTHER_TASK_TYPE_ID, option: 'Other',
+      additionalTypes: [] as TaskTypeRecord[], description: 'Product teaser',
+    },
+    {
+      label: 'an inactive saved type', taskType: 'legacy-cut', option: 'Legacy Cut (inactive)',
+      additionalTypes: [{ ...videoType, id: 'legacy-cut', label: 'Legacy Cut', is_active: false }], description: null,
+    },
+  ])('preserves $label when a matching active type is available', async ({ taskType, option, additionalTypes, description }) => {
+    const { form, select, submit, onUpdateTask } = openTaskTypeEditor([graphicType, videoType, ...additionalTypes], {
+      task_type: taskType, task_type_other: description,
+    });
+    expect(select).toHaveValue(taskType);
+    expect(within(select).getByRole('option', { name: option })).toBeInTheDocument();
+    expect(within(select).getByRole('option', { name: 'Video Cut' })).toBeInTheDocument();
+    expect(within(select).queryByRole('option', { name: 'Logo Design' })).not.toBeInTheDocument();
+    if (description) {
+      expect(form.getByPlaceholderText('Describe the task type...')).toHaveValue(description);
+    }
+    fireEvent.click(submit);
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Edit Task' })).not.toBeInTheDocument());
+    expect(onUpdateTask).toHaveBeenCalledExactlyOnceWith('t1', expect.objectContaining({
+      task_type: taskType, task_type_other: description,
+    }), [videoEditor.id], [], []);
+  });
+
+  it('keeps the type optional when the team has no active task types', async () => {
+    const { typeField, select, submit, onUpdateTask } = openTaskTypeEditor([
+      { ...graphicType, is_active: false },
+      { ...graphicType, id: 'seo-type', scope_type: 'team', scope_value: 'SEO' },
+    ]);
+    expect(typeField).toHaveTextContent('(optional)');
+    expect(within(select).getAllByRole('option').map(option => option.textContent)).toEqual(['-- No Task Type --']);
+    fireEvent.click(submit);
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Edit Task' })).not.toBeInTheDocument());
+    expect(onUpdateTask).toHaveBeenCalledExactlyOnceWith('t1', expect.objectContaining({
+      task_type: null, task_type_other: null,
+    }), [videoEditor.id], [], []);
+  });
+});
+
 describe('CrossTeamTaskBoard — changing assignees', () => {
   const creator = user({ id: formUser.id, name: 'Task Creator' });
   const member = user({ id: 'member', name: 'Existing Assignee' });
