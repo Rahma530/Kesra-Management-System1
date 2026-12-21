@@ -572,7 +572,7 @@ describe('CrossTeamTaskBoard — task updates', () => {
   });
 });
 
-describe('CrossTeamTaskBoard — bulk status, due date and move', () => {
+describe('CrossTeamTaskBoard — bulk actions', () => {
   const selectedTasks = [
     task({ id: 'first', title: 'First audit' }),
     task({ id: 'second', title: 'Second audit' }),
@@ -585,7 +585,7 @@ describe('CrossTeamTaskBoard — bulk status, due date and move', () => {
     return selectAll;
   }
 
-  function bulkPanel(name: 'Status' | 'Due date' | 'Move', selected = 2) {
+  function bulkPanel(name: 'Status' | 'Due date' | 'Move' | 'Assignees' | 'Duplicate', selected = 2) {
     const selectionLabel = screen.getByText(`${selected} task(s) selected`);
     const toolbar = within(selectionLabel.parentElement!.parentElement!.parentElement!);
     fireEvent.click(toolbar.getByRole('button', { name }));
@@ -707,6 +707,107 @@ describe('CrossTeamTaskBoard — bulk status, due date and move', () => {
     change(move.getByDisplayValue('Client: no change'), 'c2');
     expect(move.getByRole('button', { name: 'Apply' })).toBeDisabled();
     expect(screen.queryByRole('heading', { name: 'Confirm bulk action' })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { mode: 'add', label: 'Add', firstIds: ['picked', 'existing'], secondIds: ['existing', 'picked'] },
+    { mode: 'replace', label: 'Replace', firstIds: ['picked'], secondIds: ['picked'] },
+    { mode: 'remove', label: 'Remove', firstIds: ['existing'], secondIds: ['existing'] },
+  ])('applies the $mode operation to each eligible task using its current assignees', async ({ mode, label, firstIds, secondIds }) => {
+    fetchAssignableEmployees.mockResolvedValue([
+      { id: 'picked', name: 'Picked Teammate', role: 'seo_agent', team: 'SEO', capacity_limit: null },
+    ]);
+    const onUpdateTask = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({
+      tasks: [
+        { ...selectedTasks[0], created_by: formUser.id, assigned_to: 'stale-assignee' },
+        { ...selectedTasks[1], created_by: formUser.id, assigned_to: 'existing' },
+        task({ id: 'outside', title: 'Other team audit', created_by: 'other' }),
+      ],
+      taskAssignees: [{ task_id: 'first', user_id: 'picked' }, { task_id: 'first', user_id: 'existing' }],
+      onUpdateTask,
+    });
+    const selectAll = selectAllTasks();
+    const panel = bulkPanel('Assignees', 3);
+    const apply = panel.getByRole('button', { name: 'Apply' });
+    expect(apply).toBeDisabled();
+    fireEvent.click(panel.getByRole('button', { name: mode }));
+    fireEvent.click(await panel.findByRole('button', { name: 'Pick people…' }));
+    const picker = within(screen.getByRole('listbox'));
+    expect(picker.getAllByRole('option')).toHaveLength(1);
+    fireEvent.click(picker.getByRole('option', { name: /Picked Teammate/ }));
+    fireEvent.click(apply);
+    expect(taskForm('Confirm bulk action').getByText(`${label} 1 assignee(s) on 3 task(s)?`)).toBeInTheDocument();
+    expect(onUpdateTask).not.toHaveBeenCalled();
+
+    const result = await confirmBulkAction('Update assignees');
+    expect(result.getByText('Succeeded 2')).toBeInTheDocument();
+    expect(result.getByText('Skipped 1')).toBeInTheDocument();
+    expect(result.getByText(/Other team audit: You do not have permission to modify/)).toBeInTheDocument();
+    expect(onUpdateTask).toHaveBeenCalledTimes(2);
+    expect(onUpdateTask).toHaveBeenCalledWith('first', {}, firstIds);
+    expect(onUpdateTask).toHaveBeenCalledWith('second', {}, secondIds);
+    expect(selectAll).not.toBeChecked();
+  });
+
+  it.each([false, true])('honors the Include subtasks option (%s) and continues after a duplication failure', async (includeSubtasks) => {
+    const onDuplicateTask = vi.fn(async (id: string) => {
+      if (id === 'first') throw new Error('Could not create copy');
+    });
+    renderTaskWorkflow({
+      tasks: [...selectedTasks, task({ id: 'child', title: 'Child audit', parent_task_id: 'first' })],
+      onDuplicateTask,
+    });
+    const selectAll = selectAllTasks();
+    const panel = bulkPanel('Duplicate');
+    const checkbox = panel.getByRole('checkbox', { name: 'Include subtasks' });
+    expect(checkbox).not.toBeChecked();
+    if (includeSubtasks) fireEvent.click(checkbox);
+    const apply = panel.getByRole('button', { name: 'Apply' });
+    fireEvent.click(apply);
+    const confirmation = taskForm('Confirm bulk action');
+    const scope = includeSubtasks ? ', including their subtasks' : '';
+    expect(confirmation.getByText(
+      `Duplicate 2 task(s)${scope}? Comments, attachments, and the Done Link are never copied; status starts at To Do.`,
+    )).toBeInTheDocument();
+    fireEvent.click(confirmation.getByRole('button', { name: 'Cancel' }));
+    expect(onDuplicateTask).not.toHaveBeenCalled();
+    expect(selectAll).toBeChecked();
+    fireEvent.click(apply);
+
+    const result = await confirmBulkAction('Duplicate');
+    expect(result.getByText('Succeeded 1')).toBeInTheDocument();
+    expect(result.getByText('Failed 1')).toBeInTheDocument();
+    expect(result.getByText('First audit: Could not create copy')).toBeInTheDocument();
+    expect(onDuplicateTask).toHaveBeenCalledTimes(2);
+    expect(onDuplicateTask).toHaveBeenCalledWith('first', includeSubtasks);
+    expect(onDuplicateTask).toHaveBeenCalledWith('second', includeSubtasks);
+    expect(selectAll).not.toBeChecked();
+  });
+
+  it('reports duplication as skipped for a sales user', async () => {
+    const onDuplicateTask = vi.fn();
+    renderTaskWorkflow({ tasks: selectedTasks, currentUser: user({ id: formUser.id, role: 'sales' }), onDuplicateTask });
+    selectAllTasks();
+    fireEvent.click(bulkPanel('Duplicate').getByRole('button', { name: 'Apply' }));
+    const result = await confirmBulkAction('Duplicate');
+    expect(result.getByText('Succeeded 0')).toBeInTheDocument();
+    expect(result.getByText('Skipped 2')).toBeInTheDocument();
+    expect(result.getByText('First audit: sales may not create tasks.')).toBeInTheDocument();
+    expect(onDuplicateTask).not.toHaveBeenCalled();
+  });
+
+  it('keeps the selection and prevents writes when the 100-task limit is exceeded', async () => {
+    const onDuplicateTask = vi.fn();
+    const tasks = Array.from({ length: 101 }, (_, index) => task({ id: `task-${index}`, title: `Audit ${index}` }));
+    renderTaskWorkflow({ tasks, onDuplicateTask });
+    const selectAll = selectAllTasks();
+    const panel = bulkPanel('Duplicate', 101);
+    fireEvent.click(panel.getByRole('button', { name: 'Apply' }));
+    fireEvent.click(taskForm('Confirm bulk action').getByRole('button', { name: 'Confirm' }));
+    expect(await panel.findByText('You can act on at most 100 tasks at once (101 selected).')).toBeInTheDocument();
+    expect(selectAll).toBeChecked();
+    expect(onDuplicateTask).not.toHaveBeenCalled();
   });
 });
 
