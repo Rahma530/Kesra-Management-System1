@@ -9,9 +9,14 @@ import { GENERIC_OTHER_TASK_TYPE_ID } from '../lib/taskTypePoints';
 import { getOperationalTeams, type AssignableEmployee } from '../lib/departmentStaffing';
 import type { UserRecord, ClientRecord, TaskRecord, TaskAssigneeRecord, TaskTypeRecord } from '../types/database';
 
-const { captureDragContext, fetchAssignableEmployees } = vi.hoisted(() => ({
+const {
+  captureDragContext, fetchAssignableEmployees, fetchTaskEvents, fetchLegacyTaskActivities, fetchLegacyTaskAssigneeLog,
+} = vi.hoisted(() => ({
   captureDragContext: vi.fn<(props: DndContextProps) => void>(),
   fetchAssignableEmployees: vi.fn(async (_team: string): Promise<AssignableEmployee[]> => []),
+  fetchTaskEvents: vi.fn<typeof import('../lib/taskOperations').fetchTaskEvents>(),
+  fetchLegacyTaskActivities: vi.fn<typeof import('../lib/taskOperations').fetchLegacyTaskActivities>(),
+  fetchLegacyTaskAssigneeLog: vi.fn<typeof import('../lib/taskOperations').fetchLegacyTaskAssigneeLog>(),
 }));
 
 vi.mock('@dnd-kit/core', async (importOriginal) => {
@@ -27,6 +32,12 @@ vi.mock('@dnd-kit/core', async (importOriginal) => {
 vi.mock('../lib/departmentStaffing', async (importOriginal) => ({
   ...await importOriginal<typeof import('../lib/departmentStaffing')>(),
   fetchAssignableEmployees,
+}));
+vi.mock('../lib/taskOperations', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../lib/taskOperations')>(),
+  fetchTaskEvents,
+  fetchLegacyTaskActivities,
+  fetchLegacyTaskAssigneeLog,
 }));
 vi.mock('./TaskCalendarView', () => ({ TaskCalendarView: () => null }));
 vi.mock('./KanbanColumn', () => ({
@@ -45,7 +56,6 @@ vi.mock('./PlatformManager', () => ({ PlatformManager: () => null }));
 vi.mock('./SubtaskList', () => ({ SubtaskList: () => null }));
 vi.mock('./TaskCommentThread', () => ({ TaskCommentThread: () => null }));
 vi.mock('./TaskAttachmentList', () => ({ TaskAttachmentList: () => null }));
-vi.mock('./TaskHistoryTab', () => ({ TaskHistoryTab: () => null }));
 vi.mock('./TaskAttachmentPicker', () => ({ TaskAttachmentPicker: () => null }));
 vi.mock('./BriefFieldsReadOnly', () => ({ BriefFieldsReadOnly: () => null }));
 vi.mock('./DateRangeFilterControl', () => ({ DateRangeFilterControl: () => null }));
@@ -402,7 +412,118 @@ afterEach(() => {
   clearTaskCreateRecovery(formUser.id);
   captureDragContext.mockClear();
   fetchAssignableEmployees.mockReset();
+  fetchTaskEvents.mockReset();
+  fetchLegacyTaskActivities.mockReset();
+  fetchLegacyTaskAssigneeLog.mockReset();
   vi.restoreAllMocks();
+});
+
+describe('CrossTeamTaskBoard — task history and Done Link', () => {
+  const taskTitle = 'Audit delivery';
+  const taskId = 'audit';
+  const event = {
+    id: 'event', task_id: taskId, actor_id: null, event_type: 'status_changed' as const,
+    old_value: 'todo', new_value: 'in_progress', created_at: '2026-12-03T12:00:00Z',
+  };
+  const activity = {
+    id: 'activity', user_id: 'author', action_type: 'complete' as const, target_type: 'task' as const,
+    target_id: taskId, target_name: taskTitle, created_at: '2026-12-02T12:00:00Z',
+  };
+
+  function openDetails(overrides: Partial<ComponentProps<typeof CrossTeamTaskBoard>> = {}, taskFields: Partial<TaskRecord> = {}) {
+    renderTaskWorkflow({ tasks: [task({ id: taskId, title: taskTitle, ...taskFields })], initialOpenTaskId: taskId, ...overrides });
+    return taskForm(taskTitle);
+  }
+
+  it('loads both histories only after opening History and retries the event feed independently', async () => {
+    fetchTaskEvents.mockRejectedValueOnce(new Error('Task event feed unavailable')).mockResolvedValueOnce([event]);
+    fetchLegacyTaskActivities.mockResolvedValue([activity]);
+    fetchLegacyTaskAssigneeLog.mockResolvedValue([]);
+    const details = openDetails();
+    expect(fetchTaskEvents).not.toHaveBeenCalled();
+    expect(fetchLegacyTaskActivities).not.toHaveBeenCalled();
+    expect(fetchLegacyTaskAssigneeLog).not.toHaveBeenCalled();
+
+    fireEvent.click(details.getByRole('button', { name: 'History' }));
+    expect(await details.findByText('Task event feed unavailable')).toBeInTheDocument();
+    expect(await details.findByText('Task completed')).toBeInTheDocument();
+    expect(fetchTaskEvents).toHaveBeenCalledExactlyOnceWith(taskId);
+    expect(fetchLegacyTaskActivities).toHaveBeenCalledExactlyOnceWith(taskId);
+    expect(fetchLegacyTaskAssigneeLog).toHaveBeenCalledExactlyOnceWith(taskId);
+    fireEvent.click(details.getByRole('button', { name: 'إعادة المحاولة' }));
+    expect(await details.findByText(/غيّر الحالة من To Do إلى In Progress/)).toBeInTheDocument();
+    expect(details.getByText('Task completed')).toBeInTheDocument();
+    expect(fetchTaskEvents.mock.calls).toEqual([[taskId], [taskId]]);
+    expect(fetchLegacyTaskActivities).toHaveBeenCalledTimes(1);
+    expect(fetchLegacyTaskAssigneeLog).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the event feed visible and reloads both legacy sources on legacy retry', async () => {
+    fetchTaskEvents.mockResolvedValue([event]);
+    fetchLegacyTaskActivities.mockResolvedValue([activity]);
+    fetchLegacyTaskAssigneeLog.mockRejectedValueOnce(new Error('Older history unavailable')).mockResolvedValueOnce([]);
+    const details = openDetails();
+    fireEvent.click(details.getByRole('button', { name: 'History' }));
+    expect(await details.findByText('Older history unavailable')).toBeInTheDocument();
+    expect(await details.findByText(/غيّر الحالة من To Do إلى In Progress/)).toBeInTheDocument();
+
+    fireEvent.click(details.getByRole('button', { name: 'إعادة المحاولة' }));
+    expect(await details.findByText('Task completed')).toBeInTheDocument();
+    expect(fetchTaskEvents).toHaveBeenCalledExactlyOnceWith(taskId);
+    expect(fetchLegacyTaskActivities.mock.calls).toEqual([[taskId], [taskId]]);
+    expect(fetchLegacyTaskAssigneeLog.mock.calls).toEqual([[taskId], [taskId]]);
+  });
+
+  it('ignores a pending history response after leaving and reopening History', async () => {
+    let finishFirstRequest!: (rows: [typeof event]) => void;
+    fetchTaskEvents
+      .mockReturnValueOnce(new Promise((resolve) => { finishFirstRequest = resolve; }))
+      .mockResolvedValueOnce([]);
+    fetchLegacyTaskActivities.mockResolvedValue([]);
+    fetchLegacyTaskAssigneeLog.mockResolvedValue([]);
+    const details = openDetails();
+    fireEvent.click(details.getByRole('button', { name: 'History' }));
+    expect(await details.findByText('جارٍ تحميل السجل...')).toBeInTheDocument();
+    fireEvent.click(details.getByRole('button', { name: 'Details' }));
+    fireEvent.click(details.getByRole('button', { name: 'History' }));
+    expect(await details.findByText('لا يوجد سجل بعد')).toBeInTheDocument();
+    await act(async () => { finishFirstRequest([event]); });
+    expect(details.getByText('لا يوجد سجل بعد')).toBeInTheDocument();
+    expect(details.queryByText(/غيّر الحالة من To Do إلى In Progress/)).not.toBeInTheDocument();
+    expect(fetchTaskEvents.mock.calls).toEqual([[taskId], [taskId]]);
+  });
+
+  it('saves trimmed multiline deliverable links and clears them with a null update', async () => {
+    const onUpdateTask = vi.fn().mockResolvedValue(undefined);
+    const firstLink = 'https://files.example/brief';
+    const secondLink = 'https://files.example/delivery';
+    const details = openDetails({ onUpdateTask }, { status: 'in_progress' });
+    const input = details.getByPlaceholderText(/Link\(s\) to the finished work/);
+    const links = within(input.parentElement!.parentElement!);
+    expect(links.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+    change(input, `  ${firstLink}\n\n${secondLink}  `);
+    fireEvent.click(links.getByRole('button', { name: 'Save' }));
+    expect(await links.findByRole('link', { name: firstLink })).toHaveAttribute('href', firstLink);
+    expect(links.getByRole('link', { name: secondLink })).toHaveAttribute('href', secondLink);
+    expect(onUpdateTask).toHaveBeenCalledExactlyOnceWith(taskId, { done_link: `${firstLink}\n\n${secondLink}` });
+
+    change(input, '   ');
+    fireEvent.click(links.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(links.queryByRole('link')).not.toBeInTheDocument());
+    expect(onUpdateTask).toHaveBeenLastCalledWith(taskId, { done_link: null });
+  });
+
+  it('keeps saved deliverable links visible and read-only on closed tasks', () => {
+    const onUpdateTask = vi.fn();
+    const link = 'https://files.example/final';
+    const details = openDetails({ onUpdateTask }, { status: 'closed', done_link: link });
+    const input = details.getByPlaceholderText(/Link\(s\) to the finished work/);
+    const links = within(input.parentElement!.parentElement!);
+    expect(input).toBeDisabled();
+    expect(links.getByRole('link', { name: link })).toHaveAttribute('href', link);
+    expect(links.queryByRole('button', { name: 'Save' })).not.toBeInTheDocument();
+    expect(onUpdateTask).not.toHaveBeenCalled();
+  });
 });
 
 describe('CrossTeamTaskBoard — task creation', () => {
@@ -504,6 +625,147 @@ describe('CrossTeamTaskBoard — task creation', () => {
     expect(onCreateTask).toHaveBeenCalledTimes(2);
     expect(onCreateTask.mock.calls[1][0]).toEqual(onCreateTask.mock.calls[0][0]);
     expect(readTaskCreateRecovery(formUser.id)).toBeNull();
+  });
+});
+
+describe('CrossTeamTaskBoard — scheduling suggestions in task forms', () => {
+  const designer: AssignableEmployee = {
+    id: 'designer', name: 'Creative Designer', role: 'graphic_designer', team: 'Creative & Design', capacity_limit: 6,
+  };
+  const editor: AssignableEmployee = {
+    ...designer, id: 'editor', name: 'Creative Editor', role: 'video_editor',
+  };
+  const today = '2026-12-20';
+  const originalDueDate = '2027-01-22';
+
+  function openCreateForm() {
+    fireEvent.click(screen.getByRole('button', { name: 'New Task' }));
+    const form = taskForm('Create New Task');
+    fillNewTask(form);
+    change(field(form, 'Team:').getByRole('combobox'), designer.team!);
+    return form;
+  }
+
+  async function selectCreativeAssignees(form: ReturnType<typeof within>, ...names: string[]) {
+    fireEvent.click(form.getByRole('button', { name: 'Select assignees…' }));
+    const list = within(screen.getByRole('listbox'));
+    for (const name of names) {
+      fireEvent.click(await list.findByRole('option', { name: new RegExp(name) }));
+    }
+    fireEvent.keyDown(list.getByRole('textbox'), { key: 'Escape' });
+  }
+
+  function openEditForm(overrides: Partial<ComponentProps<typeof CrossTeamTaskBoard>>) {
+    renderTaskWorkflow({
+      tasks: [task({
+        team: designer.team!, description: 'Prepare creative assets', assigned_to: designer.id,
+        due_date: originalDueDate, estimated_hours: 3,
+      })],
+      taskDirectoryUsers: [user(designer)],
+      ...overrides,
+    });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(within(screen.getByRole('table')).getByTitle('Edit Task'));
+    return taskForm('Edit Task');
+  }
+
+  it('prefills the date for a multi-client batch using the busiest creative assignee and allows a manual override', async () => {
+    fetchAssignableEmployees.mockResolvedValue([designer, editor]);
+    const onGetServerToday = vi.fn().mockResolvedValue(today);
+    const onGetUserScheduleLoad = vi.fn(async (id: string) => ({
+      loadByDate: { [today]: id === editor.id ? 3 : 1 },
+      carriedOverCount: id === editor.id ? 1 : 0,
+    }));
+    const onCreateTask = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({ onGetServerToday, onGetUserScheduleLoad, onCreateTask });
+    const form = openCreateForm();
+    chooseClients(form, 'Natural Glow');
+    await selectCreativeAssignees(form, designer.name, editor.name);
+
+    const suggestion = await form.findByText(/most loaded of 2 creative assignees/);
+    expect(suggestion).toHaveTextContent(editor.name);
+    expect(suggestion).not.toHaveTextContent(/at or near/);
+    fireEvent.click(form.getByRole('button', { name: /Natural Glow/ }));
+    const clients = within(screen.getByRole('listbox'));
+    fireEvent.click(clients.getByRole('option', { name: /Desert Rose/ }));
+    fireEvent.keyDown(clients.getByRole('textbox'), { key: 'Escape' });
+
+    const batchSuggestion = await form.findByText(/at or near the 6\/day limit once these copies are added/);
+    expect(batchSuggestion).toHaveTextContent('Creating 2 copies (one per client), all on this date.');
+    expect(batchSuggestion).toHaveTextContent('1 overdue open task carried over.');
+    expect(onGetUserScheduleLoad).toHaveBeenCalledWith(designer.id, today, '2027-02-18');
+    expect(onGetUserScheduleLoad).toHaveBeenCalledWith(editor.id, today, '2027-02-18');
+    const dueDate = field(form, 'Due Date:').getByDisplayValue(today);
+    const hours = field(form, 'Estimated Hours:').getByRole('spinbutton');
+    expect(hours).toHaveValue(1.33);
+
+    change(dueDate, originalDueDate);
+    change(hours, '2.5');
+    fireEvent.click(form.getByRole('button', { name: 'Create Task' }));
+    expect(await screen.findByText('2 task copies were created successfully.')).toBeInTheDocument();
+    expect(onCreateTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      clientIds: ['c1', 'c2'], assigneeIds: [designer.id, editor.id], dueDate: originalDueDate, estimatedHours: 2.5,
+    }));
+  });
+
+  it('keeps the manually entered date and permits creation when the schedule load fails', async () => {
+    fetchAssignableEmployees.mockResolvedValue([designer]);
+    const onGetServerToday = vi.fn().mockResolvedValue(today);
+    const onGetUserScheduleLoad = vi.fn().mockRejectedValue(new Error('Schedule load failed'));
+    const onCreateTask = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({ onGetServerToday, onGetUserScheduleLoad, onCreateTask });
+    const form = openCreateForm();
+    chooseClients(form, 'Natural Glow');
+    await selectCreativeAssignees(form, designer.name);
+
+    expect(await form.findByText('Schedule suggestion unavailable: Schedule load failed')).toBeInTheDocument();
+    expect(field(form, 'Due Date:').getByDisplayValue(originalDueDate)).toBeInTheDocument();
+    fireEvent.click(form.getByRole('button', { name: 'Create Task' }));
+    expect(await screen.findByText('1 task copy was created successfully.')).toBeInTheDocument();
+    expect(onCreateTask).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ dueDate: originalDueDate }));
+  });
+
+  it.each([
+    { action: 'keeps the original date without applying', apply: false, dueDate: originalDueDate, hours: 3 },
+    { action: 'writes the suggested date and hours after applying', apply: true, dueDate: today, hours: 1.33 },
+  ])('$action when editing a task', async ({ apply, dueDate, hours }) => {
+    const onGetServerToday = vi.fn().mockResolvedValue(today);
+    const onGetUserScheduleLoad = vi.fn().mockResolvedValue({ loadByDate: {}, carriedOverCount: 2 });
+    const onUpdateTask = vi.fn().mockResolvedValue(undefined);
+    const form = openEditForm({ onGetServerToday, onGetUserScheduleLoad, onUpdateTask });
+
+    const suggestion = await form.findByText(/Suggested: 2026-12-20, 1\.33h/);
+    expect(suggestion).toHaveTextContent('2 overdue open tasks carried over.');
+    const dueDateInput = field(form, 'Due Date:').getByDisplayValue(originalDueDate);
+    const hoursInput = field(form, 'Estimated Hours:').getByRole('spinbutton');
+    expect(hoursInput).toHaveValue(3);
+    expect(onUpdateTask).not.toHaveBeenCalled();
+
+    if (apply) fireEvent.click(form.getByRole('button', { name: 'Use suggestion' }));
+    expect(dueDateInput).toHaveValue(dueDate);
+    expect(hoursInput).toHaveValue(hours);
+    fireEvent.click(form.getByRole('button', { name: 'Update Task' }));
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Edit Task' })).not.toBeInTheDocument());
+    expect(onUpdateTask).toHaveBeenCalledExactlyOnceWith('t1', expect.objectContaining({
+      due_date: dueDate, estimated_hours: hours,
+    }), [designer.id], [], []);
+  });
+
+  it('leaves existing scheduling fields editable when the server date is unavailable', async () => {
+    const onGetServerToday = vi.fn().mockRejectedValue('unavailable');
+    const onGetUserScheduleLoad = vi.fn();
+    const onUpdateTask = vi.fn().mockResolvedValue(undefined);
+    const form = openEditForm({ onGetServerToday, onGetUserScheduleLoad, onUpdateTask });
+
+    expect(await form.findByText('Schedule suggestion unavailable: Unable to load schedule data.')).toBeInTheDocument();
+    expect(form.queryByRole('button', { name: 'Use suggestion' })).not.toBeInTheDocument();
+    expect(onGetUserScheduleLoad).not.toHaveBeenCalled();
+    change(field(form, 'Estimated Hours:').getByRole('spinbutton'), '4');
+    fireEvent.click(form.getByRole('button', { name: 'Update Task' }));
+    await waitFor(() => expect(screen.queryByRole('heading', { name: 'Edit Task' })).not.toBeInTheDocument());
+    expect(onUpdateTask).toHaveBeenCalledExactlyOnceWith('t1', expect.objectContaining({
+      due_date: originalDueDate, estimated_hours: 4,
+    }), [designer.id], [], []);
   });
 });
 

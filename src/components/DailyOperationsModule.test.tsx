@@ -388,16 +388,21 @@ describe('DailyOperationsModule — "Log Today\'s Activity" form', () => {
   });
 
   it('lists the effective employee\'s own tasks as linkable checkboxes, marking ones completed on the log date', () => {
-    const todayIso = new Date().toISOString().slice(0, 10);
+    const reportDate = '2026-12-20';
     const tasks = [
-      task({ id: 't1', assigned_to: 'u1', title: 'Finished task', status: 'completed', completed_at: `${todayIso}T10:00:00Z` }),
+      task({ id: 't1', assigned_to: 'u1', title: 'Finished task', status: 'completed', completed_at: `${reportDate}T10:00:00Z` }),
       task({ id: 't2', assigned_to: 'u1', title: 'Still open task', status: 'todo' }),
     ];
     renderModule({ tasks, currentUser: user({ id: 'u1' }) });
     fireEvent.click(screen.getByText("Log Today's Activity"));
-    expect(screen.getByText('Finished task')).toBeInTheDocument();
-    expect(screen.getAllByText('Still open task').length).toBeGreaterThan(0);
-    expect(screen.getByText('Completed this day')).toBeInTheDocument();
+    const reportDateInput = screen.getByText('Report Date:', { selector: 'label' }).parentElement!
+      .querySelector('input[type="date"]')!;
+    fireEvent.change(reportDateInput, { target: { value: reportDate } });
+
+    const finishedTask = screen.getByRole('checkbox', { name: /Finished task/ });
+    const openTask = screen.getByRole('checkbox', { name: /Still open task/ });
+    expect(finishedTask.closest('label')).toHaveTextContent('Completed this day');
+    expect(openTask.closest('label')).not.toHaveTextContent('Completed this day');
   });
 
   it('checking a linked task includes its id in the submitted linked_task_ids', async () => {
