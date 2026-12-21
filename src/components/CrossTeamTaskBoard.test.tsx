@@ -572,6 +572,144 @@ describe('CrossTeamTaskBoard — task updates', () => {
   });
 });
 
+describe('CrossTeamTaskBoard — bulk status, due date and move', () => {
+  const selectedTasks = [
+    task({ id: 'first', title: 'First audit' }),
+    task({ id: 'second', title: 'Second audit' }),
+  ];
+
+  function selectAllTasks() {
+    fireEvent.click(screen.getByText('Task List'));
+    const selectAll = screen.getByRole('checkbox', { name: 'Select all tasks' });
+    fireEvent.click(selectAll);
+    return selectAll;
+  }
+
+  function bulkPanel(name: 'Status' | 'Due date' | 'Move', selected = 2) {
+    const selectionLabel = screen.getByText(`${selected} task(s) selected`);
+    const toolbar = within(selectionLabel.parentElement!.parentElement!.parentElement!);
+    fireEvent.click(toolbar.getByRole('button', { name }));
+    return toolbar;
+  }
+
+  async function confirmBulkAction(action: string) {
+    const confirmation = taskForm('Confirm bulk action');
+    fireEvent.click(confirmation.getByRole('button', { name: 'Confirm' }));
+    const heading = await screen.findByRole('heading', { name: `${action} — result` });
+    return within(heading.parentElement!);
+  }
+
+  it('closes only eligible completed tasks and reports skipped and failed tasks separately', async () => {
+    const onUpdateTaskStatus = vi.fn(async (id: string) => {
+      if (id === 'failed') throw new Error('Status save failed');
+    });
+    renderTaskWorkflow({
+      tasks: [
+        task({ id: 'ready', title: 'Completed audit', status: 'completed', created_by: formUser.id }),
+        task({ id: 'not-ready', title: 'Open audit', status: 'todo', created_by: formUser.id }),
+        task({ id: 'outside', title: 'Other team audit', status: 'completed', created_by: 'other' }),
+        task({ id: 'failed', title: 'Blocked write', status: 'completed', created_by: formUser.id }),
+      ],
+      onUpdateTaskStatus,
+    });
+    const selectAll = selectAllTasks();
+    const panel = bulkPanel('Status', 4);
+    const status = panel.getByRole('combobox');
+    expect(within(status).queryByRole('option', { name: 'Edit' })).not.toBeInTheDocument();
+    change(status, 'closed');
+    fireEvent.click(panel.getByRole('button', { name: 'Apply' }));
+    expect(taskForm('Confirm bulk action').getByText('Change status to "Closed" for 4 task(s)?')).toBeInTheDocument();
+    expect(onUpdateTaskStatus).not.toHaveBeenCalled();
+
+    const result = await confirmBulkAction('Change status');
+    expect(result.getByText('Succeeded 1')).toBeInTheDocument();
+    expect(result.getByText('Skipped 2')).toBeInTheDocument();
+    expect(result.getByText('Failed 1')).toBeInTheDocument();
+    expect(result.getByText('Open audit: This task must reach Completed before it can be closed.')).toBeInTheDocument();
+    expect(result.getByText(/^Other team audit: Only the task's creator/)).toBeInTheDocument();
+    expect(result.getByText('Blocked write: Status save failed')).toBeInTheDocument();
+    expect(onUpdateTaskStatus).toHaveBeenCalledTimes(2);
+    expect(onUpdateTaskStatus).toHaveBeenCalledWith('ready', 'closed');
+    expect(onUpdateTaskStatus).toHaveBeenCalledWith('failed', 'closed');
+    expect(selectAll).not.toBeChecked();
+  });
+
+  it('requires a due date, honors cancellation, and updates only the due date after confirmation', async () => {
+    const onUpdateTask = vi.fn(async (id: string) => {
+      if (id === 'first') throw new Error('Due date save failed');
+    });
+    renderTaskWorkflow({ tasks: selectedTasks, onUpdateTask });
+    const selectAll = selectAllTasks();
+    const panel = bulkPanel('Due date');
+    const apply = panel.getByRole('button', { name: 'Apply' });
+    expect(apply).toBeDisabled();
+    change(panel.getByDisplayValue(''), '2027-01-22');
+    expect(apply).toBeEnabled();
+    fireEvent.click(apply);
+
+    const confirmation = taskForm('Confirm bulk action');
+    expect(confirmation.getByText(/Change due date to 2027-01-22 for 2 task/)).toBeInTheDocument();
+    fireEvent.click(confirmation.getByRole('button', { name: 'Cancel' }));
+    expect(selectAll).toBeChecked();
+    expect(onUpdateTask).not.toHaveBeenCalled();
+    fireEvent.click(apply);
+
+    const result = await confirmBulkAction('Change due date');
+    expect(result.getByText('Succeeded 1')).toBeInTheDocument();
+    expect(result.getByText('Skipped 0')).toBeInTheDocument();
+    expect(result.getByText('Failed 1')).toBeInTheDocument();
+    expect(result.getByText('First audit: Due date save failed')).toBeInTheDocument();
+    expect(onUpdateTask).toHaveBeenCalledTimes(2);
+    expect(onUpdateTask).toHaveBeenCalledWith('first', { due_date: '2027-01-22' });
+    expect(onUpdateTask).toHaveBeenCalledWith('second', { due_date: '2027-01-22' });
+    expect(selectAll).not.toBeChecked();
+  });
+
+  it.each([
+    { name: 'client', destination: 'client to "Desert Rose"', patch: { client_id: 'c2' } },
+    { name: 'team', destination: 'team to "Media Buying"', patch: { team: 'Media Buying' } },
+    { name: 'client and team', destination: 'client to "Desert Rose" and team to "Media Buying"', patch: { client_id: 'c2', team: 'Media Buying' } },
+  ])('moves selected tasks by $name and sends only the selected destination fields', async ({ destination, patch }) => {
+    const onUpdateTask = vi.fn().mockResolvedValue(undefined);
+    renderTaskWorkflow({
+      tasks: [...selectedTasks, task({ id: 'untouched', title: 'Unselected audit' })],
+      onUpdateTask,
+    });
+    fireEvent.click(screen.getByText('Task List'));
+    for (const selected of selectedTasks) {
+      fireEvent.click(screen.getByRole('checkbox', { name: `Select ${selected.title}` }));
+    }
+    const panel = bulkPanel('Move');
+    const apply = panel.getByRole('button', { name: 'Apply' });
+    expect(apply).toBeDisabled();
+    if (patch.client_id) change(panel.getByDisplayValue('Client: no change'), patch.client_id);
+    if (patch.team) change(panel.getByDisplayValue('Team: no change'), patch.team);
+    fireEvent.click(apply);
+    expect(taskForm('Confirm bulk action').getByText(`Move ${destination} for 2 task(s)?`)).toBeInTheDocument();
+    expect(onUpdateTask).not.toHaveBeenCalled();
+
+    const result = await confirmBulkAction('Move');
+    expect(result.getByText('Succeeded 2')).toBeInTheDocument();
+    expect(onUpdateTask).toHaveBeenCalledTimes(2);
+    expect(onUpdateTask).toHaveBeenCalledWith('first', patch);
+    expect(onUpdateTask).toHaveBeenCalledWith('second', patch);
+    expect(screen.queryByText('2 task(s) selected')).not.toBeInTheDocument();
+  });
+
+  it('keeps due date and move disabled when the update callback is unavailable', () => {
+    renderTaskWorkflow({ tasks: selectedTasks });
+    selectAllTasks();
+    const dates = bulkPanel('Due date');
+    change(dates.getByDisplayValue(''), '2027-01-22');
+    expect(dates.getByRole('button', { name: 'Apply' })).toBeDisabled();
+
+    const move = bulkPanel('Move');
+    change(move.getByDisplayValue('Client: no change'), 'c2');
+    expect(move.getByRole('button', { name: 'Apply' })).toBeDisabled();
+    expect(screen.queryByRole('heading', { name: 'Confirm bulk action' })).not.toBeInTheDocument();
+  });
+});
+
 describe('CrossTeamTaskBoard — permanent task deletion', () => {
   const tasks = [
     task({ id: 'parent', title: 'Parent audit', created_by: formUser.id }),
