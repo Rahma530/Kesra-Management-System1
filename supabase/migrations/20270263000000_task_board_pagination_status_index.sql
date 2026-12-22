@@ -16,8 +16,12 @@
 -- actually use (newest first) — a plain ascending index would still work for Postgres's query
 -- planner here (it can scan either index direction), but matching the real access pattern makes
 -- the intent of this index unambiguous to future readers.
-begin;
-
-create index if not exists idx_tasks_status_task_number on public.tasks (status, task_number desc);
-
-commit;
+--
+-- CONCURRENTLY (2026-12-22): a plain `create index` takes an ACCESS EXCLUSIVE lock on `tasks` for
+-- the whole build — on a table this size (and this actively written-to, from every agent's Task
+-- Board) that would block every insert/update/delete on it for however long the build takes.
+-- CONCURRENTLY builds it without that lock, at the cost of roughly 2x the build time and a small
+-- chance it needs re-running once if a concurrent write aborts it. Because of that, it must run
+-- OUTSIDE a transaction block (CONCURRENTLY is rejected inside BEGIN/COMMIT) — run the statement
+-- below by itself in the Supabase SQL Editor, not wrapped in one.
+create index concurrently if not exists idx_tasks_status_task_number on public.tasks (status, task_number desc);
