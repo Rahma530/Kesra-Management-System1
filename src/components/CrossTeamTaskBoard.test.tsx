@@ -1315,6 +1315,88 @@ describe('CrossTeamTaskBoard — drag and drop', () => {
   });
 });
 
+describe('CrossTeamTaskBoard — task list sorting', () => {
+  const tasks = [
+    task({
+      id: 'a', title: 'task A', client_id: 'c1', assigned_to: 'staff-z', team: 'SEO',
+      priority: 'high', status: 'completed', created_at: '2026-12-04T12:00:00Z',
+      due_date: '2026-12-08', estimated_hours: 9, actual_hours: 0,
+    }),
+    task({
+      id: 'b', title: 'Task B', client_id: 'c2', assigned_to: 'staff-a', team: 'Content',
+      priority: 'urgent', status: 'todo', created_at: '2026-12-02T12:00:00Z',
+      due_date: '2026-12-10', estimated_hours: 10, actual_hours: 9,
+    }),
+    task({
+      id: 'c', title: 'Task C', client_id: 'missing-client', team: null,
+      priority: 'low', status: 'blocked', created_at: undefined, due_date: '',
+      estimated_hours: null, actual_hours: 10,
+    }),
+    task({
+      id: 'd', title: 'Task D', client_id: 'missing-client', assigned_to: 'missing-staff', team: 'Video Production',
+      priority: 'medium', status: 'in_progress', created_at: '2026-12-03T12:00:00Z',
+      due_date: '2026-12-09', estimated_hours: 0, actual_hours: null,
+    }),
+  ];
+
+  function openTaskList(listTasks: TaskRecord[] = tasks) {
+    renderTaskWorkflow({
+      tasks: listTasks,
+      clients: [client({ name: 'Zulu Media' }), client({ id: 'c2', name: 'Alpha Media' })],
+      taskDirectoryUsers: [user({ id: 'staff-z', name: 'Zara' }), user({ id: 'staff-a', name: 'Amina' })],
+    });
+    fireEvent.click(screen.getByText('Task List'));
+    return within(screen.getByRole('table'));
+  }
+
+  function displayedOrder(table: ReturnType<typeof within>) {
+    return table.getAllByRole('row').slice(1).map((row) =>
+      within(row).getByText(/^Task [A-D]$/i).textContent?.slice(-1),
+    ).join('');
+  }
+
+  it.each([
+    { column: 'Task', initial: 'ABCD', reversed: 'DCBA' },
+    { column: 'Client', initial: 'BACD', reversed: 'ABCD' },
+    { column: 'Assignee', initial: 'BACD', reversed: 'ABCD' },
+    { column: 'Team', initial: 'BADC', reversed: 'DABC' },
+    { column: 'Priority', initial: 'BADC', reversed: 'CDAB' },
+    { column: 'Status', initial: 'BDAC', reversed: 'CADB' },
+    { column: 'Created', initial: 'ADBC', reversed: 'BDAC' },
+    { column: 'Due Date', initial: 'BDAC', reversed: 'ADBC' },
+    { column: 'Est. Hours', initial: 'BADC', reversed: 'DABC' },
+    { column: 'Act. Hours', initial: 'CBAD', reversed: 'ABCD' },
+  ])('sorts by $column in both directions with missing values last', ({ column, initial, reversed }) => {
+    const table = openTaskList();
+    const header = table.getByTitle(`Sort by ${column}`);
+    fireEvent.click(header);
+    expect(displayedOrder(table)).toBe(initial);
+    fireEvent.click(header);
+    expect(displayedOrder(table)).toBe(reversed);
+  });
+
+  it('keeps unpositioned tasks above the manual order until a column sort takes precedence', () => {
+    const table = openTaskList([
+      tasks[0],
+      { ...tasks[1], sort_order: 1 },
+      { ...tasks[2], due_date: '2026-12-01' },
+      { ...tasks[3], sort_order: 0 },
+    ]);
+    expect(displayedOrder(table)).toBe('ACDB');
+
+    const dateSort = screen.getByDisplayValue('Newest First');
+    change(dateSort, 'oldest');
+    expect(displayedOrder(table)).toBe('CADB');
+
+    fireEvent.click(table.getByTitle('Sort by Task'));
+    expect(displayedOrder(table)).toBe('ABCD');
+    change(dateSort, 'newest');
+    expect(displayedOrder(table)).toBe('ABCD');
+    fireEvent.click(table.getByTitle('Sort by Created'));
+    expect(displayedOrder(table)).toBe('ADBC');
+  });
+});
+
 describe('CrossTeamTaskBoard — task types when editing a task', () => {
   const graphicDesigner = user({ id: 'designer', role: 'graphic_designer', team: 'Creative & Design' });
   const videoEditor = user({ id: 'editor', role: 'video_editor', team: 'Creative & Design' });
