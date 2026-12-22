@@ -136,17 +136,28 @@ describe('fetchTasksFilteredPage', () => {
     expect(tasksCalls.some((c) => c.op === 'lt' && c.args[0] === 'due_date' && c.args[1] === '2026-12-18')).toBe(true);
   });
 
-  it('paginates by id ascending, applying the cursor as a strict `gt` on id for subsequent pages', async () => {
+  it('paginates by task_number descending (newest first), applying the cursor as a strict `lt` on task_number for subsequent pages', async () => {
     const { client, calls } = makeFakeClient({ tasks: { data: [], error: null } });
 
-    await fetchTasksFilteredPage(client, {}, 'last-seen-id', 25);
+    await fetchTasksFilteredPage(client, {}, 42, 25);
 
     const tasksCalls = calls.filter((c) => c.table === 'tasks');
-    expect(tasksCalls.some((c) => c.op === 'order' && c.args[0] === 'id' && (c.args[1] as { ascending: boolean }).ascending === true)).toBe(
-      true
-    );
-    expect(tasksCalls.some((c) => c.op === 'gt' && c.args[0] === 'id' && c.args[1] === 'last-seen-id')).toBe(true);
+    expect(
+      tasksCalls.some(
+        (c) => c.op === 'order' && c.args[0] === 'task_number' && (c.args[1] as { ascending: boolean }).ascending === false
+      )
+    ).toBe(true);
+    expect(tasksCalls.some((c) => c.op === 'lt' && c.args[0] === 'task_number' && c.args[1] === 42)).toBe(true);
     expect(tasksCalls.some((c) => c.op === 'limit' && c.args[0] === 25)).toBe(true);
+  });
+
+  it('omits the task_number cursor filter entirely on the first page (cursor = null)', async () => {
+    const { client, calls } = makeFakeClient({ tasks: { data: [], error: null } });
+
+    await fetchTasksFilteredPage(client, {}, null, 25);
+
+    const tasksCalls = calls.filter((c) => c.table === 'tasks');
+    expect(tasksCalls.some((c) => c.op === 'lt')).toBe(false);
   });
 
   it('propagates a database error from the tasks query without masking it', async () => {
