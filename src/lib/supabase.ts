@@ -1971,7 +1971,7 @@ function applyTaskBoardCommonFilters<Q extends { eq: Function; or: Function; in:
   return q;
 }
 
-export async function fetchTasksFilteredPage<T extends { id: string; task_number: number }>(
+export async function fetchTasksFilteredPage<T extends { id: string; task_number?: number | null }>(
   client: SupabaseClient,
   filters: TaskBoardFilterParams,
   cursor: number | null,
@@ -2028,7 +2028,7 @@ function splitPageSizeAcrossColumns(pageSize: number, columnCount: number): numb
   return Array.from({ length: columnCount }, (_, i) => base + (i < remainder ? 1 : 0));
 }
 
-export async function fetchTaskBoardColumnsPage<T extends { id: string; task_number: number }>(
+export async function fetchTaskBoardColumnsPage<T extends { id: string; task_number?: number | null }>(
   client: SupabaseClient,
   filters: TaskBoardFilterParams,
   cursors: Partial<Record<TaskStatus, number | null>>,
@@ -2077,8 +2077,11 @@ export async function fetchTaskBoardColumnsPage<T extends { id: string; task_num
     const rows = data || [];
     const hasMore = rows.length > limit;
     const page = hasMore ? rows.slice(0, limit) : rows;
-    const last = page[page.length - 1] as unknown as { task_number: number } | undefined;
-    byColumn[status] = { data: page, nextCursor: hasMore && last ? last.task_number : null, hasMore };
+    const last = page[page.length - 1] as unknown as { task_number?: number | null } | undefined;
+    // task_number is NOT NULL + unique at the DB level (20261222300000_task_number.sql) — the
+    // `?? null` here only satisfies TypeScript's optional field, it's never actually expected to
+    // fire for a real row.
+    byColumn[status] = { data: page, nextCursor: hasMore && last ? last.task_number ?? null : null, hasMore };
   }
 
   return { data: byColumn, error: null };

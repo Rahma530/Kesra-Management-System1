@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   Kanban,
   Table as TableIcon,
@@ -91,6 +91,20 @@ import {
 } from '../lib/taskLifecycle';
 import { getTodayStr, isTaskOverdueForAssignee } from '../lib/employeeWork';
 import { getAllowedEmployeeRolesUnderRLS } from '../lib/supabase';
+import type { TaskBoardFilterParams, TaskBoardColumnsPageResult } from '../lib/supabase';
+import {
+  createInitialPaginationState,
+  getCurrentCursors,
+  getKnownPageCount,
+  hasAnyColumnMore,
+  advanceToNextPage,
+  goToPreviousPage,
+  goToKnownPage,
+  isPageKnown,
+  resetPagination,
+  type TaskBoardCursors,
+} from '../lib/taskBoardPagination';
+import { TaskBoardPager } from './TaskBoardPager';
 import { getOperationalTeams, getCombinedDepartmentTeams, fetchAssignableEmployees } from '../lib/departmentStaffing';
 import {
   MAX_BULK_TASKS,
@@ -270,6 +284,20 @@ interface CrossTeamTaskBoardProps {
   // existing client-side filter below finds them too. Optional so this component still renders
   // (just keeps the pre-existing blind spot) if a caller doesn't pass it.
   onSearchAllTasks?: (query: string) => Promise<void>;
+  // Kanban pagination (2026-12-22, owner-requested Next/Previous + Kanban-aware per-column split —
+  // see fetchTaskBoardColumnsPage's own comment in lib/supabase.ts). Optional: when absent, the
+  // Kanban board simply renders every loaded task for each column exactly as it always has
+  // (filteredTasks/sortedTasks below, untouched) — no pager, no behavior change at all. When
+  // present, wraps fetchTaskBoardColumnsPage with the caller's own supabase client (App.tsx owns
+  // that, this component never imports a client directly).
+  onFetchBoardPage?: (
+    filters: TaskBoardFilterParams,
+    cursors: TaskBoardCursors,
+    pageSize: number
+  ) => Promise<{
+    data: Record<TaskStatus, TaskBoardColumnsPageResult<TaskRecord>> | null;
+    error: { message?: string } | null;
+  }>;
 }
 
 // Which brief(s) an assignee's role points to, per the owner's explicit decision (2026-11-07,
@@ -582,6 +610,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
   onLoadTasksInRange,
   tasksDefaultWindowDays,
   onSearchAllTasks,
+  onFetchBoardPage,
 }) => {
   // View mode: Kanban board vs Table view
   const [viewMode, setViewMode] = useState<TaskViewMode>('kanban');
@@ -1814,6 +1843,124 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
     }, 0);
     return totalLimits > 0 ? Math.round((activeAssignmentCount / totalLimits) * 100) : 0;
   }, [users, tasks, taskAssigneeIdsByTask]);
+
+  // --- Kanban pagination (2026-12-22) ---------------------------------------------------------
+  // Only active for the filter combinations fetchTaskBoardColumnsPage actually covers server-side
+  // (see its own comment in lib/supabase.ts and TaskBoardFilterParams' per-field notes) — every
+  // other combination falls back to the existing full-client-side filteredTasks/sortedTasks path
+  // below, completely unchanged from before this feature existed, so there's no behavior
+  // regression for those modes, only no pagination benefit yet:
+  //   - selectedTeam must be 'all' — a real team or the synthetic 'Creative' value both need the
+  //     "OR any assignee's team" matching the client-side filter does, which the server-side query
+  //     builder deliberately doesn't implement yet (see its TaskBoardFilterParams.team comment)
+  //   - visibilityScope must be 'all' — the my_team/my_tasks pre-filter layer applied before any
+  //     other filter here has no server-side equivalent yet
+  //   - quickFilter must not be 'due_soon' — not covered server-side
+  //   - searchQuery must be empty — free-text search is its own separate, already-solved mechanism
+  //     (searchTasksAcrossAllTime, PR #512) that merges matches into the full `tasks` prop instead;
+  //     mixing it with a paginated per-column view is a separate design question, not attempted here
+  const BOARD_PAGE_SIZE = 50;
+  const boardPaginationSupported =
+    selectedTeam === 'all' && visibilityScope === 'all' && quickFilter !== 'due_soon' && !searchQuery.trim();
+
+  const boardPageFilters: TaskBoardFilterParams = useMemo(
+    () => ({
+      status: selectedStatus as TaskStatus | 'all',
+      clientId: selectedClient,
+      priority: selectedPriority as TaskPriority | 'all',
+      assigneeIds: selectedAssigneeIds,
+      platformIds: selectedPlatformIds,
+      dateRange: resolvedDateRangeFilter ? { start: resolvedDateRangeFilter.start, end: resolvedDateRangeFilter.end } : null,
+      quickFilter: quickFilter === 'due_soon' ? 'all' : quickFilter,
+      currentUserId,
+      todayStr,
+    }),
+    [
+      selectedStatus,
+      selectedClient,
+      selectedPriority,
+      selectedAssigneeIds,
+      selectedPlatformIds,
+      resolvedDateRangeFilter,
+      quickFilter,
+      currentUserId,
+      todayStr,
+    ]
+  );
+
+  const [boardPaginationState, setBoardPaginationState] = useState(createInitialPaginationState());
+  const [boardPage, setBoardPage] = useState<Record<TaskStatus, TaskBoardColumnsPageResult<TaskRecord>> | null>(null);
+  const [boardPageLoading, setBoardPageLoading] = useState(false);
+  const [boardPageError, setBoardPageError] = useState<string | null>(null);
+
+  const loadBoardPage = useCallback(
+    async (cursors: TaskBoardCursors) => {
+      if (!onFetchBoardPage) return;
+      setBoardPageLoading(true);
+      setBoardPageError(null);
+      const { data, error } = await onFetchBoardPage(boardPageFilters, cursors, BOARD_PAGE_SIZE);
+      setBoardPageLoading(false);
+      if (error) {
+        setBoardPageError(error.message || 'Failed to load this page of tasks.');
+        return;
+      }
+      setBoardPage(data);
+    },
+    [onFetchBoardPage, boardPageFilters]
+  );
+
+  // Any filter change (or pagination becoming (un)supported) means a different result set — the
+  // old cursor history was built against the previous filters and is meaningless now, so this
+  // always resets to page 1 rather than trying to preserve the current page number.
+  useEffect(() => {
+    if (!boardPaginationSupported || !onFetchBoardPage) {
+      setBoardPage(null);
+      return;
+    }
+    const fresh = resetPagination();
+    setBoardPaginationState(fresh);
+    void loadBoardPage(getCurrentCursors(fresh));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [boardPaginationSupported, onFetchBoardPage, boardPageFilters]);
+
+  // Refreshes the CURRENTLY SHOWN page (not a reset to page 1) whenever `tasks` changes — the
+  // signal that some task mutation happened (status change via drag/move, create, edit, duplicate,
+  // delete, a realtime update from another user, etc.). Simpler and more robust than trying to
+  // patch boardPage's local state surgically for every call site that can change a task: refetching
+  // the current page is cheap (indexed, bounded to BOARD_PAGE_SIZE rows total) and guarantees the
+  // paginated columns never silently drift out of sync with what actually happened.
+  useEffect(() => {
+    if (!boardPaginationSupported || !onFetchBoardPage) return;
+    void loadBoardPage(getCurrentCursors(boardPaginationState));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tasks]);
+
+  const handleBoardNextPage = () => {
+    if (!boardPage) return;
+    const nextCursors: TaskBoardCursors = {};
+    (Object.keys(boardPage) as TaskStatus[]).forEach((status) => {
+      nextCursors[status] = boardPage[status].nextCursor;
+    });
+    const next = advanceToNextPage(boardPaginationState, nextCursors);
+    setBoardPaginationState(next);
+    void loadBoardPage(getCurrentCursors(next));
+  };
+
+  const handleBoardPreviousPage = () => {
+    const prev = goToPreviousPage(boardPaginationState);
+    setBoardPaginationState(prev);
+    void loadBoardPage(getCurrentCursors(prev));
+  };
+
+  const handleBoardGoToPage = (pageNumber: number) => {
+    if (!isPageKnown(boardPaginationState, pageNumber)) return;
+    const jumped = goToKnownPage(boardPaginationState, pageNumber);
+    setBoardPaginationState(jumped);
+    void loadBoardPage(getCurrentCursors(jumped));
+  };
+
+  const boardHasMorePages = hasAnyColumnMore(boardPage);
+  // --- end Kanban pagination -------------------------------------------------------------------
 
   // 3. Filtered Tasks for Kanban / Table display
   const filteredTasks = useMemo(() => {
@@ -3204,7 +3351,13 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
         <DndContext sensors={dndSensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
           <div className="flex items-start gap-4 overflow-x-auto px-1 pb-4 pt-1 overscroll-x-contain">
             {columns.map((column) => {
-              const columnTasks = sortedTasks.filter((t) => t.status === column.id);
+              // Paginated (server-side, newest-first, 2026-12-22) when supported and loaded;
+              // otherwise the original full-client-side-filtered column, completely unchanged.
+              // See the "Kanban pagination" block above for exactly when this is/isn't active.
+              const columnTasks =
+                boardPaginationSupported && onFetchBoardPage && boardPage
+                  ? boardPage[column.id]?.data || []
+                  : sortedTasks.filter((t) => t.status === column.id);
               return (
                 <KanbanColumn
                   key={column.id}
@@ -3263,6 +3416,27 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
               })()}
           </DragOverlay>
         </DndContext>
+      )}
+
+      {viewMode === 'kanban' && boardPaginationSupported && onFetchBoardPage && (
+        <div className="flex items-center justify-between px-1 pt-1 pb-3">
+          <div className="text-xs text-stone-500">
+            {boardPageError
+              ? boardPageError
+              : boardPageLoading
+              ? 'Loading…'
+              : `Page ${boardPaginationState.currentPage}`}
+          </div>
+          <TaskBoardPager
+            currentPage={boardPaginationState.currentPage}
+            knownPageCount={getKnownPageCount(boardPaginationState)}
+            hasMore={boardHasMorePages}
+            loading={boardPageLoading}
+            onPrevious={handleBoardPreviousPage}
+            onNext={handleBoardNextPage}
+            onGoToPage={handleBoardGoToPage}
+          />
+        </div>
       )}
 
       {/* VIEW 2: TABLE / LIST VIEW */}
