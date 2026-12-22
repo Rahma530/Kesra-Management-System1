@@ -4,7 +4,10 @@ import type { DndContextProps, DragEndEvent } from '@dnd-kit/core';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { CrossTeamTaskBoard } from './CrossTeamTaskBoard';
-import { clearTaskCreateRecovery, readTaskCreateRecovery } from '../lib/taskCreateRecovery';
+import {
+  clearTaskCreateRecovery, createTaskRecovery, readTaskCreateRecovery, saveTaskCreateRecovery,
+  type RecoveryAttachment,
+} from '../lib/taskCreateRecovery';
 import { GENERIC_OTHER_TASK_TYPE_ID } from '../lib/taskTypePoints';
 import { getOperationalTeams, type AssignableEmployee } from '../lib/departmentStaffing';
 import type { UserRecord, ClientRecord, TaskRecord, TaskAssigneeRecord, TaskTypeRecord } from '../types/database';
@@ -625,6 +628,125 @@ describe('CrossTeamTaskBoard — task creation', () => {
     expect(onCreateTask).toHaveBeenCalledTimes(2);
     expect(onCreateTask.mock.calls[1][0]).toEqual(onCreateTask.mock.calls[0][0]);
     expect(readTaskCreateRecovery(formUser.id)).toBeNull();
+  });
+});
+
+describe('CrossTeamTaskBoard — task dialogs and batch recovery', () => {
+  function closeCreateHeader(heading: string) {
+    const header = screen.getByRole('heading', { name: heading }).parentElement!.parentElement!;
+    fireEvent.click(within(header).getByRole('button', { name: '' }));
+  }
+
+  async function seedIncompleteBatch(attachments: RecoveryAttachment[] = []) {
+    const recovery = await createTaskRecovery(formUser.id, {
+      batchId: 'incomplete-batch', clientIds: ['c1', 'c2'], assigneeIds: [],
+      title: 'Restore an unfinished audit', description: 'Review the original deliverables',
+      team: 'SEO', dueDate: '2027-01-22', priority: 'medium', estimatedHours: 3, attachments: [],
+    });
+    saveTaskCreateRecovery({ ...recovery, confirmedClientIds: ['c1'], attachments });
+    return recovery.batchId;
+  }
+
+  it('closes task details and can later open the edit form for the same task', () => {
+    renderTaskWorkflow({ tasks: [task({ description: 'Original deliverables' })] });
+    fireEvent.click(screen.getByText('Task List'));
+    const rowTitle = within(screen.getByRole('table')).getByText('Write SEO audit');
+    fireEvent.click(rowTitle);
+    fireEvent.click(taskForm('Write SEO audit').getByRole('button', { name: 'Close' }));
+    expect(screen.queryByRole('heading', { name: 'Write SEO audit' })).not.toBeInTheDocument();
+
+    fireEvent.click(rowTitle);
+    fireEvent.click(taskForm('Write SEO audit').getByRole('button', { name: 'Edit Task' }));
+    expect(screen.queryByRole('heading', { name: 'Write SEO audit' })).not.toBeInTheDocument();
+    const edit = taskForm('Edit Task');
+    expect(field(edit, 'Task Title:').getByRole('textbox')).toHaveValue('Write SEO audit');
+    expect(edit.getByDisplayValue('Original deliverables')).toBeInTheDocument();
+  });
+
+  it('closes an unsaved subtask from the header and reopens the normal create form', () => {
+    const onCreateTask = vi.fn();
+    renderTaskWorkflow({ tasks: [task({ client_id: 'c2' })], onCreateTask });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(within(screen.getByRole('table')).getByText('Write SEO audit'));
+    fireEvent.click(taskForm('Write SEO audit').getByRole('button', { name: 'Add Subtask' }));
+    expect(taskForm('Add Subtask').getByText('Desert Rose')).toBeInTheDocument();
+
+    closeCreateHeader('Add Subtask');
+    expect(screen.queryByRole('heading', { name: 'Add Subtask' })).not.toBeInTheDocument();
+    fireEvent.click(taskForm('Write SEO audit').getByRole('button', { name: 'Close' }));
+    fireEvent.click(screen.getByRole('button', { name: 'New Task' }));
+    fireEvent.click(field(taskForm('Create New Task'), 'Clients:').getByRole('button', { expanded: false }));
+    expect(within(screen.getByRole('listbox')).getByRole('option', { name: /Natural Glow/ })).toBeInTheDocument();
+    expect(readTaskCreateRecovery(formUser.id)).toBeNull();
+    expect(onCreateTask).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { position: 'top', index: 0 },
+    { position: 'bottom', index: 1 },
+  ])('clears both copies of the validation error using the $position dismiss button', ({ index }) => {
+    const onCreateTask = vi.fn();
+    renderTaskWorkflow({ onCreateTask });
+    fireEvent.click(screen.getByRole('button', { name: 'New Task' }));
+    const form = taskForm('Create New Task');
+    fillNewTask(form);
+    fireEvent.click(form.getByRole('button', { name: 'Create Task' }));
+    const errors = form.getAllByText(/at least one client/);
+    expect(errors).toHaveLength(2);
+
+    const errorBanner = errors[index].parentElement!.parentElement!;
+    fireEvent.click(within(errorBanner).getByRole('button'));
+    expect(form.queryByText(/at least one client/)).not.toBeInTheDocument();
+    expect(form.getByPlaceholderText('e.g., SEO Technical Audit or Campaign Launch')).toHaveValue('  Review landing page  ');
+    expect(onCreateTask).not.toHaveBeenCalled();
+  });
+
+  it('preserves a partial batch when discard is declined and clears it after confirmation', async () => {
+    const batchId = await seedIncompleteBatch();
+    const confirmDiscard = vi.spyOn(window, 'confirm').mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const onCreateTask = vi.fn();
+    renderTaskWorkflow({ onCreateTask });
+    expect(screen.getByText(/1 of 2 client copies are confirmed complete/)).toBeInTheDocument();
+
+    const discard = screen.getByRole('button', { name: 'Discard recovery' });
+    fireEvent.click(discard);
+    expect(screen.getByRole('button', { name: 'Resume batch' })).toBeInTheDocument();
+    expect(readTaskCreateRecovery(formUser.id)).toMatchObject({ batchId, confirmedClientIds: ['c1'] });
+    fireEvent.click(discard);
+    expect(confirmDiscard).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('button', { name: 'Resume batch' })).not.toBeInTheDocument();
+    expect(readTaskCreateRecovery(formUser.id)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'New Task' }));
+    expect(field(taskForm('Create New Task'), 'Clients:').getByRole('button')).toBeEnabled();
+    expect(onCreateTask).not.toHaveBeenCalled();
+  });
+
+  it('requires the missing original attachment and preserves the batch when the header closes recovery', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const attachment = {
+      size: 8, type: 'application/pdf', lastModified: 0, sha256: 'a'.repeat(64),
+    };
+    const batchId = await seedIncompleteBatch([
+      { ...attachment, id: 'pending', name: 'audit.pdf', status: 'metadata_retry' },
+      { ...attachment, id: 'confirmed', name: 'notes.pdf', status: 'confirmed' },
+    ]);
+    const onCreateTask = vi.fn();
+    renderTaskWorkflow({ onCreateTask });
+    fireEvent.click(screen.getByRole('button', { name: 'Resume batch' }));
+    const form = taskForm('Create New Task');
+    expect(form.getByText('Re-select exactly: audit.pdf (safe metadata retry pending)')).toBeInTheDocument();
+    expect(form.queryByText(/Re-select exactly: notes.pdf/)).not.toBeInTheDocument();
+    fireEvent.click(form.getByRole('button', { name: 'Create Task' }));
+    expect(await form.findAllByText(/Re-select the original attachment files: audit.pdf/)).toHaveLength(2);
+    expect(onCreateTask).not.toHaveBeenCalled();
+
+    closeCreateHeader('Create New Task');
+    expect(screen.getByText(/1 of 2 client copies are confirmed complete/)).toBeInTheDocument();
+    expect(readTaskCreateRecovery(formUser.id)).toMatchObject({ batchId, confirmedClientIds: ['c1'] });
+    fireEvent.click(screen.getByRole('button', { name: 'Resume batch' }));
+    const title = taskForm('Create New Task').getByDisplayValue('Restore an unfinished audit');
+    expect(title).toBeDisabled();
   });
 });
 
