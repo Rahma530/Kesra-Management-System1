@@ -1960,6 +1960,35 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
   };
 
   const boardHasMorePages = hasAnyColumnMore(boardPage);
+
+  // Combined task lookup (2026-12-22): fetchTaskBoardColumnsPage pulls newest-first across the
+  // WHOLE table, unlike `tasks` (the windowed prop from App.tsx — open tasks only within
+  // OPEN_TASKS_DEFAULT_WINDOW_DAYS by due_date, or assigned to the current user regardless of
+  // age). That means a card can now be on screen (via boardPage) for a task that `tasks` has never
+  // loaded at all — an old 'todo' task nobody is assigned to, say. Every handler below that takes a
+  // card's id and looks the task up (drag, status change, bulk actions, delete naming) used to
+  // assume `tasks.find` would always succeed, because every rendered card used to come FROM
+  // `tasks`. That assumption breaks now, so those lookups go through this instead.
+  //
+  // This is intentionally a LOCAL, read-only merge for lookup purposes only — it is never written
+  // back into the shared `tasks` state in App.tsx. That state is read directly by Table view, the
+  // KPI/workload counters, and capacity calculations, all of which rely on the window staying what
+  // it is for relevance/cost reasons; widening it there to fix a Kanban-only lookup gap would leak
+  // old, unrelated tasks into all of those.
+  const boardPageTasksById = useMemo(() => {
+    if (!boardPage) return null;
+    const map = new Map<string, TaskRecord>();
+    for (const column of Object.values(boardPage) as TaskBoardColumnsPageResult<TaskRecord>[]) {
+      for (const task of column.data) map.set(task.id, task);
+    }
+    return map;
+  }, [boardPage]);
+
+  const findTaskById = useCallback(
+    (taskId: string): TaskRecord | undefined =>
+      tasks.find((t) => t.id === taskId) || boardPageTasksById?.get(taskId),
+    [tasks, boardPageTasksById]
+  );
   // --- end Kanban pagination -------------------------------------------------------------------
 
   // 3. Filtered Tasks for Kanban / Table display
@@ -2573,7 +2602,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
         setTimeout(() => setNotification(null), 3500);
         return;
       }
-      const task = tasks.find((t) => t.id === taskId);
+      const task = findTaskById(taskId);
       if (!task) return;
       try {
         await onCreateEditSubtask(task);
@@ -2592,7 +2621,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
     // lib/taskLifecycle.ts) — matched server-side by tasks_update_rls. A Done Link is optional and
     // never required to close a task. Every other target status is unrestricted, same as before.
     if (targetStatus === 'closed') {
-      const task = tasks.find((t) => t.id === taskId);
+      const task = findTaskById(taskId);
       const denyReason = !task
         ? 'Task not found.'
         : !currentUser || !canCloseTask(task, currentUser, taskAssignees)
@@ -2653,7 +2682,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
   const [draggingTask, setDraggingTask] = useState<TaskRecord | null>(null);
 
   const handleDragStart = (event: DragStartEvent) => {
-    const task = tasks.find((t) => t.id === event.active.id);
+    const task = findTaskById(String(event.active.id));
     setDraggingTask(task || null);
   };
 
@@ -2704,7 +2733,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
     const { active, over } = event;
     setDraggingTask(null);
     if (!over) return;
-    const task = tasks.find((t) => t.id === active.id);
+    const task = findTaskById(String(active.id));
     if (!task) return;
     const overId = String(over.id);
 
@@ -2717,7 +2746,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
       handleMoveStatus(task.id, targetStatus);
       return;
     }
-    const targetTask = tasks.find((t) => t.id === overId);
+    const targetTask = findTaskById(overId);
     if (!targetTask) return;
     if (targetTask.status !== task.status) {
       handleMoveStatus(task.id, targetTask.status);
@@ -3812,7 +3841,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                       run: () =>
                         runBulk('Change status', {
                           canPerform: (taskId) => {
-                            const task = tasks.find((t) => t.id === taskId);
+                            const task = findTaskById(taskId);
                             if (!task || !currentUser) return { allowed: false, reason: 'Task not found.' };
                             return checkBulkStatusChange(task, bulkStatusDraft, currentUser, taskAssignees);
                           },
@@ -3925,12 +3954,12 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                       run: () =>
                         runBulk('Update assignees', {
                           canPerform: (taskId) => {
-                            const task = tasks.find((t) => t.id === taskId);
+                            const task = findTaskById(taskId);
                             if (!task || !currentUser) return { allowed: false, reason: 'Task not found.' };
                             return checkBulkAssigneeEdit(task, currentUser, taskAssignees, users, clients);
                           },
                           perform: async (taskId) => {
-                            const task = tasks.find((t) => t.id === taskId);
+                            const task = findTaskById(taskId);
                             if (!task) throw new Error('Task not found.');
                             const currentIds = resolveTaskAssigneeIds(taskId, taskAssignees, task.assigned_to);
                             const nextIds = resolveBulkAssigneeIds(bulkAssigneeMode, currentIds, bulkAssigneeIds);
@@ -5417,7 +5446,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
 
       {deleteModalTaskIds && (() => {
         const preview = computeTaskDeletionPreview(deleteModalTaskIds, tasks, taskComments, taskAttachments);
-        const taskNames = deleteModalTaskIds.map((id) => tasks.find((t) => t.id === id)?.title || id);
+        const taskNames = deleteModalTaskIds.map((id) => findTaskById(id)?.title || id);
         return (
           <TaskDeleteConfirmModal
             taskNames={taskNames}
@@ -5489,7 +5518,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                 <p className="text-[11px] font-semibold text-amber-400">Skipped (no permission):</p>
                 {bulkSummary.summary.skipped.map((item) => (
                   <p key={item.taskId} className="text-[11px] text-stone-400">
-                    {tasks.find((t) => t.id === item.taskId)?.title || item.taskId}: {item.reason}
+                    {findTaskById(item.taskId)?.title || item.taskId}: {item.reason}
                   </p>
                 ))}
               </div>
@@ -5499,7 +5528,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                 <p className="text-[11px] font-semibold text-red-400">Failed:</p>
                 {bulkSummary.summary.failed.map((item) => (
                   <p key={item.taskId} className="text-[11px] text-stone-400">
-                    {tasks.find((t) => t.id === item.taskId)?.title || item.taskId}: {item.reason}
+                    {findTaskById(item.taskId)?.title || item.taskId}: {item.reason}
                   </p>
                 ))}
               </div>
