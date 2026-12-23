@@ -1830,6 +1830,16 @@ export async function searchTasksAcrossAllTime<T extends { id: string; client_id
 //     fetchPaginatedRows above) for this first version — simple and stable, but NOT the due-
 //     date/priority ordering the real Table view will want. Sortable-column pagination is follow-up
 //     work once this is wired into a view.
+//
+// 2026-12-22 (owner-requested, same conversation that designed the Kanban-aware split below):
+// switched the ordering/cursor column from `id` to `task_number`. `tasks.id` is `'tsk-' ||
+// gen_random_uuid()` (see create_task_copy in 20261105000000_task_assignees_rpcs.sql) — a random
+// string with NO relationship to creation order, so sorting by it (ascending OR descending) would
+// have put tasks in an arbitrary, meaningless order, not "newest first" as the owner wants. By
+// contrast, `task_number` (20261222300000_task_number.sql) is a plain integer backed by a real
+// Postgres sequence, assigned in strictly increasing order at insert time — ordering by it
+// descending is exactly "newest first" with no ambiguity, and it's already indexed via its own
+// unique constraint, so it costs the same as `id` did for keyset seeking.
 export interface TaskBoardFilterParams {
   status?: TaskStatus | 'all';
   clientId?: string | 'all';
@@ -1851,23 +1861,35 @@ export interface TaskBoardFilterParams {
 
 const TASK_BOARD_WORKLOAD_OPEN_STATUSES: TaskStatus[] = ['todo', 'in_progress', 'blocked', 'edit'];
 
-export async function fetchTasksFilteredPage<T extends { id: string }>(
+// Every column CrossTeamTaskBoard's Kanban view renders (its own `columns` array) — used below to
+// default fetchTaskBoardColumnsPage's per-column split when the caller doesn't pass a narrower list
+// (e.g. a single status already picked via filters.status).
+const TASK_BOARD_ALL_COLUMNS: TaskStatus[] = ['todo', 'in_progress', 'completed', 'closed', 'blocked', 'edit'];
+
+// Resolves the two "matches ANY of these" filters (assignee, platform) and the "unassigned"
+// anti-join into plain task-id lists, shared by fetchTasksFilteredPage and
+// fetchTaskBoardColumnsPage below so this isn't duplicated per status column — these three lookups
+// don't depend on which status is being queried, so they're done exactly once per page/request
+// regardless of how many per-column queries follow.
+async function resolveTaskBoardCandidateIds(
   client: SupabaseClient,
-  filters: TaskBoardFilterParams,
-  cursor: string | null,
-  pageSize: number = 50,
-  select: string = '*'
-): Promise<{ data: T[] | null; error: { message?: string } | null }> {
-  // Assignee/platform "matches ANY" filters need a join Supabase's query builder can't express
-  // directly on `tasks` — resolve the candidate task ids first (same approach as
-  // searchTasksAcrossAllTime's assignee-name branch above), then intersect with everything else via
-  // `.in('id', ...)`.
+  filters: TaskBoardFilterParams
+): Promise<{
+  assigneeTaskIds: string[] | null;
+  platformTaskIds: string[] | null;
+  excludeAssignedIds: string[] | null;
+  /** Set when an ANY-match filter resolved to zero candidates — the page is empty, no queries needed. */
+  empty: boolean;
+  error: { message?: string } | null;
+}> {
+  const none = { assigneeTaskIds: null, platformTaskIds: null, excludeAssignedIds: null, empty: false, error: null };
+
   let assigneeTaskIds: string[] | null = null;
   if (filters.assigneeIds && filters.assigneeIds.length > 0) {
     const res = await client.from('task_assignees').select('task_id').in('user_id', filters.assigneeIds).limit(2000);
-    if (res.error) return { data: null, error: res.error };
+    if (res.error) return { ...none, error: res.error };
     assigneeTaskIds = Array.from(new Set((res.data || []).map((r) => (r as { task_id: string }).task_id)));
-    if (assigneeTaskIds.length === 0) return { data: [], error: null };
+    if (assigneeTaskIds.length === 0) return { ...none, empty: true };
   }
 
   let platformTaskIds: string[] | null = null;
@@ -1877,9 +1899,9 @@ export async function fetchTasksFilteredPage<T extends { id: string }>(
       .select('task_id')
       .in('platform_id', filters.platformIds)
       .limit(2000);
-    if (res.error) return { data: null, error: res.error };
+    if (res.error) return { ...none, error: res.error };
     platformTaskIds = Array.from(new Set((res.data || []).map((r) => (r as { task_id: string }).task_id)));
-    if (platformTaskIds.length === 0) return { data: [], error: null };
+    if (platformTaskIds.length === 0) return { ...none, empty: true };
   }
 
   // "Unassigned" is an anti-join (id NOT IN any task_assignees row) rather than an ANY-match, so it's
@@ -1891,16 +1913,30 @@ export async function fetchTasksFilteredPage<T extends { id: string }>(
   let excludeAssignedIds: string[] | null = null;
   if (filters.quickFilter === 'unassigned') {
     const res = await client.from('task_assignees').select('task_id').limit(10000);
-    if (res.error) return { data: null, error: res.error };
+    if (res.error) return { ...none, error: res.error };
     excludeAssignedIds = Array.from(new Set((res.data || []).map((r) => (r as { task_id: string }).task_id)));
   }
 
-  let query = client.from('tasks').select(select);
+  return { assigneeTaskIds, platformTaskIds, excludeAssignedIds, empty: false, error: null };
+}
 
-  if (filters.status && filters.status !== 'all') query = query.eq('status', filters.status);
-  if (filters.clientId && filters.clientId !== 'all') query = query.eq('client_id', filters.clientId);
-  if (filters.priority && filters.priority !== 'all') query = query.eq('priority', filters.priority);
-  if (filters.team && filters.team !== 'all' && filters.team !== 'Creative') query = query.eq('team', filters.team);
+// Applies every TaskBoardFilterParams filter EXCEPT `status` (the caller decides status handling —
+// fetchTasksFilteredPage applies it directly; fetchTaskBoardColumnsPage applies one specific column
+// per per-status query instead) and except ordering/pagination (also caller-decided). Shared so the
+// two functions below can't silently drift apart on what a given filter means.
+function applyTaskBoardCommonFilters<Q extends { eq: Function; or: Function; in: Function; not: Function; lt: Function }>(
+  query: Q,
+  filters: TaskBoardFilterParams,
+  candidates: {
+    assigneeTaskIds: string[] | null;
+    platformTaskIds: string[] | null;
+    excludeAssignedIds: string[] | null;
+  }
+): Q {
+  let q = query;
+  if (filters.clientId && filters.clientId !== 'all') q = q.eq('client_id', filters.clientId);
+  if (filters.priority && filters.priority !== 'all') q = q.eq('priority', filters.priority);
+  if (filters.team && filters.team !== 'all' && filters.team !== 'Creative') q = q.eq('team', filters.team);
 
   if (filters.dateRange) {
     // Mirrors CrossTeamTaskBoard's dueMatch/completedMatch OR exactly, but server-side completed_at
@@ -1908,39 +1944,147 @@ export async function fetchTasksFilteredPage<T extends { id: string }>(
     // local calendar day — can disagree with the client-side filter near a day boundary. Acceptable
     // for this first pass; flagged rather than silently assumed identical.
     const { start, end } = filters.dateRange;
-    query = query.or(
+    q = q.or(
       `and(due_date.gte.${start},due_date.lte.${end}),and(completed_at.gte.${start}T00:00:00,completed_at.lte.${end}T23:59:59.999)`
     );
   }
 
   if (filters.quickFilter === 'my_tasks' && filters.currentUserId) {
-    const ids = assigneeTaskIds
-      ? assigneeTaskIds
-      : (
-          await client.from('task_assignees').select('task_id').eq('user_id', filters.currentUserId).limit(2000)
-        ).data?.map((r) => (r as { task_id: string }).task_id) || [];
-    query = query.or(`created_by.eq.${filters.currentUserId},id.in.(${['__none__', ...ids].join(',')})`);
+    const ids = candidates.assigneeTaskIds || [];
+    q = q.or(`created_by.eq.${filters.currentUserId},id.in.(${['__none__', ...ids].join(',')})`);
   }
 
   if (filters.quickFilter === 'overdue' && filters.todayStr) {
-    query = query
+    q = q
       .in('status', TASK_BOARD_WORKLOAD_OPEN_STATUSES)
       .or('revision_count.is.null,revision_count.eq.0')
       .lt('due_date', filters.todayStr)
       .not('due_date', 'is', null);
   }
 
-  if (assigneeTaskIds) query = query.in('id', assigneeTaskIds);
-  if (platformTaskIds) query = query.in('id', platformTaskIds);
-  if (excludeAssignedIds && excludeAssignedIds.length > 0) {
-    query = query.not('id', 'in', `(${excludeAssignedIds.join(',')})`);
+  if (candidates.assigneeTaskIds) q = q.in('id', candidates.assigneeTaskIds);
+  if (candidates.platformTaskIds) q = q.in('id', candidates.platformTaskIds);
+  if (candidates.excludeAssignedIds && candidates.excludeAssignedIds.length > 0) {
+    q = q.not('id', 'in', `(${candidates.excludeAssignedIds.join(',')})`);
   }
 
-  if (cursor) query = query.gt('id', cursor);
-  query = query.order('id', { ascending: true }).limit(pageSize);
+  return q;
+}
+
+export async function fetchTasksFilteredPage<T extends { id: string; task_number?: number | null }>(
+  client: SupabaseClient,
+  filters: TaskBoardFilterParams,
+  cursor: number | null,
+  pageSize: number = 50,
+  select: string = '*'
+): Promise<{ data: T[] | null; error: { message?: string } | null }> {
+  const candidates = await resolveTaskBoardCandidateIds(client, filters);
+  if (candidates.error) return { data: null, error: candidates.error };
+  if (candidates.empty) return { data: [], error: null };
+
+  let query = client.from('tasks').select(select);
+  if (filters.status && filters.status !== 'all') query = query.eq('status', filters.status);
+  query = applyTaskBoardCommonFilters(query, filters, candidates);
+
+  // Newest-first: task_number is a real, strictly-increasing Postgres sequence (unlike `id`, a
+  // random string — see the 2026-12-22 note above this interface), so "next page" is "everything
+  // with a SMALLER task_number than the last row of the previous page" — a plain `.lt()`, not the
+  // `.gt()` an ascending cursor would use.
+  if (cursor != null) query = query.lt('task_number', cursor);
+  query = query.order('task_number', { ascending: false }).limit(pageSize);
 
   const { data, error } = await query;
   return { data: (data as unknown as T[] | null) || null, error };
+}
+
+// --- Kanban-aware pagination (2026-12-22, same owner conversation as the task_number switch above).
+//
+// Problem fetchTasksFilteredPage alone doesn't solve for the Kanban board specifically: a single
+// newest-first page is dominated by whichever status tasks start in ('todo' — every task is created
+// with status='todo', see create_task_copy) and starves columns a task only reaches after aging
+// (in_progress/completed/closed) — those would look empty for several pages even though plenty of
+// matching rows exist, just with smaller task_numbers. Confirmed and deliberately accepted by the
+// owner as the trade-off of per-board (not per-column) paging.
+//
+// Fix: one "page" = one small slice PER STATUS COLUMN, fetched in parallel and merged, each column
+// keeping its own independent keyset cursor (a task_number boundary) so "load next page" advances
+// every column together while each one's position within its own status is unaffected by how many
+// rows the other columns have. The board still shows one "page N" to the user (Next/Previous), but
+// under the hood it's N small per-column queries, not one shared cursor across statuses.
+export interface TaskBoardColumnsPageResult<T> {
+  /** This page's rows for that column, newest (largest task_number) first. */
+  data: T[];
+  /** Pass this back as that column's next cursor to get the following page; null = no more rows. */
+  nextCursor: number | null;
+  hasMore: boolean;
+}
+
+function splitPageSizeAcrossColumns(pageSize: number, columnCount: number): number[] {
+  // Fair split: every column gets at least floor(pageSize / columnCount); the remainder (pageSize
+  // mod columnCount) is handed one-each to the first columns so the total adds up to exactly
+  // pageSize rather than quietly under-filling the page by a few rows.
+  const base = Math.floor(pageSize / columnCount);
+  const remainder = pageSize % columnCount;
+  return Array.from({ length: columnCount }, (_, i) => base + (i < remainder ? 1 : 0));
+}
+
+export async function fetchTaskBoardColumnsPage<T extends { id: string; task_number?: number | null }>(
+  client: SupabaseClient,
+  filters: TaskBoardFilterParams,
+  cursors: Partial<Record<TaskStatus, number | null>>,
+  pageSize: number = 50,
+  select: string = '*',
+  columns?: TaskStatus[]
+): Promise<{ data: Record<TaskStatus, TaskBoardColumnsPageResult<T>> | null; error: { message?: string } | null }> {
+  // A caller that already narrowed to one specific status (filters.status) only has one real
+  // column to split across — splitting pageSize across all 6 anyway would under-fill that single
+  // column's page for no reason.
+  const effectiveColumns = columns ?? (filters.status && filters.status !== 'all' ? [filters.status] : TASK_BOARD_ALL_COLUMNS);
+
+  const candidates = await resolveTaskBoardCandidateIds(client, filters);
+  if (candidates.error) return { data: null, error: candidates.error };
+  if (candidates.empty) {
+    const empty = Object.fromEntries(
+      effectiveColumns.map((col) => [col, { data: [], nextCursor: null, hasMore: false }])
+    ) as Record<TaskStatus, TaskBoardColumnsPageResult<T>>;
+    return { data: empty, error: null };
+  }
+
+  const perColumnLimits = splitPageSizeAcrossColumns(pageSize, effectiveColumns.length);
+
+  const results = await Promise.all(
+    effectiveColumns.map(async (status, i) => {
+      const limit = perColumnLimits[i];
+      let query = client.from('tasks').select(select).eq('status', status);
+      query = applyTaskBoardCommonFilters(query, filters, candidates);
+
+      const cursor = cursors[status];
+      if (cursor != null) query = query.lt('task_number', cursor);
+      // Ask for one extra row to know whether there's a next page for THIS column, without a
+      // separate count query — standard "limit + 1, then trim" technique.
+      query = query.order('task_number', { ascending: false }).limit(limit + 1);
+
+      const { data, error } = await query;
+      return { status, limit, data: (data as unknown as T[] | null) || null, error };
+    })
+  );
+
+  const firstError = results.find((r) => r.error)?.error || null;
+  if (firstError) return { data: null, error: firstError };
+
+  const byColumn = {} as Record<TaskStatus, TaskBoardColumnsPageResult<T>>;
+  for (const { status, limit, data } of results) {
+    const rows = data || [];
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const last = page[page.length - 1] as unknown as { task_number?: number | null } | undefined;
+    // task_number is NOT NULL + unique at the DB level (20261222300000_task_number.sql) — the
+    // `?? null` here only satisfies TypeScript's optional field, it's never actually expected to
+    // fire for a real row.
+    byColumn[status] = { data: page, nextCursor: hasMore && last ? last.task_number ?? null : null, hasMore };
+  }
+
+  return { data: byColumn, error: null };
 }
 
 // Dev-only: expose supabase globally for browser verification and direct security testing

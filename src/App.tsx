@@ -46,7 +46,10 @@ import {
   fetchTasksWindowed,
   fetchTasksInDateRange,
   searchTasksAcrossAllTime,
+  fetchTaskBoardColumnsPage,
 } from './lib/supabase';
+import type { TaskBoardFilterParams, TaskBoardColumnsPageResult } from './lib/supabase';
+import type { TaskBoardCursors } from './lib/taskBoardPagination';
 import { canRegisterClient, canUseEmployeeTestingMode, canImpersonateEmployees, isActiveEmployee, canAccessClientOnboarding } from './lib/permissions';
 import { isInhouseClient, isInhouseTask } from './lib/clientStatus';
 import { ClientCompanyId, CLIENT_COMPANY_OPTIONS, getClientCompanyLabel } from './lib/clientCompany';
@@ -2513,6 +2516,29 @@ export default function App() {
       return Array.from(byId.values());
     });
   }, []);
+
+  // Kanban pagination (2026-12-22): a thin wrapper so CrossTeamTaskBoard never imports a supabase
+  // client directly, same posture as every other onLoadX/onSearchX callback here. Uses supabaseRaw,
+  // not the `supabase` Proxy export, for the same reason fetchTasksInDateRange/
+  // searchTasksAcrossAllTime above do: createTasksRLSQueryBuilder (the Proxy's `tasks`-table
+  // wrapper) only forwards a small hand-picked set of query-builder methods (eq/neq/in/order/limit/
+  // single/...) — it has no `.or()`, `.not()`, or `.lt()`, all of which
+  // fetchTaskBoardColumnsPage's filter building depends on; calling through the wrapped client
+  // would throw at runtime the moment any of those is used, not silently misbehave.
+  const fetchTaskBoardPage = useCallback(
+    async (
+      filters: TaskBoardFilterParams,
+      cursors: TaskBoardCursors,
+      pageSize: number
+    ): Promise<{
+      data: Record<TaskStatus, TaskBoardColumnsPageResult<TaskRecord>> | null;
+      error: { message?: string } | null;
+    }> => {
+      if (!isSupabaseConfigured()) return { data: null, error: { message: 'Supabase is not configured.' } };
+      return fetchTaskBoardColumnsPage<TaskRecord>(supabaseRaw, filters, cursors, pageSize);
+    },
+    []
+  );
 
   // Second on-demand backfill for CLOSED tasks, scoped by ASSIGNEE instead of date: a few views
   // (EmployeeProfileModal's/CapacityManagement's drilldown "Delivered/Completed tasks" count)
@@ -11622,6 +11648,7 @@ export default function App() {
                   briefFieldSchemas={briefFieldSchemas}
                   onLoadTasksInRange={ensureTasksInDateRange}
                   onSearchAllTasks={searchAllTasks}
+                  onFetchBoardPage={fetchTaskBoardPage}
                   tasksDefaultWindowDays={OPEN_TASKS_DEFAULT_WINDOW_DAYS}
                 />
               </div>
@@ -11707,6 +11734,7 @@ export default function App() {
                     briefFieldSchemas={briefFieldSchemas}
                     onLoadTasksInRange={ensureTasksInDateRange}
                     onSearchAllTasks={searchAllTasks}
+                    onFetchBoardPage={fetchTaskBoardPage}
                     tasksDefaultWindowDays={OPEN_TASKS_DEFAULT_WINDOW_DAYS}
                   />
                 ) : (
