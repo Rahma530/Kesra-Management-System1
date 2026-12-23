@@ -782,9 +782,12 @@ export interface ClientRenewalEventRecord {
   // Owner's 2026-12-03 request: a renewal that happened before client_renewal_payments existed
   // has no payment row to attach proof to — so the proof (a self-uploaded transfer screenshot)
   // is attached directly to the renewal record it's actually about, here, instead of creating a
-  // separate payment row just to carry it. Optional/nullable — most events predate this and have
-  // none; added via update_client_renewal_event (20270225000000_renewal_event_screenshot.sql).
-  transfer_screenshot_path?: string | null;
+  // separate payment row just to carry it. Added via update_client_renewal_event
+  // (20270225000000_renewal_event_screenshot.sql). Owner's 2026-12-23 request: converted from a
+  // single nullable path to an array (some events need more than one screenshot) — see
+  // 20270263000000_renewal_attachments_multi_file.sql. Empty array = none on file, same meaning
+  // the old null used to carry.
+  transfer_screenshot_paths: string[];
 }
 
 // client_renewal_payments — one row per payment collected toward a client's CURRENT renewal
@@ -815,8 +818,12 @@ export interface ClientRenewalPaymentRecord {
   payment_channel: RenewalPaymentChannel;
   payment_date: string;
   renewal_duration_months: 1 | 3 | 6 | 12;
-  transfer_screenshot_path: string;
-  new_contract_path?: string | null;
+  // Owner's 2026-12-23 request: converted from single nullable paths to arrays (special cases
+  // need more than one screenshot/contract file) — see
+  // 20270263000000_renewal_attachments_multi_file.sql. transfer_screenshot_paths always has at
+  // least one element; new_contract_paths is an empty array when no contract was attached.
+  transfer_screenshot_paths: string[];
+  new_contract_paths: string[];
   recorded_by: string;
   created_at: string;
 }
@@ -869,7 +876,10 @@ export interface ClientPercentageAgreementRecord {
   percentage_rate: number | null;
   commission_amount: number;
   payment_channel: RenewalPaymentChannel;
-  transfer_screenshot_path: string;
+  // Owner's 2026-12-23 request: converted from a single path to an array (special cases need more
+  // than one screenshot) — see 20270263000000_renewal_attachments_multi_file.sql. Always has at
+  // least one element.
+  transfer_screenshot_paths: string[];
   // Optional pointer to whichever client_contracts row was shown for reference when this was
   // recorded (Client Dashboard's own latest-contract) — informational only, never enforced.
   contract_id: string | null;

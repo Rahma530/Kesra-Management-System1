@@ -660,25 +660,38 @@ export function buildClientContractStoragePath(
 // (Client Renewals, 2026-11-18). kind distinguishes the two files a single payment can carry
 // (transfer screenshot vs an optional new contract) so they never collide under the same
 // paymentId prefix.
+// Owner's 2026-12-23 request: every field this helper feeds (transfer screenshot, new contract)
+// now accepts more than one file — index disambiguates multiple files uploaded in the same batch
+// (e.g. two files picked at once with the same original filename) so they never collide under
+// the same paymentId/kind prefix. Defaults to 0 so every pre-existing call site (always exactly
+// one file) keeps producing the exact same path as before.
 export function buildClientRenewalPaymentStoragePath(
   clientId: string,
   paymentId: string,
   kind: 'screenshot' | 'contract',
-  rawFilename: string
+  rawFilename: string,
+  index = 0
 ): string {
-  return `${clientId}/${paymentId}-${kind}-${sanitizeAttachmentFilename(rawFilename)}`;
+  const indexSegment = index > 0 ? `-${index}` : '';
+  return `${clientId}/${paymentId}-${kind}${indexSegment}-${sanitizeAttachmentFilename(rawFilename)}`;
 }
 
 // Same convention, for the 'client-percentage-agreements' bucket (ClientRenewalsPage.tsx's
 // "Percentage"/"نسبة" tab, 2026-12-16). First path segment MUST be the client's own id — the
 // storage.objects RLS policies (20270260000000_client_percentage_agreements.sql) read
 // (storage.foldername(name))[1] as the client_id to re-derive visibility from public.clients.
+// Owner's 2026-12-23 request: this field now accepts more than one screenshot — index
+// disambiguates multiple files uploaded in the same batch, same as
+// buildClientRenewalPaymentStoragePath above. Defaults to 0 so every pre-existing call site keeps
+// producing the exact same path as before.
 export function buildClientPercentageAgreementStoragePath(
   clientId: string,
   agreementId: string,
-  rawFilename: string
+  rawFilename: string,
+  index = 0
 ): string {
-  return `${clientId}/${agreementId}-screenshot-${sanitizeAttachmentFilename(rawFilename)}`;
+  const indexSegment = index > 0 ? `-${index}` : '';
+  return `${clientId}/${agreementId}-screenshot${indexSegment}-${sanitizeAttachmentFilename(rawFilename)}`;
 }
 
 // Same convention, for the 'brief-attachments' bucket. First path segment MUST be the brief's own

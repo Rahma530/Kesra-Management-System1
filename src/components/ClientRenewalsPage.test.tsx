@@ -49,7 +49,8 @@ function payment(overrides: Partial<ClientRenewalPaymentRecord> = {}): ClientRen
     payment_channel: 'mahdy',
     renewal_value: 1200,
     renewal_duration_months: 1,
-    transfer_screenshot_path: '',
+    transfer_screenshot_paths: [],
+    new_contract_paths: [],
     created_at: '2026-12-01T00:00:00Z',
     recorded_by: 'agent1',
     ...overrides,
@@ -290,7 +291,7 @@ describe('ClientRenewalsPage — recording payments', () => {
     expect(form.getByText('Amount paid is required.')).toBeInTheDocument();
     enter(form.getByLabelText('Amount Paid Now'), '500');
     fireEvent.click(save);
-    expect(form.getByText('A transfer screenshot is required.')).toBeInTheDocument();
+    expect(form.getByText('At least one transfer screenshot is required.')).toBeInTheDocument();
     attach(form.getByLabelText(/Transfer Screenshot/), screenshot);
     fireEvent.click(save);
     expect(form.getByText('The next renewal date is required.')).toBeInTheDocument();
@@ -310,7 +311,7 @@ describe('ClientRenewalsPage — recording payments', () => {
     expect(props.onUploadClientContract).toHaveBeenCalledExactlyOnceWith('c1', file);
     expect(props.onRecordRenewalPayment).toHaveBeenCalledExactlyOnceWith('c1', {
       renewalValue: 2000, amountPaid: 500, paymentChannel: 'kesra', renewalDurationMonths: 3,
-      transferScreenshot: screenshot, nextRenewalDate: '2027-03-25', newContract: file,
+      transferScreenshots: [screenshot], nextRenewalDate: '2027-03-25', newContracts: [file],
     });
     expect(props.onUploadClientContract.mock.invocationCallOrder[0]).toBeLessThan(props.onRecordRenewalPayment.mock.invocationCallOrder[0]);
   });
@@ -330,7 +331,7 @@ describe('ClientRenewalsPage — recording payments', () => {
     fireEvent.click(form.getByRole('button', { name: 'Record Payment' }));
 
     await waitFor(() => expect(props.onRecordRenewalPayment).toHaveBeenCalledWith('c1', expect.objectContaining({
-      renewalValue: 1200, amountPaid: 300, paymentChannel: 'mahdy', renewalDurationMonths: 1, newContract: null,
+      renewalValue: 1200, amountPaid: 300, paymentChannel: 'mahdy', renewalDurationMonths: 1, newContracts: [],
     })));
     expect(props.onUploadClientContract).not.toHaveBeenCalled();
   });
@@ -362,12 +363,12 @@ describe('ClientRenewalsPage — recording payments', () => {
     expect(form.getByText('Amount paid is required.')).toBeInTheDocument();
     enter(form.getByLabelText('Amount Paid Now'), '275');
     fireEvent.click(save);
-    expect(form.getByText('A transfer screenshot is required.')).toBeInTheDocument();
+    expect(form.getByText('At least one transfer screenshot is required.')).toBeInTheDocument();
     attach(form.getByLabelText(/Transfer Screenshot/), screenshot);
     await act(async () => { fireEvent.click(save); });
 
     expect(props.onAddRenewalInstallment).toHaveBeenCalledExactlyOnceWith('c1', {
-      amountPaid: 275, paymentChannel: 'mahdy', transferScreenshot: screenshot,
+      amountPaid: 275, paymentChannel: 'mahdy', transferScreenshots: [screenshot],
     });
     expect(props.onRecordRenewalPayment).not.toHaveBeenCalled();
     expect(screen.queryByRole('heading', { name: /Add Payment —/ })).not.toBeInTheDocument();
@@ -434,7 +435,7 @@ describe('ClientRenewalsPage — registering sales events', () => {
     expect(form.getByText('Enter a percentage rate between 0 and 100.')).toBeInTheDocument();
     enter(form.getByPlaceholderText('e.g. 10'), '10');
     fireEvent.click(save);
-    expect(form.getByText('Upload the transfer proof screenshot.')).toBeInTheDocument();
+    expect(form.getByText('Upload at least one transfer proof screenshot.')).toBeInTheDocument();
     expect(callback).not.toHaveBeenCalled();
     attach(form.getByLabelText(/Transfer Screenshot/), screenshot);
     await act(async () => { fireEvent.click(save); });
@@ -442,7 +443,7 @@ describe('ClientRenewalsPage — registering sales events', () => {
     expect(callback).toHaveBeenCalledExactlyOnceWith('c1', {
       targetValue: 50000, agreementStartDate: '2026-12-01', agreementEndDate: null, durationMonths: 1,
       calculationMode: 'percentage', percentageRate: 10, commissionAmount: null, paymentChannel: 'mahdy',
-      contractId: null, transferScreenshot: screenshot,
+      contractId: null, transferScreenshots: [screenshot],
     });
   });
 
@@ -492,7 +493,7 @@ describe('ClientRenewalsPage — editing and deleting payment history', () => {
   const first = payment({ id: 'first', amount_paid: 250, payment_date: '2026-12-01' });
   const latest = payment({
     id: 'latest', amount_paid: 500, payment_date: '2026-12-03', created_at: '2026-12-03T12:00:00Z',
-    payment_channel: 'kesra', renewal_duration_months: 3, transfer_screenshot_path: 'c1/old-proof.png',
+    payment_channel: 'kesra', renewal_duration_months: 3, transfer_screenshot_paths: ['c1/old-proof.png'],
   });
 
   it('opens the latest payment for editing, validates the amounts, and saves the replacement files', async () => {
@@ -535,7 +536,8 @@ describe('ClientRenewalsPage — editing and deleting payment history', () => {
     expect(props.onUploadClientContract).toHaveBeenCalledExactlyOnceWith('c1', replacement);
     expect(props.onUpdateRenewalPayment).toHaveBeenCalledExactlyOnceWith('latest', {
       renewalValue: 1600, amountPaid: 650, paymentChannel: 'mahdy', renewalDurationMonths: 6,
-      transferScreenshot: screenshot, newContract: replacement,
+      screenshotsTouched: true, keptScreenshotPaths: ['c1/old-proof.png'], newScreenshotFiles: [screenshot],
+      contractsTouched: true, keptContractPaths: [], newContractFiles: [replacement],
     });
     expect(props.onUploadClientContract.mock.invocationCallOrder[0]).toBeLessThan(
       props.onUpdateRenewalPayment.mock.invocationCallOrder[0],
@@ -565,7 +567,8 @@ describe('ClientRenewalsPage — editing and deleting payment history', () => {
     expect(onUpdateRenewalPayment).toHaveBeenCalledTimes(2);
     expect(onUpdateRenewalPayment).toHaveBeenLastCalledWith('first', {
       renewalValue: 1200, amountPaid: 300, paymentChannel: 'mahdy', renewalDurationMonths: 1,
-      transferScreenshot: null, newContract: null,
+      screenshotsTouched: false, keptScreenshotPaths: [], newScreenshotFiles: [],
+      contractsTouched: false, keptContractPaths: [], newContractFiles: [],
     });
     expect(props.onUploadClientContract).not.toHaveBeenCalled();
   });
@@ -617,14 +620,14 @@ describe('ClientRenewalsPage — full client history', () => {
       clientRenewalEventsByClientId: { c1: [{
         id: 'e1', client_id: 'c1', completed_target_date: '2026-11-27', actual_renewal_date: '2026-11-28',
         renewal_sequence: 1, created_at: '2026-11-28T00:00:00Z', recorded_by: 'agent1',
-        transfer_screenshot_path: 'c1/renewal-event.png',
+        transfer_screenshot_paths: ['c1/renewal-event.png'],
       }] },
       clientRenewalPayments: [
-        payment({ id: 'old', transfer_screenshot_path: 'c1/old-payment.png' }),
+        payment({ id: 'old', transfer_screenshot_paths: ['c1/old-payment.png'] }),
         payment({
           id: 'new', created_at: '2026-12-05T00:00:00Z', payment_date: '2026-12-05',
-          renewal_duration_months: 6, payment_channel: 'kesra', transfer_screenshot_path: 'c1/new-payment.png',
-          new_contract_path: 'c1/renewal-contract.png',
+          renewal_duration_months: 6, payment_channel: 'kesra', transfer_screenshot_paths: ['c1/new-payment.png'],
+          new_contract_paths: ['c1/renewal-contract.png'],
         }),
       ],
       clientUpsellEvents: [{
@@ -756,6 +759,7 @@ const legacyRenewal: ClientRenewalEventRecord = {
   id: 'legacy-renewal', client_id: 'c1', renewal_sequence: 1,
   completed_target_date: '2026-11-27', actual_renewal_date: '2026-12-01',
   created_at: '2026-12-01T00:00:00Z', recorded_by: 'agent1',
+  transfer_screenshot_paths: [],
 };
 const existingUpsell: ClientUpsellEventRecord = {
   id: 'upsell-1', client_id: 'c1', services_added: [], other_services_added: ['Newsletter'],
@@ -766,7 +770,7 @@ const existingAgreement: ClientPercentageAgreementRecord = {
   id: 'agreement-1', client_id: 'c1', target_value: 15000, agreement_start_date: '2026-11-01',
   agreement_end_date: '2026-12-01', duration_months: null, calculation_mode: 'fixed_amount',
   percentage_rate: null, commission_amount: 750, payment_channel: 'kesra',
-  transfer_screenshot_path: 'c1/agreement-proof.png', contract_id: 'prior-contract',
+  transfer_screenshot_paths: ['c1/agreement-proof.png'], contract_id: 'prior-contract',
   created_at: '2026-12-03T00:00:00Z', recorded_by: 'agent1',
 };
 
@@ -791,7 +795,7 @@ describe('ClientRenewalsPage — correcting a legacy renewal', () => {
     enter(target, '2026-11-29');
     enter(history.getByLabelText('Confirmed date'), '2026-12-02');
     fireEvent.click(save);
-    expect(history.getByText('A transfer screenshot is required.')).toBeInTheDocument();
+    expect(history.getByText('At least one transfer screenshot is required.')).toBeInTheDocument();
 
     const [proofInput, contractInput] = save.closest('div.space-y-2')!.querySelectorAll<HTMLInputElement>('input[type="file"]');
     const proof = receipt();
@@ -807,7 +811,8 @@ describe('ClientRenewalsPage — correcting a legacy renewal', () => {
     expect(props.onUploadClientContract).toHaveBeenCalledExactlyOnceWith('c1', replacement);
     expect(props.onUpdateRenewalEvent).toHaveBeenCalledExactlyOnceWith(legacyRenewal.id, {
       completed_target_date: '2026-11-29', actual_renewal_date: '2026-12-02',
-      transferScreenshot: proof, newContract: replacement,
+      screenshotsTouched: true, keptScreenshotPaths: [], newScreenshotFiles: [proof],
+      newContract: replacement,
     });
   });
 
@@ -815,13 +820,13 @@ describe('ClientRenewalsPage — correcting a legacy renewal', () => {
     const onUpdateRenewalEvent = vi.fn().mockRejectedValueOnce(new Error('Renewal update failed')).mockResolvedValueOnce(undefined);
     const props = openWorkflow({
       clientContracts: [contract], onUpdateRenewalEvent,
-      clientRenewalEventsByClientId: { c1: [{ ...legacyRenewal, transfer_screenshot_path: 'c1/legacy-proof.png' }] },
+      clientRenewalEventsByClientId: { c1: [{ ...legacyRenewal, transfer_screenshot_paths: ['c1/legacy-proof.png'] }] },
     });
     const history = openLegacyHistory();
     expect(history.getByText('Screenshot attached')).toBeInTheDocument();
     fireEvent.click(history.getByRole('button', { name: 'Edit' }));
     expect(history.getByRole('radio', { name: 'Keep existing contract' })).toBeChecked();
-    expect(await history.findByRole('img', { name: 'Transfer screenshot' })).toHaveAttribute('src', 'https://files.example/c1/legacy-proof.png');
+    expect(await history.findByRole('img', { name: /Transfer Screenshot/ })).toHaveAttribute('src', 'https://files.example/c1/legacy-proof.png');
     const date = history.getByLabelText('Confirmed date');
     enter(date, '2026-12-04');
     const save = history.getByRole('button', { name: 'Save' });
@@ -833,7 +838,8 @@ describe('ClientRenewalsPage — correcting a legacy renewal', () => {
     expect(onUpdateRenewalEvent).toHaveBeenCalledTimes(2);
     expect(onUpdateRenewalEvent).toHaveBeenLastCalledWith(legacyRenewal.id, {
       completed_target_date: '2026-11-27', actual_renewal_date: '2026-12-04',
-      transferScreenshot: null, newContract: null,
+      screenshotsTouched: false, keptScreenshotPaths: ['c1/legacy-proof.png'], newScreenshotFiles: [],
+      newContract: null,
     });
     expect(props.onUploadClientContract).not.toHaveBeenCalled();
   });
@@ -963,7 +969,8 @@ describe('ClientRenewalsPage — editing registered sales events', () => {
       expect(onUpdatePercentageAgreement).toHaveBeenLastCalledWith(existingAgreement.id, {
         targetValue: 15000, agreementStartDate: '2026-11-01', agreementEndDate: '2026-12-01',
         durationMonths: null, calculationMode: 'fixed_amount', percentageRate: null, commissionAmount: 900,
-        paymentChannel: 'kesra', contractId: 'prior-contract', transferScreenshot: null,
+        paymentChannel: 'kesra', contractId: 'prior-contract',
+        screenshotsTouched: false, keptScreenshotPaths: ['c1/agreement-proof.png'], newScreenshotFiles: [],
       });
       expect(props.onRecordPercentageAgreement).not.toHaveBeenCalled();
     } finally {
