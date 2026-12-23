@@ -3456,23 +3456,30 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
       )}
 
       {viewMode === 'kanban' && boardPaginationSupported && onFetchBoardPage && (
-        <div className="flex items-center justify-between px-1 pt-1 pb-3">
-          <div className="text-xs text-stone-500">
+        // 2026-12-23 layout fix (owner-reported): this used to be a single justify-between row,
+        // which pushed the Previous/Next/page-number control all the way to the right edge of a
+        // wide board — easy to miss, and visually unbalanced against the status text on the left.
+        // Centering the pager itself (independent of the status line above it) keeps it in the
+        // middle of the row regardless of how wide the board is.
+        <div className="px-1 pt-1 pb-3 space-y-1.5">
+          <div className="text-xs text-stone-500 text-center">
             {boardPageError
               ? boardPageError
               : boardPageLoading
               ? 'Loading…'
               : `Page ${boardPaginationState.currentPage}`}
           </div>
-          <TaskBoardPager
-            currentPage={boardPaginationState.currentPage}
-            knownPageCount={getKnownPageCount(boardPaginationState)}
-            hasMore={boardHasMorePages}
-            loading={boardPageLoading}
-            onPrevious={handleBoardPreviousPage}
-            onNext={handleBoardNextPage}
-            onGoToPage={handleBoardGoToPage}
-          />
+          <div className="flex items-center justify-center">
+            <TaskBoardPager
+              currentPage={boardPaginationState.currentPage}
+              knownPageCount={getKnownPageCount(boardPaginationState)}
+              hasMore={boardHasMorePages}
+              loading={boardPageLoading}
+              onPrevious={handleBoardPreviousPage}
+              onNext={handleBoardNextPage}
+              onGoToPage={handleBoardGoToPage}
+            />
+          </div>
         </div>
       )}
 
