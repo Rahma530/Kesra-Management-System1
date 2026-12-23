@@ -3167,8 +3167,16 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
           </button>
         </div>
 
-        {/* Detailed Dropdowns Filter Row */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-10 gap-3 pt-2">
+        {/* Detailed Dropdowns Filter Row — 2026-12-23 layout fix: this used to be a fixed
+            md:grid-cols-10 (one column per filter, however many filters there happened to be).
+            On a normal laptop/desktop width that's ~120-140px per filter — enough for a short
+            <select>, but not for the "Date range (all statuses)" control below (two date inputs +
+            an Apply button, naturally ~260px+), which got visibly clipped/overlapping the
+            scrollbar. auto-fit/minmax lets the browser put as many ~170px-minimum columns on a row
+            as actually fit (wrapping to a new row instead of squeezing), and the date-range filter
+            gets its own col-span-2 so it always has roughly double the room of an ordinary filter,
+            on every row width — not just a fix for one specific screen size. */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-[repeat(auto-fit,minmax(170px,1fr))] gap-3 pt-2">
           {/* Date Sort — order only, never changes which tasks are included (that's quick
               filter/the dropdowns below). Defaults to Newest First. */}
           <div>
@@ -3337,11 +3345,11 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
               so re-narrowing here only changes what this picker asks for next, not what's already
               in state. */}
           {onLoadTasksInRange && (
-            <div>
+            <div className="sm:col-span-2">
               <label className="text-[11px] font-semibold block mb-1 text-stone-400">
                 Date range (all statuses):
               </label>
-              <div className="flex items-center gap-1.5 text-[11px]" dir="ltr">
+              <div className="flex items-center gap-1.5 text-[11px] flex-wrap" dir="ltr">
                 <input
                   type="date"
                   value={taskRangeFrom}
