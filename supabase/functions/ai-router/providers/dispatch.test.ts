@@ -29,6 +29,12 @@ describe('callProvider', () => {
     const result = await callProvider('openrouter', { prompt: 'hi' });
     expect(result.text).toBe('openrouter-response');
   });
+
+  it('routes openrouter2 to callOpenAiCompatible with the second OpenRouter config', async () => {
+    const { callProvider } = await import('./dispatch.ts');
+    const result = await callProvider('openrouter2', { prompt: 'hi' });
+    expect(result.text).toBe('openrouter2-response');
+  });
 });
 
 describe('resolveProviderModel', () => {
@@ -36,12 +42,14 @@ describe('resolveProviderModel', () => {
     delete process.env.GEMINI_MODEL;
     delete process.env.GROQ_MODEL;
     delete process.env.OPENROUTER_MODEL;
+    delete process.env.OPENROUTER_MODEL_2;
   });
 
   afterEach(() => {
     delete process.env.GEMINI_MODEL;
     delete process.env.GROQ_MODEL;
     delete process.env.OPENROUTER_MODEL;
+    delete process.env.OPENROUTER_MODEL_2;
   });
 
   it('reads GEMINI_MODEL for gemini', async () => {
@@ -60,6 +68,12 @@ describe('resolveProviderModel', () => {
     process.env.OPENROUTER_MODEL = 'openrouter-x';
     const { resolveProviderModel } = await import('./dispatch.ts');
     expect(resolveProviderModel('openrouter')).toBe('openrouter-x');
+  });
+
+  it('reads OPENROUTER_MODEL_2 for openrouter2', async () => {
+    process.env.OPENROUTER_MODEL_2 = 'openrouter2-x';
+    const { resolveProviderModel } = await import('./dispatch.ts');
+    expect(resolveProviderModel('openrouter2')).toBe('openrouter2-x');
   });
 
   it('returns an empty string when the env var is unset', async () => {

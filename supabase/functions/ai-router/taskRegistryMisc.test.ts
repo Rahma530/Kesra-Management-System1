@@ -57,7 +57,7 @@ describe('TASK_REGISTRY — every task\'s stage functions are callable and well-
         expect(Array.isArray(providers)).toBe(true);
         expect(providers.length).toBeGreaterThan(0);
         for (const provider of providers) {
-          expect(['gemini', 'groq', 'openrouter']).toContain(provider);
+          expect(['gemini', 'groq', 'openrouter', 'openrouter2']).toContain(provider);
         }
         expect(['json', 'text']).toContain(stage.outputFormat);
 
@@ -100,9 +100,9 @@ describe('CAMPAIGN_SUMMARY_ANALYZE_ORDER env-var parsing (module-scope cached, r
     vi.resetModules();
   });
 
-  it('defaults to groq -> gemini -> openrouter when unset', async () => {
+  it('defaults to groq -> gemini -> openrouter -> openrouter2 when unset', async () => {
     const { TASK_REGISTRY } = await import('./taskRegistry');
-    expect(TASK_REGISTRY.CAMPAIGN_SUMMARY.stages[0].providers()).toEqual(['groq', 'gemini', 'openrouter']);
+    expect(TASK_REGISTRY.CAMPAIGN_SUMMARY.stages[0].providers()).toEqual(['groq', 'gemini', 'openrouter', 'openrouter2']);
   });
 
   it('honors a custom comma-separated order and de-duplicates repeats', async () => {

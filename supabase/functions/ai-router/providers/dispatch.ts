@@ -19,9 +19,26 @@ const OPENROUTER_CONFIG: OpenAiCompatibleConfig = {
   modelEnvVar: 'OPENROUTER_MODEL',
 };
 
+// 2026-12-24 addition: a 4th fallback slot — same OpenRouter account/key as OPENROUTER_CONFIG
+// above, but a DIFFERENT model (OPENROUTER_MODEL_2). Added specifically so a stage doesn't run out
+// of candidates when OPENROUTER_MODEL's free tier gets rate-limited (owner-observed: OpenRouter's
+// free models are rate-limited per-model upstream, shared across every OpenRouter user of that
+// model — not just per-account — so this is a real, independent buffer, not a duplicate of the
+// same limit). Set OPENROUTER_MODEL_2 to a different OpenRouter model id (ideally a paid/
+// low-cost one, which isn't subject to the free tier's shared-pool throttling at all) — same
+// required-env-var fail-closed behavior as every other model slot (see openaiCompatible.ts's
+// header comment).
+const OPENROUTER2_CONFIG: OpenAiCompatibleConfig = {
+  provider: 'openrouter2',
+  baseUrl: 'https://openrouter.ai/api/v1/chat/completions',
+  apiKeyEnvVar: 'OPENROUTER_API_KEY',
+  modelEnvVar: 'OPENROUTER_MODEL_2',
+};
+
 export function callProvider(provider: AiProvider, input: AiCallInput): Promise<AiCallSuccess> {
   if (provider === 'gemini') return callGemini(input);
   if (provider === 'groq') return callOpenAiCompatible(GROQ_CONFIG, input);
+  if (provider === 'openrouter2') return callOpenAiCompatible(OPENROUTER2_CONFIG, input);
   return callOpenAiCompatible(OPENROUTER_CONFIG, input);
 }
 
@@ -35,5 +52,6 @@ export function callProvider(provider: AiProvider, input: AiCallInput): Promise<
 export function resolveProviderModel(provider: AiProvider): string {
   if (provider === 'gemini') return Deno.env.get('GEMINI_MODEL') || '';
   if (provider === 'groq') return Deno.env.get('GROQ_MODEL') || '';
+  if (provider === 'openrouter2') return Deno.env.get('OPENROUTER_MODEL_2') || '';
   return Deno.env.get('OPENROUTER_MODEL') || '';
 }
