@@ -61,7 +61,7 @@ function err(message: string) {
 
 function fakeFromChain(result: { data: unknown; error: unknown }) {
   const chain: any = {};
-  ['select', 'eq', 'order', 'limit', 'insert', 'update', 'delete', 'upsert'].forEach((method) => {
+  ['select', 'eq', 'in', 'order', 'limit', 'insert', 'update', 'delete', 'upsert'].forEach((method) => {
     chain[method] = vi.fn(() => chain);
   });
   chain.then = (resolve: any, reject: any) => Promise.resolve(result).then(resolve, reject);
@@ -235,6 +235,34 @@ describe('ReportDraftWorkspace — new draft: pull sources, compose, save', () =
     fireEvent.click(screen.getByText('Pull sources again'));
     await waitFor(() => expect(screen.getByText(/Preview built from 1 authorized/)).toBeInTheDocument());
     expect(screen.getByText(/1 visible work logs/)).toBeInTheDocument();
+  });
+
+  // Regression test for the 2026-12-24 owner-reported bug ("Tuwaiq Stars and several other
+  // clients: any work log someone attached a link/photo to doesn't show up in the report"):
+  // daily_log_attachments (a file attached DIRECTLY to a daily log, independent of any linked
+  // task) was never resolved anywhere in this pipeline — only task_attachments via linked_task_ids
+  // was. A log with no typed summary_text and only a direct attachment rendered a blank line,
+  // which the PDF/HTML export then silently drops entirely — so the whole entry vanished from the
+  // report, not just its attachment.
+  it('still renders a work-log line (with its signed attachment link) for a log whose only evidence is a direct daily-log attachment, no typed text', async () => {
+    fromMock.mockReturnValueOnce(fakeFromChain(ok([{
+      id: 'att1', daily_log_id: 'log1', storage_path: 'log1/photo.png', filename: 'photo.png',
+      file_size: 100, mime_type: 'image/png', uploaded_by: 'u1', uploaded_at: '2026-12-10T10:00:00Z',
+    }])));
+    storageFromMock.mockReturnValue({
+      createSignedUrls: vi.fn().mockResolvedValue({
+        data: [{ signedUrl: 'https://signed.example.com/daily-log-attachments/log1/photo.png' }],
+        error: null,
+      }),
+    });
+    rpcMock.mockResolvedValueOnce(ok(manifestOf([dailyLog({ summary_text: '' })])));
+    render(<ReportDraftWorkspace {...baseProps()} />);
+
+    fireEvent.click(screen.getByText('Pull sources again'));
+    await waitFor(() => expect(screen.getByText(/Preview built from 1 authorized/)).toBeInTheDocument());
+    const textarea = screen.getByPlaceholderText('Pull sources or select a saved report') as HTMLTextAreaElement;
+    expect(textarea.value).toContain('مرفق');
+    expect(textarea.value).toContain('https://signed.example.com/daily-log-attachments/log1/photo.png');
   });
 
   it('shows a clear message and keeps "Save draft" disabled when the server rejects the preview request', async () => {
@@ -727,6 +755,14 @@ describe('ReportDraftWorkspace — Insert image', () => {
   });
 
   it('requires the report to already be saved before an image can be inserted', async () => {
+    // This is a brand-new, never-opened draft (no openReportId), so none of the describe block's
+    // own beforeEach's queued fromMock.mockReturnValueOnce(...) report-detail responses (versions/
+    // sources/suggestion) are ever consumed by the normal "open an existing report" fetches here.
+    // buildPreview's own attachment-link lookups (fetchTaskAttachmentLinks/
+    // fetchDailyLogAttachmentLinks) would otherwise wrongly consume those leftover queued values
+    // instead, so clear the queue and restore the safe empty-array fallback first.
+    fromMock.mockReset();
+    fromMock.mockReturnValue(fakeFromChain(ok([])));
     rpcMock.mockResolvedValueOnce(ok(manifestOf()));
     render(<ReportDraftWorkspace {...baseProps()} />);
     fireEvent.click(screen.getByText('Pull sources again'));

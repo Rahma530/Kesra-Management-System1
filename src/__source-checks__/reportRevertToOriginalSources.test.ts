@@ -16,7 +16,7 @@ describe('revertToOriginalSources', () => {
     const fnBody = workspace.slice(fnStart, fnEnd);
     expect(fnBody).toContain('const manifest = await fetchSourceManifest();');
     expect(fnBody).toContain(
-      "composeManifestContent(manifest, creatorNote, names, creativeSubject, attachmentLinksByTask, undefined, workLogServiceGrouping, effectiveScopeType === 'employee')"
+      "composeManifestContent(manifest, creatorNote, names, creativeSubject, attachmentLinksByTask, attachmentLinksByLog, undefined, workLogServiceGrouping, effectiveScopeType === 'employee')"
     );
     expect(/setDraftTextWithUndo\(\s*composeManifestContent\([^)]*\),\s*undefined\s*\);/.test(fnBody)).toBe(true);
   });
