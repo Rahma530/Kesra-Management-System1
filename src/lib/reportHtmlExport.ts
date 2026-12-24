@@ -617,8 +617,14 @@ export async function buildStructuredClientReportHtml(options: StructuredClientR
 
   const sectionsHtml = report.sections
     .map((section) => {
+      // block.title can be '' now (structuredReportText.ts's parseTitleBodyBlocks gives a
+      // standalone image/bullet with no sub-heading above it its own titleless block rather than
+      // dropping it) -- skip the <h3> entirely rather than rendering an empty heading bar.
       const blocksHtml = section.blocks
-        .map((block) => `<div class="service-block"><h3>${escapeHtml(block.title)}</h3>${renderBodyHtml(block.body, imageAssets)}</div>`)
+        .map((block) => {
+          const titleHtml = block.title ? `<h3>${escapeHtml(block.title)}</h3>` : '';
+          return `<div class="service-block">${titleHtml}${renderBodyHtml(block.body, imageAssets)}</div>`;
+        })
         .join('');
       return `<section class="kesra-section">
         <div class="sec-head"><div class="kesra-badge">${nextBadge()}</div><h2>${escapeHtml(section.heading)}</h2></div>
@@ -640,7 +646,11 @@ export async function buildStructuredClientReportHtml(options: StructuredClientR
     ? `<section class="kesra-section">
         <div class="sec-head"><div class="kesra-badge">${nextBadge()}</div><h2>Upcoming Work</h2></div>
         <div class="grid g3">${report.upcoming_work
-          .map((item) => `<div class="kesra-card"><h3 style="color:var(--heading);margin:0 0 8px">${escapeHtml(item.title)}</h3>${renderBodyHtml(item.body, imageAssets)}</div>`)
+          .map((item) => {
+            // Same titleless-block possibility as the per-service sections above.
+            const titleHtml = item.title ? `<h3 style="color:var(--heading);margin:0 0 8px">${escapeHtml(item.title)}</h3>` : '';
+            return `<div class="kesra-card">${titleHtml}${renderBodyHtml(item.body, imageAssets)}</div>`;
+          })
           .join('')}</div>
       </section>`
     : '';
