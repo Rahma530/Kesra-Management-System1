@@ -250,7 +250,17 @@ export function parseWorkLogEntries(body: string): { text: string; attachmentUrl
         entries[entries.length - 1].attachmentUrls.push(...links);
         return;
       }
-      entries.push({ text: cleanText || line, attachmentUrls: links });
+      // 2026-12-24: a link-only line with NO prior entry to attach to (e.g. the very first thing
+      // inserted via ReportDraftWorkspace's "Insert image" button, into an otherwise-empty draft)
+      // used to fall back to `line` here -- the untouched original text, meaning the raw 150+
+      // character signed URL itself became this entry's visible `text`, rendered as a plain
+      // paragraph by ReportContentPreview right alongside the actual image thumbnail. That raw
+      // link dominates the card visually, reading as "it shows as a link, not an image" even
+      // though the thumbnail is technically also there. `cleanText` is already '' in exactly this
+      // case (extractLinks stripped the one and only link out) -- entries.push below already
+      // carries `links` into attachmentUrls regardless, so there is nothing `|| line` ever
+      // legitimately recovers; it only ever reintroduces the raw link as text.
+      entries.push({ text: cleanText, attachmentUrls: links });
     });
   return entries;
 }
@@ -284,7 +294,12 @@ function renderWorkLogsSection(sections: PdfParagraph[], imageAssets: Map<string
           const linksHtml = linkOnlyUrls.length
             ? `<p>${linkOnlyUrls.map((url) => `<a href="${escapeHtml(url)}" target="_blank" rel="noopener">View attachment</a>`).join(' · ')}</p>`
             : '';
-          return `<div class="kesra-card" style="margin-bottom:10px"><p>${escapeHtml(entry.text)}</p>${shotsHtml}${linksHtml}</div>`;
+          // entry.text can legitimately be '' now (a link-only entry with no prior entry to
+          // attach to — see parseWorkLogEntries's own comment above) — an empty <p></p> is
+          // harmless, but skipping it matches ReportContentPreview.tsx's own `{entry.text && ...}`
+          // guard exactly, so the exported HTML never shows a blank line the live preview doesn't.
+          const textHtml = entry.text ? `<p>${escapeHtml(entry.text)}</p>` : '';
+          return `<div class="kesra-card" style="margin-bottom:10px">${textHtml}${shotsHtml}${linksHtml}</div>`;
         })
         .join('');
       // Per-service sub-section (client-scope report: "Social Media", "Media Buying", ...) gets its
