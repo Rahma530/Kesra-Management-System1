@@ -8748,12 +8748,15 @@ export default function App() {
       amountPaid: number;
       paymentChannel: RenewalPaymentChannel;
       renewalDurationMonths: 1 | 3 | 6 | 12;
-      transferScreenshot: File;
+      // Owner's 2026-12-23 request: special cases need more than one transfer screenshot or
+      // contract file — both are now arrays (never empty for screenshots; a contract array may
+      // be empty when the AM kept the existing contract instead of uploading a new one).
+      transferScreenshots: File[];
       // Next renewal date is always hand-typed by the AM (2026-11-19 rework) — never computed
       // from renewalDurationMonths, since the real-world renewal can slip from what the math
       // would predict.
       nextRenewalDate: string;
-      newContract?: File | null;
+      newContracts?: File[];
     }
   ) => {
     if (!supabaseActive) {
@@ -8762,36 +8765,37 @@ export default function App() {
     }
 
     const paymentId = `rpay-${Date.now().toString().slice(-6)}`;
-    const screenshotPath = buildClientRenewalPaymentStoragePath(
-      clientId,
-      paymentId,
-      'screenshot',
-      input.transferScreenshot.name
-    );
-
-    const { error: screenshotUploadError } = await withResultRetry(() =>
-      supabase.storage.from('client-renewal-payments').upload(screenshotPath, input.transferScreenshot, { contentType: input.transferScreenshot.type })
-    );
-    if (screenshotUploadError) {
-      console.error('Supabase renewal-payment screenshot upload error:', screenshotUploadError);
-      throw screenshotUploadError;
+    const screenshotPaths: string[] = [];
+    for (let i = 0; i < input.transferScreenshots.length; i++) {
+      const file = input.transferScreenshots[i];
+      const path = buildClientRenewalPaymentStoragePath(clientId, paymentId, 'screenshot', file.name, i);
+      const { error: screenshotUploadError } = await withResultRetry(() =>
+        supabase.storage.from('client-renewal-payments').upload(path, file, { contentType: file.type })
+      );
+      if (screenshotUploadError) {
+        console.error('Supabase renewal-payment screenshot upload error:', screenshotUploadError);
+        if (screenshotPaths.length > 0) await supabase.storage.from('client-renewal-payments').remove(screenshotPaths);
+        throw screenshotUploadError;
+      }
+      screenshotPaths.push(path);
     }
 
-    let contractPath: string | null = null;
-    const newContractFile = input.newContract;
-    if (newContractFile) {
-      contractPath = buildClientRenewalPaymentStoragePath(clientId, paymentId, 'contract', newContractFile.name);
-      const uploadPath = contractPath;
+    const contractPaths: string[] = [];
+    const newContractFiles = input.newContracts ?? [];
+    for (let i = 0; i < newContractFiles.length; i++) {
+      const file = newContractFiles[i];
+      const path = buildClientRenewalPaymentStoragePath(clientId, paymentId, 'contract', file.name, i);
       const { error: contractUploadError } = await withResultRetry(() =>
-        supabase.storage.from('client-renewal-payments').upload(uploadPath, newContractFile, { contentType: newContractFile.type })
+        supabase.storage.from('client-renewal-payments').upload(path, file, { contentType: file.type })
       );
       if (contractUploadError) {
         console.error('Supabase renewal-payment contract upload error:', contractUploadError);
-        // Clean up the screenshot already uploaded above rather than leaving an orphaned object
-        // with no payment row to reference it.
-        await supabase.storage.from('client-renewal-payments').remove([screenshotPath]);
+        // Clean up the screenshots/contracts already uploaded above rather than leaving orphaned
+        // objects with no payment row to reference them.
+        await supabase.storage.from('client-renewal-payments').remove([...screenshotPaths, ...contractPaths]);
         throw contractUploadError;
       }
+      contractPaths.push(path);
     }
 
     const { data: rpcResult, error: rpcError } = await supabase.rpc('record_client_renewal_payment', {
@@ -8800,14 +8804,13 @@ export default function App() {
       p_amount_paid: input.amountPaid,
       p_payment_channel: input.paymentChannel,
       p_renewal_duration_months: input.renewalDurationMonths,
-      p_transfer_screenshot_path: screenshotPath,
+      p_transfer_screenshot_paths: screenshotPaths,
       p_next_renewal_date: input.nextRenewalDate,
-      p_new_contract_path: contractPath,
+      p_new_contract_paths: contractPaths,
     });
     if (rpcError) {
       console.error('record_client_renewal_payment error:', rpcError);
-      const pathsToClean = contractPath ? [screenshotPath, contractPath] : [screenshotPath];
-      await supabase.storage.from('client-renewal-payments').remove(pathsToClean);
+      await supabase.storage.from('client-renewal-payments').remove([...screenshotPaths, ...contractPaths]);
       throw rpcError;
     }
 
@@ -8833,8 +8836,8 @@ export default function App() {
       payment_channel: input.paymentChannel,
       payment_date: new Date().toISOString().slice(0, 10),
       renewal_duration_months: input.renewalDurationMonths,
-      transfer_screenshot_path: screenshotPath,
-      new_contract_path: contractPath,
+      transfer_screenshot_paths: screenshotPaths,
+      new_contract_paths: contractPaths,
       recorded_by: currentUser.id,
       created_at: new Date().toISOString(),
     };
@@ -8863,6 +8866,7 @@ export default function App() {
         renewal_sequence: renewalSequence,
         recorded_by: currentUser.id,
         created_at: new Date().toISOString(),
+        transfer_screenshot_paths: [],
       };
       setClientRenewalEvents((prev) => [...prev, newEvent]);
       showNotification('Renewal payment recorded — cycle fully paid, renewal confirmed.');
@@ -8880,7 +8884,7 @@ export default function App() {
   // status/history/events touched here, that already happened on the first payment.
   const handleAddRenewalInstallment = async (
     clientId: string,
-    input: { amountPaid: number; paymentChannel: RenewalPaymentChannel; transferScreenshot: File }
+    input: { amountPaid: number; paymentChannel: RenewalPaymentChannel; transferScreenshots: File[] }
   ) => {
     if (!supabaseActive) {
       showNotification('Recording a renewal payment requires a connected Supabase backend.', 'info');
@@ -8888,30 +8892,30 @@ export default function App() {
     }
 
     const paymentId = `rpay-${Date.now().toString().slice(-6)}`;
-    const screenshotPath = buildClientRenewalPaymentStoragePath(
-      clientId,
-      paymentId,
-      'screenshot',
-      input.transferScreenshot.name
-    );
-
-    const { error: screenshotUploadError } = await withResultRetry(() =>
-      supabase.storage.from('client-renewal-payments').upload(screenshotPath, input.transferScreenshot, { contentType: input.transferScreenshot.type })
-    );
-    if (screenshotUploadError) {
-      console.error('Supabase renewal-installment screenshot upload error:', screenshotUploadError);
-      throw screenshotUploadError;
+    const screenshotPaths: string[] = [];
+    for (let i = 0; i < input.transferScreenshots.length; i++) {
+      const file = input.transferScreenshots[i];
+      const path = buildClientRenewalPaymentStoragePath(clientId, paymentId, 'screenshot', file.name, i);
+      const { error: screenshotUploadError } = await withResultRetry(() =>
+        supabase.storage.from('client-renewal-payments').upload(path, file, { contentType: file.type })
+      );
+      if (screenshotUploadError) {
+        console.error('Supabase renewal-installment screenshot upload error:', screenshotUploadError);
+        if (screenshotPaths.length > 0) await supabase.storage.from('client-renewal-payments').remove(screenshotPaths);
+        throw screenshotUploadError;
+      }
+      screenshotPaths.push(path);
     }
 
     const { data: rpcResult, error: rpcError } = await supabase.rpc('record_renewal_installment', {
       p_client_id: clientId,
       p_amount_paid: input.amountPaid,
       p_payment_channel: input.paymentChannel,
-      p_transfer_screenshot_path: screenshotPath,
+      p_transfer_screenshot_paths: screenshotPaths,
     });
     if (rpcError) {
       console.error('record_renewal_installment error:', rpcError);
-      await supabase.storage.from('client-renewal-payments').remove([screenshotPath]);
+      await supabase.storage.from('client-renewal-payments').remove(screenshotPaths);
       throw rpcError;
     }
 
@@ -8931,8 +8935,8 @@ export default function App() {
       payment_channel: input.paymentChannel,
       payment_date: new Date().toISOString().slice(0, 10),
       renewal_duration_months: existingForCycle?.renewal_duration_months ?? 1,
-      transfer_screenshot_path: screenshotPath,
-      new_contract_path: null,
+      transfer_screenshot_paths: screenshotPaths,
+      new_contract_paths: [],
       recorded_by: currentUser.id,
       created_at: new Date().toISOString(),
     };
@@ -8955,7 +8959,14 @@ export default function App() {
     patch: {
       completed_target_date: string;
       actual_renewal_date: string;
-      transferScreenshot?: File | null;
+      // Owner's 2026-12-23 request: this field now accepts more than one screenshot. Passing
+      // screenshotsTouched: false leaves whatever's already attached untouched
+      // (update_client_renewal_event's own coalesce); true means the AM actually opened/edited
+      // the attachments section, so keptScreenshotPaths + any newly-uploaded files become the
+      // record's full new array (an empty result is a deliberate "remove them all").
+      screenshotsTouched: boolean;
+      keptScreenshotPaths?: string[];
+      newScreenshotFiles?: File[];
       newContract?: File | null;
     }
   ) => {
@@ -8964,31 +8975,33 @@ export default function App() {
       return;
     }
 
-    let screenshotPath: string | null = null;
-    const renewalEventScreenshotFile = patch.transferScreenshot;
-    if (renewalEventScreenshotFile) {
+    let finalPaths: string[] | null = null;
+    if (patch.screenshotsTouched) {
       const existingEvent = clientRenewalEvents.find((e) => e.id === eventId);
-      screenshotPath = buildClientRenewalPaymentStoragePath(
-        existingEvent?.client_id || eventId,
-        eventId,
-        'screenshot',
-        renewalEventScreenshotFile.name
-      );
-      const uploadPath = screenshotPath;
-      const { error: uploadError } = await withResultRetry(() =>
-        supabase.storage.from('client-renewal-payments').upload(uploadPath, renewalEventScreenshotFile, { contentType: renewalEventScreenshotFile.type, upsert: true })
-      );
-      if (uploadError) {
-        console.error('Supabase renewal-event screenshot upload error:', uploadError);
-        throw uploadError;
+      const kept = patch.keptScreenshotPaths ?? [];
+      const uploaded: string[] = [];
+      const filesToUpload = patch.newScreenshotFiles ?? [];
+      for (let i = 0; i < filesToUpload.length; i++) {
+        const file = filesToUpload[i];
+        const path = buildClientRenewalPaymentStoragePath(existingEvent?.client_id || eventId, eventId, 'screenshot', file.name, kept.length + i);
+        const { error: uploadError } = await withResultRetry(() =>
+          supabase.storage.from('client-renewal-payments').upload(path, file, { contentType: file.type, upsert: true })
+        );
+        if (uploadError) {
+          console.error('Supabase renewal-event screenshot upload error:', uploadError);
+          if (uploaded.length > 0) await supabase.storage.from('client-renewal-payments').remove(uploaded);
+          throw uploadError;
+        }
+        uploaded.push(path);
       }
+      finalPaths = [...kept, ...uploaded];
     }
 
     const { error } = await supabase.rpc('update_client_renewal_event', {
       p_event_id: eventId,
       p_completed_target_date: patch.completed_target_date,
       p_actual_renewal_date: patch.actual_renewal_date,
-      p_transfer_screenshot_path: screenshotPath,
+      p_transfer_screenshot_paths: finalPaths,
     });
     if (error) {
       console.error('update_client_renewal_event error:', error);
@@ -9002,7 +9015,7 @@ export default function App() {
               ...e,
               completed_target_date: patch.completed_target_date,
               actual_renewal_date: patch.actual_renewal_date,
-              ...(screenshotPath ? { transfer_screenshot_path: screenshotPath } : {}),
+              ...(finalPaths ? { transfer_screenshot_paths: finalPaths } : {}),
             }
           : e
       )
@@ -9076,8 +9089,16 @@ export default function App() {
       amountPaid: number;
       paymentChannel: RenewalPaymentChannel;
       renewalDurationMonths: 1 | 3 | 6 | 12;
-      transferScreenshot?: File | null;
-      newContract?: File | null;
+      // Owner's 2026-12-23 request: both fields now accept more than one file. *Touched: false
+      // leaves whatever's already attached untouched (coalesce, same as before); true means the
+      // AM opened/edited that section, so kept paths + newly-uploaded files become the full new
+      // array for that field (an empty result is a deliberate "remove them all").
+      screenshotsTouched: boolean;
+      keptScreenshotPaths?: string[];
+      newScreenshotFiles?: File[];
+      contractsTouched: boolean;
+      keptContractPaths?: string[];
+      newContractFiles?: File[];
     }
   ) => {
     if (!supabaseActive) {
@@ -9085,42 +9106,48 @@ export default function App() {
       return;
     }
 
-    let screenshotPath: string | null = null;
-    const paymentScreenshotFile = patch.transferScreenshot;
-    if (paymentScreenshotFile) {
-      screenshotPath = buildClientRenewalPaymentStoragePath(
-        clientRenewalPayments.find((p) => p.id === paymentId)?.client_id || paymentId,
-        paymentId,
-        'screenshot',
-        paymentScreenshotFile.name
-      );
-      const uploadPath = screenshotPath;
-      const { error: uploadError } = await withResultRetry(() =>
-        supabase.storage.from('client-renewal-payments').upload(uploadPath, paymentScreenshotFile, { contentType: paymentScreenshotFile.type, upsert: true })
-      );
-      if (uploadError) {
-        console.error('Supabase renewal-payment screenshot upload error:', uploadError);
-        throw uploadError;
+    const clientId = clientRenewalPayments.find((p) => p.id === paymentId)?.client_id || paymentId;
+
+    let finalScreenshotPaths: string[] | null = null;
+    if (patch.screenshotsTouched) {
+      const kept = patch.keptScreenshotPaths ?? [];
+      const uploaded: string[] = [];
+      const filesToUpload = patch.newScreenshotFiles ?? [];
+      for (let i = 0; i < filesToUpload.length; i++) {
+        const file = filesToUpload[i];
+        const path = buildClientRenewalPaymentStoragePath(clientId, paymentId, 'screenshot', file.name, kept.length + i);
+        const { error: uploadError } = await withResultRetry(() =>
+          supabase.storage.from('client-renewal-payments').upload(path, file, { contentType: file.type, upsert: true })
+        );
+        if (uploadError) {
+          console.error('Supabase renewal-payment screenshot upload error:', uploadError);
+          if (uploaded.length > 0) await supabase.storage.from('client-renewal-payments').remove(uploaded);
+          throw uploadError;
+        }
+        uploaded.push(path);
       }
+      finalScreenshotPaths = [...kept, ...uploaded];
     }
 
-    let contractPath: string | null = null;
-    const paymentContractFile = patch.newContract;
-    if (paymentContractFile) {
-      contractPath = buildClientRenewalPaymentStoragePath(
-        clientRenewalPayments.find((p) => p.id === paymentId)?.client_id || paymentId,
-        paymentId,
-        'contract',
-        paymentContractFile.name
-      );
-      const uploadPath = contractPath;
-      const { error: uploadError } = await withResultRetry(() =>
-        supabase.storage.from('client-renewal-payments').upload(uploadPath, paymentContractFile, { contentType: paymentContractFile.type, upsert: true })
-      );
-      if (uploadError) {
-        console.error('Supabase renewal-payment contract upload error:', uploadError);
-        throw uploadError;
+    let finalContractPaths: string[] | null = null;
+    if (patch.contractsTouched) {
+      const kept = patch.keptContractPaths ?? [];
+      const uploaded: string[] = [];
+      const filesToUpload = patch.newContractFiles ?? [];
+      for (let i = 0; i < filesToUpload.length; i++) {
+        const file = filesToUpload[i];
+        const path = buildClientRenewalPaymentStoragePath(clientId, paymentId, 'contract', file.name, kept.length + i);
+        const { error: uploadError } = await withResultRetry(() =>
+          supabase.storage.from('client-renewal-payments').upload(path, file, { contentType: file.type, upsert: true })
+        );
+        if (uploadError) {
+          console.error('Supabase renewal-payment contract upload error:', uploadError);
+          if (uploaded.length > 0) await supabase.storage.from('client-renewal-payments').remove(uploaded);
+          throw uploadError;
+        }
+        uploaded.push(path);
       }
+      finalContractPaths = [...kept, ...uploaded];
     }
 
     const { error } = await supabase.rpc('update_client_renewal_payment', {
@@ -9129,8 +9156,8 @@ export default function App() {
       p_amount_paid: patch.amountPaid,
       p_payment_channel: patch.paymentChannel,
       p_renewal_duration_months: patch.renewalDurationMonths,
-      p_transfer_screenshot_path: screenshotPath,
-      p_new_contract_path: contractPath,
+      p_transfer_screenshot_paths: finalScreenshotPaths,
+      p_new_contract_paths: finalContractPaths,
     });
     if (error) {
       console.error('update_client_renewal_payment error:', error);
@@ -9146,8 +9173,8 @@ export default function App() {
               amount_paid: patch.amountPaid,
               payment_channel: patch.paymentChannel,
               renewal_duration_months: patch.renewalDurationMonths,
-              transfer_screenshot_path: screenshotPath || p.transfer_screenshot_path,
-              new_contract_path: contractPath || p.new_contract_path,
+              transfer_screenshot_paths: finalScreenshotPaths ?? p.transfer_screenshot_paths,
+              new_contract_paths: finalContractPaths ?? p.new_contract_paths,
             }
           : p
       )
@@ -9176,9 +9203,7 @@ export default function App() {
     if (!payment) return;
 
     if (supabaseActive) {
-      const pathsToRemove = payment.new_contract_path
-        ? [payment.transfer_screenshot_path, payment.new_contract_path]
-        : [payment.transfer_screenshot_path];
+      const pathsToRemove = [...payment.transfer_screenshot_paths, ...payment.new_contract_paths];
       const { error: storageError } = await supabase.storage.from('client-renewal-payments').remove(pathsToRemove);
       if (storageError) {
         console.error('Supabase renewal-payment storage delete error:', storageError);
@@ -9327,7 +9352,8 @@ export default function App() {
       percentageRate: number | null;
       commissionAmount: number | null;
       paymentChannel: RenewalPaymentChannel;
-      transferScreenshot: File;
+      // Owner's 2026-12-23 request: this field now accepts more than one screenshot.
+      transferScreenshots: File[];
       contractId: string | null;
     }
   ) => {
@@ -9337,20 +9363,19 @@ export default function App() {
     }
 
     const agreementId = `pctagr-${Date.now().toString().slice(-6)}`;
-    const screenshotPath = buildClientPercentageAgreementStoragePath(
-      clientId,
-      agreementId,
-      input.transferScreenshot.name
-    );
-
-    const { error: screenshotUploadError } = await withResultRetry(() =>
-      supabase.storage
-        .from('client-percentage-agreements')
-        .upload(screenshotPath, input.transferScreenshot, { contentType: input.transferScreenshot.type })
-    );
-    if (screenshotUploadError) {
-      console.error('Supabase percentage-agreement screenshot upload error:', screenshotUploadError);
-      throw screenshotUploadError;
+    const screenshotPaths: string[] = [];
+    for (let i = 0; i < input.transferScreenshots.length; i++) {
+      const file = input.transferScreenshots[i];
+      const path = buildClientPercentageAgreementStoragePath(clientId, agreementId, file.name, i);
+      const { error: screenshotUploadError } = await withResultRetry(() =>
+        supabase.storage.from('client-percentage-agreements').upload(path, file, { contentType: file.type })
+      );
+      if (screenshotUploadError) {
+        console.error('Supabase percentage-agreement screenshot upload error:', screenshotUploadError);
+        if (screenshotPaths.length > 0) await supabase.storage.from('client-percentage-agreements').remove(screenshotPaths);
+        throw screenshotUploadError;
+      }
+      screenshotPaths.push(path);
     }
 
     const { data: rpcResult, error: rpcError } = await supabase.rpc('record_client_percentage_agreement', {
@@ -9363,12 +9388,12 @@ export default function App() {
       p_percentage_rate: input.percentageRate,
       p_commission_amount: input.commissionAmount,
       p_payment_channel: input.paymentChannel,
-      p_transfer_screenshot_path: screenshotPath,
+      p_transfer_screenshot_paths: screenshotPaths,
       p_contract_id: input.contractId,
     });
     if (rpcError) {
       console.error('record_client_percentage_agreement error:', rpcError);
-      await supabase.storage.from('client-percentage-agreements').remove([screenshotPath]);
+      await supabase.storage.from('client-percentage-agreements').remove(screenshotPaths);
       throw rpcError;
     }
 
@@ -9385,7 +9410,7 @@ export default function App() {
         percentage_rate: input.calculationMode === 'percentage' ? input.percentageRate : null,
         commission_amount: result.commission_amount,
         payment_channel: input.paymentChannel,
-        transfer_screenshot_path: screenshotPath,
+        transfer_screenshot_paths: screenshotPaths,
         contract_id: input.contractId,
         recorded_by: authenticatedUser?.id || '',
         created_at: new Date().toISOString(),
@@ -9410,7 +9435,12 @@ export default function App() {
       percentageRate: number | null;
       commissionAmount: number | null;
       paymentChannel: RenewalPaymentChannel;
-      transferScreenshot?: File | null;
+      // Owner's 2026-12-23 request: this field now accepts more than one screenshot.
+      // screenshotsTouched: false leaves the existing proof unchanged; true means kept paths +
+      // newly-uploaded files become the full new array.
+      screenshotsTouched: boolean;
+      keptScreenshotPaths?: string[];
+      newScreenshotFiles?: File[];
       contractId: string | null;
     }
   ) => {
@@ -9419,23 +9449,26 @@ export default function App() {
       return;
     }
 
-    let newScreenshotPath: string | null = null;
-    if (input.transferScreenshot) {
-      const existing = clientPercentageAgreements.find((e) => e.id === eventId);
-      newScreenshotPath = buildClientPercentageAgreementStoragePath(
-        existing?.client_id || 'unknown',
-        eventId,
-        input.transferScreenshot.name
-      );
-      const { error: uploadError } = await withResultRetry(() =>
-        supabase.storage
-          .from('client-percentage-agreements')
-          .upload(newScreenshotPath as string, input.transferScreenshot as File, { contentType: (input.transferScreenshot as File).type })
-      );
-      if (uploadError) {
-        console.error('Supabase percentage-agreement edit screenshot upload error:', uploadError);
-        throw uploadError;
+    const existing = clientPercentageAgreements.find((e) => e.id === eventId);
+    let finalScreenshotPaths: string[] | null = null;
+    if (input.screenshotsTouched) {
+      const kept = input.keptScreenshotPaths ?? [];
+      const uploaded: string[] = [];
+      const filesToUpload = input.newScreenshotFiles ?? [];
+      for (let i = 0; i < filesToUpload.length; i++) {
+        const file = filesToUpload[i];
+        const path = buildClientPercentageAgreementStoragePath(existing?.client_id || 'unknown', eventId, file.name, kept.length + i);
+        const { error: uploadError } = await withResultRetry(() =>
+          supabase.storage.from('client-percentage-agreements').upload(path, file, { contentType: file.type })
+        );
+        if (uploadError) {
+          console.error('Supabase percentage-agreement edit screenshot upload error:', uploadError);
+          if (uploaded.length > 0) await supabase.storage.from('client-percentage-agreements').remove(uploaded);
+          throw uploadError;
+        }
+        uploaded.push(path);
       }
+      finalScreenshotPaths = [...kept, ...uploaded];
     }
 
     const { data: rpcResult, error: rpcError } = await supabase.rpc('update_client_percentage_agreement', {
@@ -9448,13 +9481,13 @@ export default function App() {
       p_percentage_rate: input.percentageRate,
       p_commission_amount: input.commissionAmount,
       p_payment_channel: input.paymentChannel,
-      p_transfer_screenshot_path: newScreenshotPath,
+      p_transfer_screenshot_paths: finalScreenshotPaths,
       p_contract_id: input.contractId,
     });
     if (rpcError) {
       console.error('update_client_percentage_agreement error:', rpcError);
-      if (newScreenshotPath) {
-        await supabase.storage.from('client-percentage-agreements').remove([newScreenshotPath]);
+      if (finalScreenshotPaths && finalScreenshotPaths.length > 0) {
+        await supabase.storage.from('client-percentage-agreements').remove(finalScreenshotPaths);
       }
       throw rpcError;
     }
@@ -9463,11 +9496,11 @@ export default function App() {
       event_id: string;
       commission_amount: number;
       agreement_end_date: string;
-      old_transfer_screenshot_path: string | null;
+      removed_screenshot_paths: string[];
     } | null) ?? null;
 
-    if (result?.old_transfer_screenshot_path) {
-      await supabase.storage.from('client-percentage-agreements').remove([result.old_transfer_screenshot_path]);
+    if (result?.removed_screenshot_paths && result.removed_screenshot_paths.length > 0) {
+      await supabase.storage.from('client-percentage-agreements').remove(result.removed_screenshot_paths);
     }
 
     setClientPercentageAgreements((prev) =>
@@ -9483,7 +9516,7 @@ export default function App() {
               percentage_rate: input.calculationMode === 'percentage' ? input.percentageRate : null,
               commission_amount: result?.commission_amount ?? e.commission_amount,
               payment_channel: input.paymentChannel,
-              transfer_screenshot_path: newScreenshotPath || e.transfer_screenshot_path,
+              transfer_screenshot_paths: finalScreenshotPaths ?? e.transfer_screenshot_paths,
               contract_id: input.contractId,
             }
           : e
@@ -9504,9 +9537,9 @@ export default function App() {
       console.error('delete_client_percentage_agreement error:', rpcError);
       throw rpcError;
     }
-    const result = (rpcResult as { client_id: string; transfer_screenshot_path: string } | null) ?? null;
-    if (result?.transfer_screenshot_path) {
-      await supabase.storage.from('client-percentage-agreements').remove([result.transfer_screenshot_path]);
+    const result = (rpcResult as { client_id: string; transfer_screenshot_paths: string[] } | null) ?? null;
+    if (result?.transfer_screenshot_paths && result.transfer_screenshot_paths.length > 0) {
+      await supabase.storage.from('client-percentage-agreements').remove(result.transfer_screenshot_paths);
     }
     setClientPercentageAgreements((prev) => prev.filter((e) => e.id !== eventId));
     showNotification('Percentage agreement deleted.');

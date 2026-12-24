@@ -29,7 +29,7 @@
 // bg-purple-600/700 + text-white for buttons/badges — rather than one-off hex literals, so this
 // page needs no page-specific CSS to look right in both themes.
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, ChevronDown, Clock, FileSignature, Pencil, Search, Trash2, Upload, Users as UsersIcon, X } from 'lucide-react';
 import {
   ClientContractRecord,
@@ -247,6 +247,87 @@ const InlineFilePreview: React.FC<{
   );
 };
 
+// Local-file counterpart to InlineFilePreview — builds its own revocable object URL for a File
+// that hasn't been uploaded yet (same purpose every popover below used to hand-roll once per
+// single-file input with its own useMemo/useEffect pair).
+const NewFilePreviewTile: React.FC<{ file: File; size?: number }> = ({ file, size = 64 }) => {
+  const url = useMemo(() => URL.createObjectURL(file), [file]);
+  useEffect(() => {
+    return () => URL.revokeObjectURL(url);
+  }, [url]);
+  return <InlineFilePreview url={url} mimeType={file.type} alt={file.name} size={size} />;
+};
+
+// Owner's 2026-12-23 request: every transfer-screenshot/contract field across AM Renewal (Record
+// Payment, Add Installment, Renewal History edit, Payment History edit, Percentage Agreement
+// record+edit) now accepts any number of files instead of exactly one — "special cases" need it.
+// Shared here instead of duplicating the same already-attached-paths-plus-newly-picked-files UI
+// five times. `existingPaths`/`onRemoveExisting` manage paths already stored in the DB (shown via
+// a signed URL from the caller's own useSignedUrls bucket); `newFiles`/`onAddFiles`/`onRemoveNew`
+// manage locally-picked, not-yet-uploaded files.
+const MultiFileField: React.FC<{
+  label: string;
+  accept: string;
+  existingPaths: string[];
+  urls: Record<string, string>;
+  onRetryUrl: (path: string) => Promise<void>;
+  onRemoveExisting: (path: string) => void;
+  newFiles: File[];
+  onAddFiles: (files: File[]) => void;
+  onRemoveNew: (index: number) => void;
+  previewSize?: number;
+}> = ({ label, accept, existingPaths, urls, onRetryUrl, onRemoveExisting, newFiles, onAddFiles, onRemoveNew, previewSize = 64 }) => {
+  const inputRef = useRef<HTMLInputElement>(null);
+  return (
+    <div>
+      <p className="text-xs text-stone-400 mb-1">{label}</p>
+      {(existingPaths.length > 0 || newFiles.length > 0) && (
+        <div className="flex flex-wrap gap-2 mb-1.5">
+          {existingPaths.map((path) => (
+            <div key={path} className="relative">
+              <InlineFilePreview url={urls[path] || ''} alt={label} size={previewSize} onRetry={() => onRetryUrl(path)} />
+              <button
+                type="button"
+                onClick={() => onRemoveExisting(path)}
+                title="Remove"
+                className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-stone-900 border border-stone-600 text-stone-300 text-[10px] leading-none flex items-center justify-center hover:bg-red-900/60 hover:border-red-700"
+              >
+                ×
+              </button>
+            </div>
+          ))}
+          {newFiles.map((file, idx) => (
+            <div key={`new-${idx}-${file.name}`} className="relative">
+              <NewFilePreviewTile file={file} size={previewSize} />
+              <button
+                type="button"
+                onClick={() => onRemoveNew(idx)}
+                title="Remove"
+                className="absolute -top-1.5 -right-1.5 w-4 h-4 rounded-full bg-stone-900 border border-stone-600 text-stone-300 text-[10px] leading-none flex items-center justify-center hover:bg-red-900/60 hover:border-red-700"
+              >
+                ×
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+      <input
+        ref={inputRef}
+        type="file"
+        multiple
+        accept={accept}
+        aria-label={label}
+        onChange={(e) => {
+          const files = Array.from(e.target.files || []);
+          if (files.length > 0) onAddFiles(files);
+          if (inputRef.current) inputRef.current.value = '';
+        }}
+        className="w-full text-xs text-stone-300"
+      />
+    </div>
+  );
+};
+
 // PAYMENT_CHANNEL_LABELS moved to ../lib/paymentChannels.ts (2026-12-05) so
 // ClientRegistrationModal's new "New Client" payment-channel field and the Upsell popover's own
 // new one can share the exact same labels/order instead of duplicating this map.
@@ -267,7 +348,7 @@ interface ClientRenewalsPageProps {
   // 2026-12-02 request: the AM Renewal screen's "Record Payment" contract field must be the SAME
   // real contract, not a renewal-only copy — so this page reads from here to show it, and any
   // fresh upload during Record Payment is written back here too (via onUploadClientContract)
-  // rather than only into client_renewal_payments.new_contract_path.
+  // rather than only into client_renewal_payments.new_contract_paths.
   clientContracts: ClientContractRecord[];
   onUploadClientContract: (clientId: string, file: File) => Promise<void>;
   clientRenewalPayments: ClientRenewalPaymentRecord[];
@@ -299,9 +380,9 @@ interface ClientRenewalsPageProps {
       amountPaid: number;
       paymentChannel: RenewalPaymentChannel;
       renewalDurationMonths: 1 | 3 | 6 | 12;
-      transferScreenshot: File;
+      transferScreenshots: File[];
       nextRenewalDate: string;
-      newContract?: File | null;
+      newContracts?: File[];
     }
   ) => Promise<void>;
   // Owner's 2026-12-02 request: a further installment toward a renewal that's ALREADY been
@@ -311,7 +392,7 @@ interface ClientRenewalsPageProps {
   // those change on an installment.
   onAddRenewalInstallment: (
     clientId: string,
-    input: { amountPaid: number; paymentChannel: RenewalPaymentChannel; transferScreenshot: File }
+    input: { amountPaid: number; paymentChannel: RenewalPaymentChannel; transferScreenshots: File[] }
   ) => Promise<void>;
   onSetEmployeeTarget: (employeeId: string, month: string, targetValue: number) => Promise<void>;
   onSetOverallTarget: (month: string, targetValue: number) => Promise<void>;
@@ -356,14 +437,14 @@ interface ClientRenewalsPageProps {
       percentageRate: number | null;
       commissionAmount: number | null;
       paymentChannel: RenewalPaymentChannel;
-      transferScreenshot: File;
+      transferScreenshots: File[];
       contractId: string | null;
     }
   ) => Promise<void>;
   // Edit/Delete for a recorded Percentage agreement (owner's 2026-12-16 follow-up request) — same
   // role scope as recording one (executive/head_of_technical/am_team_lead, or the client's own
-  // am_agent; see 20270261000000_client_percentage_agreements_edit_delete.sql). A new screenshot
-  // is optional on edit — omitting it keeps the existing proof unchanged.
+  // am_agent; see 20270261000000_client_percentage_agreements_edit_delete.sql). screenshotsTouched
+  // false keeps the existing proof unchanged.
   onUpdatePercentageAgreement: (
     eventId: string,
     input: {
@@ -375,7 +456,9 @@ interface ClientRenewalsPageProps {
       percentageRate: number | null;
       commissionAmount: number | null;
       paymentChannel: RenewalPaymentChannel;
-      transferScreenshot?: File | null;
+      screenshotsTouched: boolean;
+      keptScreenshotPaths?: string[];
+      newScreenshotFiles?: File[];
       contractId: string | null;
     }
   ) => Promise<void>;
@@ -393,7 +476,9 @@ interface ClientRenewalsPageProps {
     patch: {
       completed_target_date: string;
       actual_renewal_date: string;
-      transferScreenshot?: File | null;
+      screenshotsTouched: boolean;
+      keptScreenshotPaths?: string[];
+      newScreenshotFiles?: File[];
       newContract?: File | null;
     }
   ) => Promise<void>;
@@ -405,8 +490,12 @@ interface ClientRenewalsPageProps {
       amountPaid: number;
       paymentChannel: RenewalPaymentChannel;
       renewalDurationMonths: 1 | 3 | 6 | 12;
-      transferScreenshot?: File | null;
-      newContract?: File | null;
+      screenshotsTouched: boolean;
+      keptScreenshotPaths?: string[];
+      newScreenshotFiles?: File[];
+      contractsTouched: boolean;
+      keptContractPaths?: string[];
+      newContractFiles?: File[];
     }
   ) => Promise<void>;
   onDeleteRenewalPayment: (paymentId: string) => Promise<void>;
@@ -2548,14 +2637,16 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                     <td className="p-3.5">
                       <button
                         onClick={async () => {
-                          const { data } = await supabase.storage
-                            .from('client-percentage-agreements')
-                            .createSignedUrl(event.transfer_screenshot_path, 60);
-                          if (data?.signedUrl) window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
+                          for (const path of event.transfer_screenshot_paths) {
+                            const { data } = await supabase.storage
+                              .from('client-percentage-agreements')
+                              .createSignedUrl(path, 60);
+                            if (data?.signedUrl) window.open(data.signedUrl, '_blank', 'noopener,noreferrer');
+                          }
                         }}
                         className="px-2 py-1 rounded-lg text-xs text-purple-300 bg-purple-950/40 hover:bg-purple-900/50"
                       >
-                        View
+                        View{event.transfer_screenshot_paths.length > 1 ? ` (${event.transfer_screenshot_paths.length})` : ''}
                       </button>
                     </td>
                     <td className="p-3.5 text-stone-300 text-xs">{recordedByUser?.name || event.recorded_by}</td>
@@ -2892,10 +2983,12 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
           onSubmit={async (input) => {
             // Owner's 2026-12-02 request: a freshly-uploaded contract during Record Payment must
             // also land on Client Dashboard (client_contracts), not only inside this payment's own
-            // new_contract_path — dual-write so the "real contract" stays the single source of
-            // truth regardless of which screen it was uploaded from.
-            if (input.newContract) {
-              await onUploadClientContract(paymentClient.id, input.newContract);
+            // new_contract_paths — dual-write so the "real contract" stays the single source of
+            // truth regardless of which screen it was uploaded from. client_contracts itself is
+            // still single-file (out of this feature's scope), so only the first new contract
+            // file is mirrored there.
+            if (input.newContracts && input.newContracts.length > 0) {
+              await onUploadClientContract(paymentClient.id, input.newContracts[0]);
             }
             await onRecordRenewalPayment(paymentClient.id, input);
             setPaymentClientId(null);
@@ -2949,9 +3042,10 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
           onUpdate={async (paymentId, patch) => {
             // Owner's 2026-12-03 request: replacing a payment's contract while editing it must
             // also land on Client Dashboard (client_contracts) — same dual-write pattern as
-            // Record Payment and the Renewal History edit above.
-            if (patch.newContract) {
-              await onUploadClientContract(paymentHistoryClient.id, patch.newContract);
+            // Record Payment and the Renewal History edit above. client_contracts itself is still
+            // single-file, so only the first newly-uploaded contract file is mirrored there.
+            if (patch.newContractFiles && patch.newContractFiles.length > 0) {
+              await onUploadClientContract(paymentHistoryClient.id, patch.newContractFiles[0]);
             }
             await onUpdateRenewalPayment(paymentId, patch);
           }}
@@ -3377,7 +3471,9 @@ const RenewalHistoryPopover: React.FC<{
     patch: {
       completed_target_date: string;
       actual_renewal_date: string;
-      transferScreenshot?: File | null;
+      screenshotsTouched: boolean;
+      keptScreenshotPaths?: string[];
+      newScreenshotFiles?: File[];
       newContract?: File | null;
     }
   ) => Promise<void>;
@@ -3389,16 +3485,13 @@ const RenewalHistoryPopover: React.FC<{
   const [confirmedInput, setConfirmedInput] = useState(initialEvent?.actual_renewal_date || '');
   // Owner's 2026-12-03 request: a renewal that happened before client_renewal_payments existed
   // has no payment row to carry proof — so the transfer screenshot is attached directly here,
-  // onto the renewal record it's actually about. Optional: leaving it empty on Save keeps
-  // whatever screenshot (if any) is already attached, same as leaving the dates editable doesn't
-  // require re-picking them either.
-  const [screenshot, setScreenshot] = useState<File | null>(null);
-  const screenshotPreviewUrl = useMemo(() => (screenshot ? URL.createObjectURL(screenshot) : ''), [screenshot]);
-  useEffect(() => {
-    return () => {
-      if (screenshotPreviewUrl) URL.revokeObjectURL(screenshotPreviewUrl);
-    };
-  }, [screenshotPreviewUrl]);
+  // onto the renewal record it's actually about. Owner's 2026-12-23 request: more than one
+  // screenshot per renewal. keptScreenshotPaths starts as whatever's already on the event being
+  // edited (removable); newScreenshots are freshly-picked, not-yet-uploaded files. Leaving both
+  // exactly as pre-filled on Save keeps the existing set untouched, same meaning the old
+  // optional-single-file field used to carry.
+  const [keptScreenshotPaths, setKeptScreenshotPaths] = useState<string[]>(initialEvent?.transfer_screenshot_paths ?? []);
+  const [newScreenshots, setNewScreenshots] = useState<File[]>([]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState('');
 
@@ -3416,11 +3509,11 @@ const RenewalHistoryPopover: React.FC<{
   const [contractChoice, setContractChoice] = useState<'keep' | 'new'>(hasExistingContract ? 'keep' : 'new');
   const [newContract, setNewContract] = useState<File | null>(null);
   const [contractUrls, refreshContractUrl] = useSignedUrls('client-contracts', [latestContract?.storage_path]);
-  // Every event's already-attached screenshot (not just the one being edited) — so the plain,
-  // non-editing row below can show it too, not only after clicking Edit.
+  // Every event's already-attached screenshots (not just the one being edited) — so the plain,
+  // non-editing row below can show them too, not only after clicking Edit.
   const [existingScreenshotUrls, refreshExistingScreenshotUrl] = useSignedUrls(
     'client-renewal-payments',
-    events.map((e) => e.transfer_screenshot_path)
+    events.flatMap((e) => e.transfer_screenshot_paths)
   );
 
   return (
@@ -3468,30 +3561,17 @@ const RenewalHistoryPopover: React.FC<{
                   />
                 </label>
 
-                <div>
-                  <p className="text-stone-400 mb-1">
-                    Transfer Screenshot {event.transfer_screenshot_path ? '(already attached — pick a file to replace it)' : '(none on file yet)'}
-                  </p>
-                  {event.transfer_screenshot_path && !screenshot && (
-                    <InlineFilePreview
-                      url={existingScreenshotUrls[event.transfer_screenshot_path] || ''}
-                      alt="Transfer screenshot"
-                      size={64}
-                      onRetry={() => refreshExistingScreenshotUrl(event.transfer_screenshot_path as string)}
-                    />
-                  )}
-                  <input
-                    type="file"
-                    accept="image/*,application/pdf"
-                    onChange={(e) => setScreenshot(e.target.files?.[0] || null)}
-                    className="w-full mt-1 text-stone-300"
-                  />
-                  {screenshot && (
-                    <div className="mt-1">
-                      <InlineFilePreview url={screenshotPreviewUrl} mimeType={screenshot.type} alt="New transfer screenshot preview" size={64} />
-                    </div>
-                  )}
-                </div>
+                <MultiFileField
+                  label={`Transfer Screenshot(s) ${keptScreenshotPaths.length > 0 || newScreenshots.length > 0 ? '' : '(none on file yet)'}`}
+                  accept="image/*,application/pdf"
+                  existingPaths={keptScreenshotPaths}
+                  urls={existingScreenshotUrls}
+                  onRetryUrl={refreshExistingScreenshotUrl}
+                  onRemoveExisting={(path) => setKeptScreenshotPaths((prev) => prev.filter((p) => p !== path))}
+                  newFiles={newScreenshots}
+                  onAddFiles={(files) => setNewScreenshots((prev) => [...prev, ...files])}
+                  onRemoveNew={(idx) => setNewScreenshots((prev) => prev.filter((_, i) => i !== idx))}
+                />
 
                 <div>
                   <p className="text-stone-400 mb-1 flex items-center gap-1">
@@ -3533,7 +3613,8 @@ const RenewalHistoryPopover: React.FC<{
                   <button
                     onClick={() => {
                       setEditingId(null);
-                      setScreenshot(null);
+                      setKeptScreenshotPaths(event.transfer_screenshot_paths);
+                      setNewScreenshots([]);
                       setContractChoice(hasExistingContract ? 'keep' : 'new');
                       setNewContract(null);
                     }}
@@ -3551,8 +3632,8 @@ const RenewalHistoryPopover: React.FC<{
                       // Owner's 2026-12-03 request: both the contract and the transfer screenshot
                       // are now mandatory before Save — an already-attached one counts, a freshly
                       // picked one counts, but neither is not acceptable.
-                      if (!event.transfer_screenshot_path && !screenshot) {
-                        setError('A transfer screenshot is required.');
+                      if (keptScreenshotPaths.length === 0 && newScreenshots.length === 0) {
+                        setError('At least one transfer screenshot is required.');
                         return;
                       }
                       if (contractChoice === 'keep' && !hasExistingContract) {
@@ -3565,15 +3646,24 @@ const RenewalHistoryPopover: React.FC<{
                       }
                       setError('');
                       setBusyId(event.id);
+                      // Screenshots are "touched" whenever the kept set differs from what the event
+                      // started with, or a new file was picked — a plain dates-only edit (nothing
+                      // removed/added) leaves the existing set untouched, same as before.
+                      const screenshotsTouched =
+                        newScreenshots.length > 0 ||
+                        keptScreenshotPaths.length !== event.transfer_screenshot_paths.length ||
+                        keptScreenshotPaths.some((p, i) => p !== event.transfer_screenshot_paths[i]);
                       try {
                         await onUpdate(event.id, {
                           completed_target_date: targetInput,
                           actual_renewal_date: confirmedInput,
-                          transferScreenshot: screenshot,
+                          screenshotsTouched,
+                          keptScreenshotPaths,
+                          newScreenshotFiles: newScreenshots,
                           newContract: contractChoice === 'new' ? newContract : null,
                         });
                         setEditingId(null);
-                        setScreenshot(null);
+                        setNewScreenshots([]);
                         setNewContract(null);
                       } catch (err) {
                         setError(getErrorMessage(err, 'Could not save this renewal record.'));
@@ -3600,9 +3690,10 @@ const RenewalHistoryPopover: React.FC<{
                   {/* Owner's 2026-12-03 request: a renewal older than client_renewal_payments has
                       no payment row of its own, so this is the only place proof of it shows at
                       all — flag plainly when none has been attached yet. */}
-                  {event.transfer_screenshot_path ? (
+                  {event.transfer_screenshot_paths.length > 0 ? (
                     <span className="text-[10px] text-emerald-400/80 flex items-center gap-1 mt-0.5">
-                      <Upload className="w-2.5 h-2.5" /> Screenshot attached
+                      <Upload className="w-2.5 h-2.5" />
+                      {`Screenshot${event.transfer_screenshot_paths.length > 1 ? 's' : ''} attached`}
                     </span>
                   ) : (
                     <span className="text-[10px] text-amber-400/80">No screenshot attached</span>
@@ -3614,7 +3705,8 @@ const RenewalHistoryPopover: React.FC<{
                       setEditingId(event.id);
                       setTargetInput(event.completed_target_date);
                       setConfirmedInput(event.actual_renewal_date);
-                      setScreenshot(null);
+                      setKeptScreenshotPaths(event.transfer_screenshot_paths);
+                      setNewScreenshots([]);
                       setContractChoice(hasExistingContract ? 'keep' : 'new');
                       setNewContract(null);
                       setError('');
@@ -3679,8 +3771,12 @@ const PaymentHistoryPopover: React.FC<{
       amountPaid: number;
       paymentChannel: RenewalPaymentChannel;
       renewalDurationMonths: 1 | 3 | 6 | 12;
-      transferScreenshot?: File | null;
-      newContract?: File | null;
+      screenshotsTouched: boolean;
+      keptScreenshotPaths?: string[];
+      newScreenshotFiles?: File[];
+      contractsTouched: boolean;
+      keptContractPaths?: string[];
+      newContractFiles?: File[];
     }
   ) => Promise<void>;
   onDelete: (paymentId: string) => Promise<void>;
@@ -3694,22 +3790,20 @@ const PaymentHistoryPopover: React.FC<{
   const [channelInput, setChannelInput] = useState<RenewalPaymentChannel>(initialPayment?.payment_channel ?? 'mahdy');
   const [durationInput, setDurationInput] = useState<1 | 3 | 6 | 12>(initialPayment?.renewal_duration_months ?? 1);
   // Owner's 2026-12-03 request: Edit here must also let the AM replace a wrong/missing transfer
-  // screenshot or contract — both optional (leaving them blank on Save keeps whatever is already
-  // attached, same coalesce pattern as the Renewal History edit).
-  const [screenshot, setScreenshot] = useState<File | null>(null);
-  const screenshotPreviewUrl = useMemo(() => (screenshot ? URL.createObjectURL(screenshot) : ''), [screenshot]);
-  useEffect(() => {
-    return () => {
-      if (screenshotPreviewUrl) URL.revokeObjectURL(screenshotPreviewUrl);
-    };
-  }, [screenshotPreviewUrl]);
+  // screenshot or contract — both optional (leaving them untouched on Save keeps whatever is
+  // already attached, same coalesce pattern as the Renewal History edit). Owner's 2026-12-23
+  // request: both now accept more than one file — kept*Paths track the already-stored paths
+  // still wanted (removable), new*Files track freshly-picked, not-yet-uploaded files.
+  const [keptScreenshotPaths, setKeptScreenshotPaths] = useState<string[]>(initialPayment?.transfer_screenshot_paths ?? []);
+  const [newScreenshots, setNewScreenshots] = useState<File[]>([]);
   const latestContract = useMemo(
     () => existingContracts.slice().sort((a, b) => b.uploaded_at.localeCompare(a.uploaded_at))[0] ?? null,
     [existingContracts]
   );
   const hasExistingContract = !!latestContract;
   const [contractChoice, setContractChoice] = useState<'keep' | 'new'>(hasExistingContract ? 'keep' : 'new');
-  const [newContract, setNewContract] = useState<File | null>(null);
+  const [keptContractPaths, setKeptContractPaths] = useState<string[]>(initialPayment?.new_contract_paths ?? []);
+  const [newContracts, setNewContracts] = useState<File[]>([]);
   const [contractUrls, refreshContractUrl] = useSignedUrls('client-contracts', [latestContract?.storage_path]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -3719,7 +3813,7 @@ const PaymentHistoryPopover: React.FC<{
   // Owner's 2026-12-02 request: the transfer screenshot (and any contract re-uploaded through a
   // payment) must show as an actual picture here, not just a filename/"open" link — same signed-
   // URL bucket (client-renewal-payments) handleRecordRenewalPayment already uploads both into.
-  const previewPaths = sorted.flatMap((p) => [p.transfer_screenshot_path, p.new_contract_path].filter(Boolean) as string[]);
+  const previewPaths = sorted.flatMap((p) => [...p.transfer_screenshot_paths, ...p.new_contract_paths]);
   const [previewUrls, refreshPreviewUrl] = useSignedUrls('client-renewal-payments', previewPaths);
 
   return (
@@ -3779,25 +3873,17 @@ const PaymentHistoryPopover: React.FC<{
                   </select>
                 </label>
 
-                <div>
-                  <p className="text-stone-400 mb-1">
-                    Transfer Screenshot {payment.transfer_screenshot_path ? '(already attached — pick a file to replace it)' : '(none on file yet)'}
-                  </p>
-                  {payment.transfer_screenshot_path && !screenshot && (
-                    <InlineFilePreview url={previewUrls[payment.transfer_screenshot_path] || ''} alt="Transfer screenshot" size={64} onRetry={() => refreshPreviewUrl(payment.transfer_screenshot_path as string)} />
-                  )}
-                  <input
-                    type="file"
-                    accept="image/*,application/pdf"
-                    onChange={(e) => setScreenshot(e.target.files?.[0] || null)}
-                    className="w-full mt-1 text-stone-300"
-                  />
-                  {screenshot && (
-                    <div className="mt-1">
-                      <InlineFilePreview url={screenshotPreviewUrl} mimeType={screenshot.type} alt="New transfer screenshot preview" size={64} />
-                    </div>
-                  )}
-                </div>
+                <MultiFileField
+                  label="Transfer Screenshot(s)"
+                  accept="image/*,application/pdf"
+                  existingPaths={keptScreenshotPaths}
+                  urls={previewUrls}
+                  onRetryUrl={refreshPreviewUrl}
+                  onRemoveExisting={(path) => setKeptScreenshotPaths((prev) => prev.filter((p) => p !== path))}
+                  newFiles={newScreenshots}
+                  onAddFiles={(files) => setNewScreenshots((prev) => [...prev, ...files])}
+                  onRemoveNew={(idx) => setNewScreenshots((prev) => prev.filter((_, i) => i !== idx))}
+                />
 
                 <div>
                   <p className="text-stone-400 mb-1 flex items-center gap-1">
@@ -3824,12 +3910,20 @@ const PaymentHistoryPopover: React.FC<{
                     </div>
                   )}
                   {contractChoice === 'new' && (
-                    <input
-                      type="file"
-                      accept="image/*,application/pdf,.doc,.docx"
-                      onChange={(e) => setNewContract(e.target.files?.[0] || null)}
-                      className="w-full mt-2 text-stone-300"
-                    />
+                    <div className="mt-2">
+                      <MultiFileField
+                        label="New contract file(s)"
+                        accept="image/*,application/pdf,.doc,.docx"
+                        existingPaths={keptContractPaths}
+                        urls={previewUrls}
+                        onRetryUrl={refreshPreviewUrl}
+                        onRemoveExisting={(path) => setKeptContractPaths((prev) => prev.filter((p) => p !== path))}
+                        newFiles={newContracts}
+                        onAddFiles={(files) => setNewContracts((prev) => [...prev, ...files])}
+                        onRemoveNew={(idx) => setNewContracts((prev) => prev.filter((_, i) => i !== idx))}
+                        previewSize={48}
+                      />
+                    </div>
                   )}
                 </div>
 
@@ -3837,9 +3931,11 @@ const PaymentHistoryPopover: React.FC<{
                   <button
                     onClick={() => {
                       setEditingId(null);
-                      setScreenshot(null);
+                      setKeptScreenshotPaths(payment.transfer_screenshot_paths);
+                      setNewScreenshots([]);
                       setContractChoice(hasExistingContract ? 'keep' : 'new');
-                      setNewContract(null);
+                      setKeptContractPaths(payment.new_contract_paths);
+                      setNewContracts([]);
                     }}
                     className="px-2.5 py-1 rounded-lg text-stone-300 bg-stone-800/60"
                   >
@@ -3858,24 +3954,40 @@ const PaymentHistoryPopover: React.FC<{
                         setError('Amount paid must be a positive amount.');
                         return;
                       }
-                      if (contractChoice === 'new' && !newContract) {
+                      if (contractChoice === 'new' && keptContractPaths.length === 0 && newContracts.length === 0) {
                         setError(hasExistingContract ? 'Please choose a new contract file, or switch back to "Keep existing contract".' : 'A contract file is required — this client has none on file yet.');
                         return;
                       }
                       setError('');
                       setBusyId(payment.id);
+                      const screenshotsTouched =
+                        newScreenshots.length > 0 ||
+                        keptScreenshotPaths.length !== payment.transfer_screenshot_paths.length ||
+                        keptScreenshotPaths.some((p, i) => p !== payment.transfer_screenshot_paths[i]);
+                      // Switching to "new" always touches the contract field (the kept set starts
+                      // empty in that branch — the old contract is deliberately being replaced);
+                      // staying on "keep" never touches it.
+                      const contractsTouched =
+                        contractChoice === 'new' &&
+                        (newContracts.length > 0 ||
+                          keptContractPaths.length !== payment.new_contract_paths.length ||
+                          keptContractPaths.some((p, i) => p !== payment.new_contract_paths[i]));
                       try {
                         await onUpdate(payment.id, {
                           renewalValue: valueNum,
                           amountPaid: paidNum,
                           paymentChannel: channelInput,
                           renewalDurationMonths: durationInput,
-                          transferScreenshot: screenshot,
-                          newContract: contractChoice === 'new' ? newContract : null,
+                          screenshotsTouched,
+                          keptScreenshotPaths,
+                          newScreenshotFiles: newScreenshots,
+                          contractsTouched,
+                          keptContractPaths: contractChoice === 'new' ? keptContractPaths : payment.new_contract_paths,
+                          newContractFiles: contractChoice === 'new' ? newContracts : [],
                         });
                         setEditingId(null);
-                        setScreenshot(null);
-                        setNewContract(null);
+                        setNewScreenshots([]);
+                        setNewContracts([]);
                       } catch (err) {
                         setError(getErrorMessage(err, 'Could not save this payment record.'));
                       } finally {
@@ -3902,16 +4014,18 @@ const PaymentHistoryPopover: React.FC<{
                     {PAYMENT_CHANNEL_LABELS[payment.payment_channel]}
                   </span>
                   <div className="flex items-center gap-2 mt-1.5">
-                    <div className="flex flex-col items-center gap-0.5">
-                      <InlineFilePreview url={previewUrls[payment.transfer_screenshot_path] || ''} alt="Transfer screenshot" size={56} onRetry={() => refreshPreviewUrl(payment.transfer_screenshot_path as string)} />
-                      <span className="text-[9px] text-stone-500">Transfer</span>
-                    </div>
-                    {payment.new_contract_path && (
-                      <div className="flex flex-col items-center gap-0.5">
-                        <InlineFilePreview url={previewUrls[payment.new_contract_path] || ''} alt="Contract" size={56} onRetry={() => refreshPreviewUrl(payment.new_contract_path as string)} />
+                    {payment.transfer_screenshot_paths.map((path) => (
+                      <div key={path} className="flex flex-col items-center gap-0.5">
+                        <InlineFilePreview url={previewUrls[path] || ''} alt="Transfer screenshot" size={56} onRetry={() => refreshPreviewUrl(path)} />
+                        <span className="text-[9px] text-stone-500">Transfer</span>
+                      </div>
+                    ))}
+                    {payment.new_contract_paths.map((path) => (
+                      <div key={path} className="flex flex-col items-center gap-0.5">
+                        <InlineFilePreview url={previewUrls[path] || ''} alt="Contract" size={56} onRetry={() => refreshPreviewUrl(path)} />
                         <span className="text-[9px] text-stone-500">Contract</span>
                       </div>
-                    )}
+                    ))}
                   </div>
                 </div>
                 <div className="flex items-center gap-1 shrink-0">
@@ -3922,9 +4036,11 @@ const PaymentHistoryPopover: React.FC<{
                       setPaidInput(String(payment.amount_paid));
                       setChannelInput(payment.payment_channel);
                       setDurationInput(payment.renewal_duration_months);
-                      setScreenshot(null);
+                      setKeptScreenshotPaths(payment.transfer_screenshot_paths);
+                      setNewScreenshots([]);
                       setContractChoice(hasExistingContract ? 'keep' : 'new');
-                      setNewContract(null);
+                      setKeptContractPaths(payment.new_contract_paths);
+                      setNewContracts([]);
                       setError('');
                     }}
                     className="px-2 py-1 rounded-lg text-stone-300 bg-stone-800/60 hover:bg-stone-700/60"
@@ -3996,8 +4112,8 @@ const ClientRenewalDetailsPopover: React.FC<{
     date: string | null;
     details: string;
     paymentChannel: RenewalPaymentChannel | null;
-    screenshotPath: string | null;
-    newContractPath: string | null;
+    screenshotPaths: string[];
+    newContractPaths: string[];
   };
 
   // Merge by renewal_sequence: an event row supplies the confirmed date (and, for an old
@@ -4013,8 +4129,8 @@ const ClientRenewalDetailsPopover: React.FC<{
       date: string | null;
       durationMonths: 1 | 3 | 6 | 12 | null;
       paymentChannel: RenewalPaymentChannel | null;
-      screenshotPath: string | null;
-      newContractPath: string | null;
+      screenshotPaths: string[];
+      newContractPaths: string[];
     };
     const bySequence = new Map<number, RenewalEntry>();
     for (const e of events) {
@@ -4023,8 +4139,8 @@ const ClientRenewalDetailsPopover: React.FC<{
         date: e.actual_renewal_date || e.completed_target_date || null,
         durationMonths: null,
         paymentChannel: null,
-        screenshotPath: e.transfer_screenshot_path || null,
-        newContractPath: null,
+        screenshotPaths: e.transfer_screenshot_paths,
+        newContractPaths: [],
       });
     }
     const paymentsBySequence = new Map<number, ClientRenewalPaymentRecord[]>();
@@ -4041,8 +4157,8 @@ const ClientRenewalDetailsPopover: React.FC<{
         date: existing?.date || latest.payment_date || null,
         durationMonths: latest.renewal_duration_months,
         paymentChannel: latest.payment_channel,
-        screenshotPath: existing?.screenshotPath || latest.transfer_screenshot_path || null,
-        newContractPath: latest.new_contract_path || null,
+        screenshotPaths: existing && existing.screenshotPaths.length > 0 ? existing.screenshotPaths : latest.transfer_screenshot_paths,
+        newContractPaths: latest.new_contract_paths,
       });
     }
 
@@ -4055,8 +4171,8 @@ const ClientRenewalDetailsPopover: React.FC<{
         ? DURATION_OPTIONS.find((d) => d.value === entry.durationMonths)?.label || `${entry.durationMonths} months`
         : 'Not recorded',
       paymentChannel: entry.paymentChannel,
-      screenshotPath: entry.screenshotPath,
-      newContractPath: entry.newContractPath,
+      screenshotPaths: entry.screenshotPaths,
+      newContractPaths: entry.newContractPaths,
     }));
 
     const upsellRows: MergedTimelineEntry[] = upsellEvents.map((u) => ({
@@ -4067,8 +4183,8 @@ const ClientRenewalDetailsPopover: React.FC<{
       details:
         [...u.services_added.map((s) => SERVICE_LABELS[s] || s), ...u.other_services_added].join(', ') || '—',
       paymentChannel: u.payment_channel,
-      screenshotPath: null,
-      newContractPath: null,
+      screenshotPaths: [],
+      newContractPaths: [],
     }));
 
     // Only a client actually registered through the AM Renewal page's own "New Client" event has
@@ -4082,8 +4198,8 @@ const ClientRenewalDetailsPopover: React.FC<{
             date: (client.created_at || '').slice(0, 10) || null,
             details: 'Registered',
             paymentChannel: client.am_renewal_registration_payment_channel ?? null,
-            screenshotPath: null,
-            newContractPath: null,
+            screenshotPaths: [],
+            newContractPaths: [],
           },
         ]
       : [];
@@ -4095,11 +4211,11 @@ const ClientRenewalDetailsPopover: React.FC<{
 
   const [screenshotUrls, refreshScreenshotUrl] = useSignedUrls(
     'client-renewal-payments',
-    merged.map((m) => m.screenshotPath)
+    merged.flatMap((m) => m.screenshotPaths)
   );
   const [perEntryContractUrls, refreshPerEntryContractUrl] = useSignedUrls(
     'client-renewal-payments',
-    merged.map((m) => m.newContractPath)
+    merged.flatMap((m) => m.newContractPaths)
   );
 
   return (
@@ -4172,8 +4288,13 @@ const ClientRenewalDetailsPopover: React.FC<{
                     {entry.paymentChannel ? PAYMENT_CHANNEL_LABELS[entry.paymentChannel] : 'Not recorded'}
                   </td>
                   <td className="py-2 px-2.5">
-                    {entry.screenshotPath ? (
-                      <InlineFilePreview url={screenshotUrls[entry.screenshotPath] || ''} alt="Transfer screenshot" size={36} onRetry={() => refreshScreenshotUrl(entry.screenshotPath as string)} />
+                    {entry.screenshotPaths.length > 0 ? (
+                      <div className="flex items-center gap-1">
+                        <InlineFilePreview url={screenshotUrls[entry.screenshotPaths[0]] || ''} alt="Transfer screenshot" size={36} onRetry={() => refreshScreenshotUrl(entry.screenshotPaths[0])} />
+                        {entry.screenshotPaths.length > 1 && (
+                          <span className="text-[9px] text-stone-500">+{entry.screenshotPaths.length - 1}</span>
+                        )}
+                      </div>
                     ) : entry.type === 'Renewal' ? (
                       <span className="text-amber-400/80 text-[10px]">—</span>
                     ) : (
@@ -4181,8 +4302,13 @@ const ClientRenewalDetailsPopover: React.FC<{
                     )}
                   </td>
                   <td className="py-2 px-2.5">
-                    {entry.newContractPath ? (
-                      <InlineFilePreview url={perEntryContractUrls[entry.newContractPath] || ''} alt="Contract uploaded with this renewal" size={36} onRetry={() => refreshPerEntryContractUrl(entry.newContractPath as string)} />
+                    {entry.newContractPaths.length > 0 ? (
+                      <div className="flex items-center gap-1">
+                        <InlineFilePreview url={perEntryContractUrls[entry.newContractPaths[0]] || ''} alt="Contract uploaded with this renewal" size={36} onRetry={() => refreshPerEntryContractUrl(entry.newContractPaths[0])} />
+                        {entry.newContractPaths.length > 1 && (
+                          <span className="text-[9px] text-stone-500">+{entry.newContractPaths.length - 1}</span>
+                        )}
+                      </div>
                     ) : (
                       <span className="text-stone-600 text-[10px]">—</span>
                     )}
@@ -4210,9 +4336,10 @@ const RecordPaymentPopover: React.FC<{
     amountPaid: number;
     paymentChannel: RenewalPaymentChannel;
     renewalDurationMonths: 1 | 3 | 6 | 12;
-    transferScreenshot: File;
+    // Owner's 2026-12-23 request: special cases need more than one transfer screenshot/contract.
+    transferScreenshots: File[];
     nextRenewalDate: string;
-    newContract?: File | null;
+    newContracts?: File[];
   }) => Promise<void>;
 }> = ({ client, existingContracts, anchor, onClose, onSubmit }) => {
   const latestContract = useMemo(
@@ -4237,21 +4364,12 @@ const RecordPaymentPopover: React.FC<{
   // Next renewal date is deliberately left blank — never pre-filled/auto-calculated (owner's
   // explicit decision: the real date can slip from what duration-math would predict).
   const [nextRenewalDate, setNextRenewalDate] = useState('');
-  const [screenshot, setScreenshot] = useState<File | null>(null);
-  // Local blob preview URL for the screenshot the AM just picked — nothing's uploaded yet, so no
-  // signed URL exists; revoked whenever a different file is picked or the popover unmounts, to
-  // avoid leaking object URLs.
-  const screenshotPreviewUrl = useMemo(() => (screenshot ? URL.createObjectURL(screenshot) : ''), [screenshot]);
-  useEffect(() => {
-    return () => {
-      if (screenshotPreviewUrl) URL.revokeObjectURL(screenshotPreviewUrl);
-    };
-  }, [screenshotPreviewUrl]);
+  const [screenshots, setScreenshots] = useState<File[]>([]);
   // Owner's 2026-12-02 request: the contract is now mandatory, not just an optional "keep vs
   // new" cosmetic choice — "Keep existing" is only a legitimate option when one genuinely
   // exists; a client with no contract at all on file is forced into "new" with no way around it.
   const [contractChoice, setContractChoice] = useState<'keep' | 'new'>(hasExistingContract ? 'keep' : 'new');
-  const [newContract, setNewContract] = useState<File | null>(null);
+  const [newContracts, setNewContracts] = useState<File[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -4266,8 +4384,8 @@ const RecordPaymentPopover: React.FC<{
       setError('Amount paid is required.');
       return;
     }
-    if (!screenshot) {
-      setError('A transfer screenshot is required.');
+    if (screenshots.length === 0) {
+      setError('At least one transfer screenshot is required.');
       return;
     }
     if (!nextRenewalDate) {
@@ -4278,7 +4396,7 @@ const RecordPaymentPopover: React.FC<{
       setError('This client has no contract on file yet — please upload one.');
       return;
     }
-    if (contractChoice === 'new' && !newContract) {
+    if (contractChoice === 'new' && newContracts.length === 0) {
       setError(hasExistingContract ? 'Please choose a new contract file, or switch back to "Keep existing contract".' : 'A contract file is required — this client has none on file yet.');
       return;
     }
@@ -4290,9 +4408,9 @@ const RecordPaymentPopover: React.FC<{
         amountPaid: paidNum,
         paymentChannel,
         renewalDurationMonths: duration,
-        transferScreenshot: screenshot,
+        transferScreenshots: screenshots,
         nextRenewalDate,
-        newContract: contractChoice === 'new' ? newContract : null,
+        newContracts: contractChoice === 'new' ? newContracts : [],
       });
     } catch (err) {
       setError(getErrorMessage(err, 'Something went wrong while recording this payment.'));
@@ -4363,18 +4481,18 @@ const RecordPaymentPopover: React.FC<{
           />
         </label>
 
-        <label className="block text-xs text-stone-400">
-          Transfer Screenshot (required)
-          <input
-            type="file"
-            accept="image/*,application/pdf"
-            onChange={(e) => setScreenshot(e.target.files?.[0] || null)}
-            className="w-full mt-1 text-xs text-stone-300"
-          />
-        </label>
-        {screenshot && (
-          <InlineFilePreview url={screenshotPreviewUrl} mimeType={screenshot.type} alt="Transfer screenshot preview" size={72} />
-        )}
+        <MultiFileField
+          label="Transfer Screenshot(s) (required)"
+          accept="image/*,application/pdf"
+          existingPaths={[]}
+          urls={{}}
+          onRetryUrl={async () => {}}
+          onRemoveExisting={() => {}}
+          newFiles={screenshots}
+          onAddFiles={(files) => setScreenshots((prev) => [...prev, ...files])}
+          onRemoveNew={(idx) => setScreenshots((prev) => prev.filter((_, i) => i !== idx))}
+          previewSize={72}
+        />
 
         <div>
           <p className="text-xs text-stone-400 mb-1 flex items-center gap-1">
@@ -4403,12 +4521,20 @@ const RecordPaymentPopover: React.FC<{
             </div>
           )}
           {contractChoice === 'new' && (
-            <input
-              type="file"
-              accept="image/*,application/pdf,.doc,.docx"
-              onChange={(e) => setNewContract(e.target.files?.[0] || null)}
-              className="w-full mt-2 text-xs text-stone-300"
-            />
+            <div className="mt-2">
+              <MultiFileField
+                label="New contract file(s)"
+                accept="image/*,application/pdf,.doc,.docx"
+                existingPaths={[]}
+                urls={{}}
+                onRetryUrl={async () => {}}
+                onRemoveExisting={() => {}}
+                newFiles={newContracts}
+                onAddFiles={(files) => setNewContracts((prev) => [...prev, ...files])}
+                onRemoveNew={(idx) => setNewContracts((prev) => prev.filter((_, i) => i !== idx))}
+                previewSize={56}
+              />
+            </div>
           )}
         </div>
 
@@ -4439,18 +4565,12 @@ const AddInstallmentPopover: React.FC<{
   client: ClientRecord;
   anchor: { x: number; y: number };
   onClose: () => void;
-  onSubmit: (input: { amountPaid: number; paymentChannel: RenewalPaymentChannel; transferScreenshot: File }) => Promise<void>;
+  onSubmit: (input: { amountPaid: number; paymentChannel: RenewalPaymentChannel; transferScreenshots: File[] }) => Promise<void>;
 }> = ({ client, anchor, onClose, onSubmit }) => {
   const [amountPaid, setAmountPaid] = useState('');
   // Owner's 2026-12-05 request: default "Paid To" is Mahdy everywhere, for consistency.
   const [paymentChannel, setPaymentChannel] = useState<RenewalPaymentChannel>('mahdy');
-  const [screenshot, setScreenshot] = useState<File | null>(null);
-  const screenshotPreviewUrl = useMemo(() => (screenshot ? URL.createObjectURL(screenshot) : ''), [screenshot]);
-  useEffect(() => {
-    return () => {
-      if (screenshotPreviewUrl) URL.revokeObjectURL(screenshotPreviewUrl);
-    };
-  }, [screenshotPreviewUrl]);
+  const [screenshots, setScreenshots] = useState<File[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
 
@@ -4460,14 +4580,14 @@ const AddInstallmentPopover: React.FC<{
       setError('Amount paid is required.');
       return;
     }
-    if (!screenshot) {
-      setError('A transfer screenshot is required.');
+    if (screenshots.length === 0) {
+      setError('At least one transfer screenshot is required.');
       return;
     }
     setError('');
     setIsSaving(true);
     try {
-      await onSubmit({ amountPaid: paidNum, paymentChannel, transferScreenshot: screenshot });
+      await onSubmit({ amountPaid: paidNum, paymentChannel, transferScreenshots: screenshots });
     } catch (err) {
       setError(getErrorMessage(err, 'Something went wrong while adding this installment.'));
     } finally {
@@ -4503,16 +4623,18 @@ const AddInstallmentPopover: React.FC<{
           ))}
         </select>
       </label>
-      <label className="block text-xs text-stone-400">
-        Transfer Screenshot (required)
-        <input
-          type="file"
-          accept="image/*,application/pdf"
-          onChange={(e) => setScreenshot(e.target.files?.[0] || null)}
-          className="w-full mt-1 text-xs text-stone-300"
-        />
-      </label>
-      {screenshot && <InlineFilePreview url={screenshotPreviewUrl} mimeType={screenshot.type} alt="Transfer screenshot preview" size={72} />}
+      <MultiFileField
+        label="Transfer Screenshot(s) (required)"
+        accept="image/*,application/pdf"
+        existingPaths={[]}
+        urls={{}}
+        onRetryUrl={async () => {}}
+        onRemoveExisting={() => {}}
+        newFiles={screenshots}
+        onAddFiles={(files) => setScreenshots((prev) => [...prev, ...files])}
+        onRemoveNew={(idx) => setScreenshots((prev) => prev.filter((_, i) => i !== idx))}
+        previewSize={72}
+      />
       {error && <p className="text-xs text-rose-400">{error}</p>}
       <div className="flex items-center justify-end gap-2 pt-2">
         <button onClick={onClose} className="px-3 py-1.5 rounded-lg text-xs text-stone-300 bg-stone-800/60">
@@ -4797,7 +4919,7 @@ const PercentageAgreementPopover: React.FC<{
     percentageRate: number | null;
     commissionAmount: number | null;
     paymentChannel: RenewalPaymentChannel;
-    transferScreenshot: File;
+    transferScreenshots: File[];
     contractId: string | null;
   }) => Promise<void>;
   onUpdate?: (
@@ -4811,7 +4933,9 @@ const PercentageAgreementPopover: React.FC<{
       percentageRate: number | null;
       commissionAmount: number | null;
       paymentChannel: RenewalPaymentChannel;
-      transferScreenshot?: File | null;
+      screenshotsTouched: boolean;
+      keptScreenshotPaths?: string[];
+      newScreenshotFiles?: File[];
       contractId: string | null;
     }
   ) => Promise<void>;
@@ -4830,20 +4954,16 @@ const PercentageAgreementPopover: React.FC<{
     existingAgreement && existingAgreement.calculation_mode === 'fixed_amount' ? String(existingAgreement.commission_amount) : ''
   );
   const [paymentChannel, setPaymentChannel] = useState<RenewalPaymentChannel>(existingAgreement?.payment_channel ?? 'mahdy');
-  const [screenshot, setScreenshot] = useState<File | null>(null);
+  // Owner's 2026-12-23 request: this field now accepts more than one screenshot. keptScreenshotPaths
+  // starts as whatever's already on the agreement being edited (removable); newScreenshots are
+  // freshly-picked, not-yet-uploaded files. Both empty + isEditing means "leave unchanged" (same
+  // meaning the old optional-single-file field used to carry) — see handleSubmit's touched check.
+  const [keptScreenshotPaths, setKeptScreenshotPaths] = useState<string[]>(existingAgreement?.transfer_screenshot_paths ?? []);
+  const [newScreenshots, setNewScreenshots] = useState<File[]>([]);
+  const [screenshotUrls, refreshScreenshotUrl] = useSignedUrls('client-percentage-agreements', keptScreenshotPaths);
   const [isSaving, setIsSaving] = useState(false);
   const [error, setError] = useState('');
   const [contractUrl, setContractUrl] = useState<string | null>(null);
-
-  const screenshotPreviewUrl = useMemo(
-    () => (screenshot ? URL.createObjectURL(screenshot) : ''),
-    [screenshot]
-  );
-  useEffect(() => {
-    return () => {
-      if (screenshotPreviewUrl) URL.revokeObjectURL(screenshotPreviewUrl);
-    };
-  }, [screenshotPreviewUrl]);
 
   const targetValueNum = Number(targetValue);
   const percentageRateNum = Number(percentageRate);
@@ -4896,10 +5016,15 @@ const PercentageAgreementPopover: React.FC<{
       setError('Enter a positive commission amount.');
       return;
     }
-    // Screenshot is required when recording new, optional when editing (omitting it keeps the
-    // existing proof unchanged — see onUpdate's own comment).
-    if (!isEditing && !screenshot) {
-      setError('Upload the transfer proof screenshot.');
+    // At least one screenshot is required when recording new; when editing, leaving the set
+    // exactly as it started (no removals, no new files) keeps the existing proof unchanged — see
+    // onUpdate's own comment.
+    if (!isEditing && keptScreenshotPaths.length === 0 && newScreenshots.length === 0) {
+      setError('Upload at least one transfer proof screenshot.');
+      return;
+    }
+    if (isEditing && keptScreenshotPaths.length === 0 && newScreenshots.length === 0) {
+      setError('At least one transfer proof screenshot is required — remove it only by replacing it with another.');
       return;
     }
     setError('');
@@ -4917,9 +5042,18 @@ const PercentageAgreementPopover: React.FC<{
         contractId: latestContract?.id ?? existingAgreement?.contract_id ?? null,
       };
       if (isEditing && existingAgreement && onUpdate) {
-        await onUpdate(existingAgreement.id, { ...sharedInput, transferScreenshot: screenshot });
+        const screenshotsTouched =
+          newScreenshots.length > 0 ||
+          keptScreenshotPaths.length !== existingAgreement.transfer_screenshot_paths.length ||
+          keptScreenshotPaths.some((p, i) => p !== existingAgreement.transfer_screenshot_paths[i]);
+        await onUpdate(existingAgreement.id, {
+          ...sharedInput,
+          screenshotsTouched,
+          keptScreenshotPaths,
+          newScreenshotFiles: newScreenshots,
+        });
       } else {
-        await onSubmit({ ...sharedInput, transferScreenshot: screenshot as File });
+        await onSubmit({ ...sharedInput, transferScreenshots: newScreenshots });
       }
     } catch (err) {
       setError(getErrorMessage(err, 'Something went wrong while recording this Percentage agreement.'));
@@ -5050,18 +5184,18 @@ const PercentageAgreementPopover: React.FC<{
         </select>
       </label>
 
-      <label className="block text-xs text-stone-400">
-        Transfer Screenshot {isEditing ? '(leave empty to keep the existing proof)' : '(required)'}
-        <input
-          type="file"
-          accept="image/*"
-          onChange={(e) => setScreenshot(e.target.files?.[0] || null)}
-          className="w-full mt-1 text-xs text-stone-300"
-        />
-      </label>
-      {screenshot && (
-        <InlineFilePreview url={screenshotPreviewUrl} mimeType={screenshot.type} alt="Transfer screenshot preview" size={72} />
-      )}
+      <MultiFileField
+        label={`Transfer Screenshot(s) ${isEditing ? '' : '(required)'}`}
+        accept="image/*"
+        existingPaths={keptScreenshotPaths}
+        urls={screenshotUrls}
+        onRetryUrl={refreshScreenshotUrl}
+        onRemoveExisting={(path) => setKeptScreenshotPaths((prev) => prev.filter((p) => p !== path))}
+        newFiles={newScreenshots}
+        onAddFiles={(files) => setNewScreenshots((prev) => [...prev, ...files])}
+        onRemoveNew={(idx) => setNewScreenshots((prev) => prev.filter((_, i) => i !== idx))}
+        previewSize={72}
+      />
 
       {error && <p className="text-xs text-rose-400">{error}</p>}
 
