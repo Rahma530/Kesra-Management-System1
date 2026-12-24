@@ -187,6 +187,20 @@ function parseTitleBodyBlocks(body: string): { title: string; body: string[] }[]
         if (item && blocks.length) blocks[blocks.length - 1].body.push(item);
         return;
       }
+      // 2026-12-24 fix (owner-reported, part three): "Insert image" always splices in the bare
+      // signed URL with no "- " prefix -- there is no way for a person using that button to
+      // produce a "- " bullet, so a title line immediately followed by an inserted image (exactly
+      // the natural way to attach a photo as evidence under a sub-heading, e.g. "نتائج الظهور:"
+      // then the picture) could never be read as that title's body under the rule above. It read
+      // instead as a second, title-only block with nothing under it -- which the final filter then
+      // drops silently, so the owner's last report lost the images (and their own titles)
+      // entirely, not merely as raw links. A line that's nothing but a link is content, same as a
+      // "- " item, for any title already open -- attach it there instead of minting a new title.
+      const { cleanText, links } = extractLinks(line);
+      if (!cleanText && links.length && blocks.length) {
+        blocks[blocks.length - 1].body.push(line);
+        return;
+      }
       const title = line.endsWith(':') ? line.slice(0, -1).trim() : line;
       blocks.push({ title, body: [] });
     });
