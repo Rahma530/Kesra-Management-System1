@@ -184,7 +184,36 @@ function parseTitleBodyBlocks(body: string): { title: string; body: string[] }[]
     .forEach((line) => {
       if (line.startsWith('- ')) {
         const item = line.slice(2).trim();
-        if (item && blocks.length) blocks[blocks.length - 1].body.push(item);
+        if (!item) return;
+        if (blocks.length) { blocks[blocks.length - 1].body.push(item); return; }
+        // A bullet with no title opened yet (the very first line of this section/upcoming-work
+        // item's body) used to just vanish silently -- nothing to push it onto. Same fix as the
+        // titled case right below: give it a titleless block of its own rather than dropping it.
+        blocks.push({ title: '', body: [item] });
+        return;
+      }
+      // 2026-12-24 fix (owner-reported, part three): "Insert image" always splices in the bare
+      // signed URL with no "- " prefix -- there is no way for a person using that button to
+      // produce a "- " bullet, so a title line immediately followed by an inserted image (exactly
+      // the natural way to attach a photo as evidence under a sub-heading, e.g. "نتائج الظهور:"
+      // then the picture) could never be read as that title's body under the rule above. It read
+      // instead as a second, title-only block with nothing under it -- which the final filter then
+      // drops silently, so the owner's last report lost the images (and their own titles)
+      // entirely, not merely as raw links. A line that's nothing but a link is content, same as a
+      // "- " item, for any title already open -- attach it there instead of minting a new title.
+      //
+      // 2026-12-24 follow-up (owner-asked: can a photo be dropped in on its own, with no title
+      // above it at all): when there is NO open title yet either (blocks.length === 0 -- the image
+      // is the very first thing in this section's body), the line used to become its own title
+      // (title = the raw link itself) with an empty body, which the function's own final filter
+      // then drops entirely -- same vanishing bug, just with nothing above it to attach to. Give
+      // it a titleless block instead, so it still renders as a plain image/attachment with no
+      // sub-heading line above it (buildStructuredClientReportHtml skips the <h3> for an empty
+      // title -- see its own comment there).
+      const { cleanText, links } = extractLinks(line);
+      if (!cleanText && links.length) {
+        if (blocks.length) { blocks[blocks.length - 1].body.push(line); return; }
+        blocks.push({ title: '', body: [line] });
         return;
       }
       const title = line.endsWith(':') ? line.slice(0, -1).trim() : line;
