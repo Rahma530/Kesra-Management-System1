@@ -805,6 +805,19 @@ export default function App() {
   // above/in lib/supabase.ts) — holds the earliest 'due_date' currently covered for non-assigned,
   // non-closed tasks in state.
   const openTasksWindowStartRef = useRef<string>('');
+  // 2026-12-23 (CPU-load mitigation): loadData()/refreshTasks() both need "which task_ids is this
+  // employee assigned to?" before they can safely apply the open-tasks date window — an old open
+  // task assigned to this employee must never be hidden by the window, so the window can only be
+  // trusted once the assignee lookup has actually succeeded. Until this fix, a FAILED lookup (or
+  // one that runs before authenticatedUser is set yet) made both functions give up on the window
+  // entirely and fetch every open task company-wide with no date floor at all — confirmed via
+  // pg_stat_statements to average several seconds per call and recur often (this is the realtime-
+  // poll-fallback path, so a single flaky connection re-triggers it repeatedly, not just once).
+  // Caching the last successful lookup here means a transient failure reuses slightly-stale-but-
+  // still-correct assignedTaskIds instead of throwing the information away and falling back to an
+  // unbounded scan — the expensive fallback is now only reachable on this employee's very first
+  // load ever (no prior successful lookup to fall back on), not on every ordinary network blip.
+  const lastKnownAssignedTaskIdsRef = useRef<{ userId: string; ids: string[] } | null>(null);
   // Same scheme, keyed by task_id instead of a date (task_comments/task_attachments have no date
   // column to window by): holds every task_id whose comments/attachments are currently covered in
   // state — the still-open tasks loadData() bulk-loads at login, plus any task an ensure*Loaded
@@ -2403,6 +2416,45 @@ export default function App() {
   // never appearing on the Task Board even after a hard refresh (loadData()'s correct initial
   // fetch gets overwritten again within moments by the next 'tasks' realtime event anywhere in the
   // company).
+  // 2026-12-23 (CPU-load mitigation): resolves "which task_ids is this employee assigned to?" for
+  // both loadData() and refreshTasks() below, which both need this before they can safely apply
+  // the open-tasks date window (see lastKnownAssignedTaskIdsRef's own comment above for the full
+  // reasoning). Retries the lookup once on failure (most failures here are a single transient
+  // blip, not a real outage), then — only if it still fails — falls back to the last successful
+  // result for this SAME user rather than throwing that information away. Only a genuinely new
+  // user's very first load (no userId, or a lookup that fails twice with nothing cached yet for
+  // them) returns windowIsSafe: false, which is what makes the caller fall through to
+  // fetchTasksWindowed's expensive unbounded legacy path — now a rare edge case instead of
+  // whatever transient blip happens to hit next.
+  const resolveAssignedTaskIdsForOpenWindow = useCallback(
+    async (userId: string | undefined): Promise<{ assignedTaskIds: string[]; windowIsSafe: boolean }> => {
+      if (!userId) return { assignedTaskIds: [], windowIsSafe: false };
+
+      const attemptLookup = () => supabaseRaw.from('task_assignees').select('task_id').eq('user_id', userId);
+
+      let { data: assigneeRows, error: assigneeErr } = await attemptLookup();
+      if (assigneeErr) {
+        ({ data: assigneeRows, error: assigneeErr } = await attemptLookup());
+      }
+
+      if (assigneeErr) {
+        console.error('Failed to load task assignments for the open-tasks window (after retry):', assigneeErr);
+        const cached = lastKnownAssignedTaskIdsRef.current;
+        if (cached && cached.userId === userId) {
+          // Slightly stale, but still lets the open-tasks window be applied safely instead of
+          // falling back to no window at all.
+          return { assignedTaskIds: cached.ids, windowIsSafe: true };
+        }
+        return { assignedTaskIds: [], windowIsSafe: false };
+      }
+
+      const assignedTaskIds = (assigneeRows || []).map((r) => (r as { task_id: string }).task_id);
+      lastKnownAssignedTaskIdsRef.current = { userId, ids: assignedTaskIds };
+      return { assignedTaskIds, windowIsSafe: true };
+    },
+    []
+  );
+
   const refreshTasks = useCallback(async (): Promise<void> => {
     if (!isSupabaseConfigured()) return;
 
@@ -2422,22 +2474,8 @@ export default function App() {
     const sinceIso = closedTasksWindowStartRef.current || isoDateDaysAgo(CLOSED_TASKS_DEFAULT_WINDOW_DAYS);
     const openSinceIso = openTasksWindowStartRef.current || isoDateDaysAgo(OPEN_TASKS_DEFAULT_WINDOW_DAYS);
     const userId = authenticatedUserRef.current?.id;
-    let assignedTaskIds: string[] = [];
-    let appliedOpenSinceIso: string | null = openSinceIso;
-    if (userId) {
-      const { data: assigneeRows, error: assigneeErr } = await supabaseRaw
-        .from('task_assignees')
-        .select('task_id')
-        .eq('user_id', userId);
-      if (assigneeErr) {
-        console.error('Failed to load task assignments while refreshing tasks:', assigneeErr);
-        appliedOpenSinceIso = null; // fail open — see loadData()'s own identical fallback above
-      } else {
-        assignedTaskIds = (assigneeRows || []).map((r) => (r as { task_id: string }).task_id);
-      }
-    } else {
-      appliedOpenSinceIso = null;
-    }
+    const { assignedTaskIds, windowIsSafe } = await resolveAssignedTaskIdsForOpenWindow(userId);
+    const appliedOpenSinceIso: string | null = windowIsSafe ? openSinceIso : null;
     const { data, error } = await fetchTasksWindowed<TaskRecord>(
       supabaseRaw,
       sinceIso,
@@ -2450,7 +2488,7 @@ export default function App() {
     }
 
     setTasks(data || []);
-  }, []);
+  }, [resolveAssignedTaskIdsForOpenWindow]);
 
   // Board-wide on-demand backfill (2026-12-15, owner-requested unification of the two
   // date-scoped backfills this replaced — see fetchTasksInDateRange's own comment in
@@ -4859,26 +4897,14 @@ export default function App() {
         // control), never silently dropped.
         const closedTasksSinceIso = isoDateDaysAgo(CLOSED_TASKS_DEFAULT_WINDOW_DAYS);
         const openTasksSinceIso = isoDateDaysAgo(OPEN_TASKS_DEFAULT_WINDOW_DAYS);
-        let assignedTaskIds: string[] = [];
         // Fails OPEN (null openSinceIso => no date floor on open tasks at all for this login,
-        // same as the pre-2026-12-15 behavior) if we can't tell which tasks are this employee's
-        // own — never risk silently hiding someone's assigned work behind a window we couldn't
-        // verify covers it. Only a successful lookup narrows the fetch.
-        let appliedOpenSinceIso: string | null = openTasksSinceIso;
-        if (authenticatedUser?.id) {
-          const { data: assigneeRows, error: assigneeErr } = await supabaseRaw
-            .from('task_assignees')
-            .select('task_id')
-            .eq('user_id', authenticatedUser.id);
-          if (assigneeErr) {
-            console.error('Failed to load task assignments for the open-tasks window:', assigneeErr);
-            appliedOpenSinceIso = null;
-          } else {
-            assignedTaskIds = (assigneeRows || []).map((r) => (r as { task_id: string }).task_id);
-          }
-        } else {
-          appliedOpenSinceIso = null;
-        }
+        // same as the pre-2026-12-15 behavior) only when we genuinely can't tell which tasks are
+        // this employee's own, even after a retry and after checking for a cached result from this
+        // employee's last successful load — see resolveAssignedTaskIdsForOpenWindow's own comment
+        // above for the full reasoning. Never risk silently hiding someone's assigned work behind a
+        // window we couldn't verify covers it.
+        const { assignedTaskIds, windowIsSafe } = await resolveAssignedTaskIdsForOpenWindow(authenticatedUser?.id);
+        const appliedOpenSinceIso: string | null = windowIsSafe ? openTasksSinceIso : null;
         const { data: taskData, error: taskErr } = await fetchTasksWindowed<TaskRecord>(
           supabaseRaw,
           closedTasksSinceIso,
@@ -5172,7 +5198,7 @@ export default function App() {
     // SIGNED_IN/TOKEN_REFRESHED re-notification Supabase's own client fires on tab refocus,
     // even for the same already-logged-in person — see the effect below that calls loadData().
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [authenticatedUser?.id, refreshAssignments, refreshClientLifecyclePeriods]);
+  }, [authenticatedUser?.id, refreshAssignments, refreshClientLifecyclePeriods, resolveAssignedTaskIdsForOpenWindow]);
 
   // chat_messages, chat_directory, and notifications load independently of loadData's big
   // sequential fetch batch above — deliberately not awaited inside it. That batch runs ~20
