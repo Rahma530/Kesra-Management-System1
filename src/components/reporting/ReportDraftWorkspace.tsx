@@ -659,13 +659,28 @@ export const ReportDraftWorkspace: React.FC<Props> = ({
     if (!period) return { dailyLogs: [] as DailyLogRecord[], extraNotes: [] as ExtraNoteRecord[], tasks: [] };
     if (effectiveScopeType === 'client') {
       const result = collectClientReportSources(dailyLogs, clientId, period);
+      // effectiveClientServiceFilter can now be a COMMA-SEPARATED LIST of buckets (ReportsHub's
+      // "All Services" multi-select — see lib/reportServiceFilter.ts's allServicesFilterValue),
+      // not just one. This client-side preview must mirror the server's own matching rule
+      // (report_bucket_for_user(...) = any(string_to_array(v_effective_filter, ','))) — a plain
+      // `=== effectiveClientServiceFilter` equality check (the old single-value-only logic) would
+      // never match any bucket once more than one is selected, which is the DEFAULT "All Services"
+      // state every AM sees, silently showing "0 visible work logs" here even when the real pulled
+      // draft (built server-side via composeManifestContent, not this counter) is correct. Also
+      // mirrors report_bucket_for_user's own null -> 'other' fallback: classifyWorkLogService
+      // returns null (not 'other') for any role with no dedicated service mapping (am_agent,
+      // am_team_lead, sales, executive, ...), same as the server's coalesce(..., 'other') does.
       const filteredLogs = !effectiveClientServiceFilter
         ? result.dailyLogs
         : effectiveClientServiceFilter === 'own_entries'
         ? result.dailyLogs.filter((log) => log.user_id === currentUser.id)
-        : result.dailyLogs.filter(
-            (log) => classifyWorkLogService(users.find((user) => user.id === log.user_id)?.role) === effectiveClientServiceFilter
-          );
+        : (() => {
+            const allowedBuckets = new Set(effectiveClientServiceFilter.split(','));
+            return result.dailyLogs.filter((log) => {
+              const bucket = classifyWorkLogService(users.find((user) => user.id === log.user_id)?.role) || 'other';
+              return allowedBuckets.has(bucket);
+            });
+          })();
       return { dailyLogs: filteredLogs, extraNotes: [] as ExtraNoteRecord[], tasks: [] };
     }
     return collectEmployeeReportSources(dailyLogs, extraNotes, tasks, taskAssignees, effectiveSubjectUserId, period, {

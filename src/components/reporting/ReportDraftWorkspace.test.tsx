@@ -218,6 +218,25 @@ describe('ReportDraftWorkspace — new draft: pull sources, compose, save', () =
     expect(screen.getByText('Save draft')).not.toBeDisabled();
   });
 
+  // Regression test for the 2026-12-24 owner-reported bug: every AM saw "0 visible work logs"
+  // (and the composed draft read "No eligible work records were found for this period.") the
+  // moment ReportsHub.tsx's default "All Services" multi-select filter was active — the server
+  // RPC's own matching was correct, but this component's separate client-side preview counter
+  // compared a single work-log author bucket against the whole comma-joined filter string with
+  // `===`, which can never match once more than one bucket is selected (the default state).
+  it('counts a matching work log under a multi-bucket "All Services" filter instead of showing zero', async () => {
+    rpcMock.mockResolvedValueOnce(ok(manifestOf([dailyLog({ summary_text: 'Ran paid campaigns' })])));
+    render(<ReportDraftWorkspace {...baseProps({
+      users: [user({ id: 'u1', role: 'media_buying_agent' })],
+      dailyLogs: [dailyLog({ user_id: 'u1' })],
+      clientServiceFilter: 'media_buying,social_media,seo,interface,creation,other',
+    })} />);
+
+    fireEvent.click(screen.getByText('Pull sources again'));
+    await waitFor(() => expect(screen.getByText(/Preview built from 1 authorized/)).toBeInTheDocument());
+    expect(screen.getByText(/1 visible work logs/)).toBeInTheDocument();
+  });
+
   it('shows a clear message and keeps "Save draft" disabled when the server rejects the preview request', async () => {
     rpcMock.mockResolvedValueOnce(err('not authorized'));
     render(<ReportDraftWorkspace {...baseProps()} />);
