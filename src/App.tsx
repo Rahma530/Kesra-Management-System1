@@ -3714,6 +3714,24 @@ export default function App() {
         else next[idx] = updated;
         return next;
       });
+
+      // 2026-12-24: a new/changed assignee row for the CURRENT viewer is otherwise invisible until
+      // the next full refreshTasks()/loadData() — the 'tasks' realtime channel only fires when the
+      // tasks ROW ITSELF changes, which an assignment on an already-existing (often old, outside
+      // the open-tasks window) task never does. Without this, this employee is "assigned" in data
+      // but the task they were just assigned simply doesn't appear on their board until the next
+      // poll tick (up to POLL_INTERVAL_MS, worse under backoff) or page reload. Mirrors
+      // applyTaskRealtimeChange's own single-row-by-id fetch above — RLS (task_visible_v2_cached)
+      // decides visibility here exactly as it would for any other task fetch, date window included
+      // or not, so this adds no new exposure.
+      if (data && userId === authenticatedUserRef.current?.id && !tasksRef.current.some((t) => t.id === taskId)) {
+        const { data: taskRow, error: taskErr } = await supabaseRaw.from('tasks').select('*').eq('id', taskId).maybeSingle();
+        if (taskErr) {
+          console.error('Failed to fetch the newly-assigned task; it will appear on the next refresh:', taskErr);
+        } else if (taskRow) {
+          setTasks((prev) => (prev.some((t) => t.id === taskId) ? prev : [...prev, taskRow as TaskRecord]));
+        }
+      }
     },
     [refreshTaskAssignees]
   );
