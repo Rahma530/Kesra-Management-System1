@@ -41,9 +41,9 @@ describe('report draft grouping persistence', () => {
     expect(groupEnd).toBeGreaterThan(groupStart);
     const groupBody = workspace.slice(groupStart, groupEnd);
     expect(groupBody).toContain('const activeTextById = new Map<string, string>();');
-    expect(groupBody).toContain("text: activeTextById.get(source.source_id) ?? String(source.snapshot.summary_text || '').trim(),");
+    expect(groupBody).toContain('activeTextById.get(source.source_id) ?? String(source.snapshot.summary_text || \'\').trim();');
     expect(groupBody).toContain(
-      "setDraftTextWithUndo(composeManifestContent(manifest, creatorNote, names, creativeSubject, attachmentLinksByTask, result.result.groups, workLogServiceGrouping, effectiveScopeType === 'employee'), result.result.groups);"
+      "setDraftTextWithUndo(composeManifestContent(manifest, creatorNote, names, creativeSubject, attachmentLinksByTask, attachmentLinksByLog, result.result.groups, workLogServiceGrouping, effectiveScopeType === 'employee'), result.result.groups);"
     );
   });
 

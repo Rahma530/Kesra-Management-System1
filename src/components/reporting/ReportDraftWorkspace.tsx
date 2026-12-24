@@ -3,6 +3,7 @@ import { Archive, CheckCircle2, Download, FilePenLine, Image as ImageIcon, Save,
 import {
   AssignmentRecord,
   ClientRecord,
+  DailyLogAttachmentRecord,
   DailyLogRecord,
   ExtraNoteRecord,
   ReportAiSuggestionRecord,
@@ -207,6 +208,41 @@ async function fetchTaskAttachmentLinks(taskIds: string[], tasksById: Map<string
   return result;
 }
 
+// URGENT FIX (2026-12-24, owner-reported — "Tuwaiq Stars and several other clients: any work log
+// someone attached a link/photo to doesn't show up in the report"): daily_log_attachments
+// (20261222100000_daily_log_attachments.sql) lets an employee attach a file DIRECTLY to their own
+// daily log row, independent of any linked task. fetchTaskAttachmentLinks above only ever resolved
+// task_attachments via a log's linked_task_ids — it has no way to see a daily_log_attachments row
+// at all, so a log whose only "evidence" was a direct attachment (no linked task, and the employee
+// typed no summary text) rendered with both an empty summary_text AND an empty attachment list.
+// renderLine's own 'مرفق' fallback only fires when attachmentLines is non-empty, so the line came
+// out blank — and pdfExport.ts's parseReportContentIntoParagraphs silently drops any
+// body.trim() === '' paragraph/line, so the entry vanished from the exported report entirely (not
+// just its attachment). Same root cause for workItemsFromOriginalSources' AI-Summary input below:
+// its own `!!item.text` filter dropped these same logs before they ever reached the AI.
+// Keyed by the daily log's OWN id (= ReportSourceItemRecord.source_id for a 'daily_log' source),
+// never a task id — a direct daily-log attachment has no task to key off of. Same "resolve live,
+// never copy/freeze" choice and batched-signing shape as fetchTaskAttachmentLinks.
+async function fetchDailyLogAttachmentLinks(logIds: string[]): Promise<Map<string, string[]>> {
+  const result = new Map<string, string[]>();
+  const ids = [...new Set(logIds.filter(Boolean))];
+  if (!ids.length) return result;
+  const { data, error } = await supabaseRaw.from('daily_log_attachments').select('daily_log_id, storage_path').in('daily_log_id', ids);
+  if (error || !data) return result;
+  const attachments = data as DailyLogAttachmentRecord[];
+  if (!attachments.length) return result;
+  const { data: signedRows, error: signError } = await supabase.storage
+    .from('daily-log-attachments')
+    .createSignedUrls(attachments.map((attachment) => attachment.storage_path), ATTACHMENT_LINK_TTL_SECONDS);
+  if (signError || !signedRows) return result;
+  attachments.forEach((attachment, index) => {
+    const signedUrl = signedRows[index]?.signedUrl;
+    if (!signedUrl) return;
+    result.set(attachment.daily_log_id, [...(result.get(attachment.daily_log_id) || []), signedUrl]);
+  });
+  return result;
+}
+
 function linkedTaskIdsOf(source: Pick<ReportSourceItemRecord, 'snapshot'>): string[] {
   return Array.isArray(source.snapshot.linked_task_ids) ? (source.snapshot.linked_task_ids as string[]) : [];
 }
@@ -303,6 +339,10 @@ function renderWorkLogSection(
   logs: Array<Omit<ReportSourceItemRecord, 'id' | 'report_id'>>,
   names: Map<string, string>,
   attachmentLinksByTask: Map<string, string[]>,
+  // Direct daily_log_attachments, keyed by the log's own source_id — see
+  // fetchDailyLogAttachmentLinks' own comment for why this is a separate map from
+  // attachmentLinksByTask (a direct attachment has no task to key off of).
+  attachmentLinksByLog: Map<string, string[]>,
   workLogGroups?: WorkItemGroup[],
   serviceGrouping?: WorkLogServiceGrouping,
   // Previously true only for employee-scope reports (whose single subject's name the report
@@ -352,7 +392,10 @@ function renderWorkLogSection(
       line: renderLine(
         names.get(source.user_id),
         String(source.snapshot.summary_text || '').trim(),
-        linkedTaskIdsOf(source).flatMap((taskId) => attachmentLinksByTask.get(taskId) || []),
+        [
+          ...linkedTaskIdsOf(source).flatMap((taskId) => attachmentLinksByTask.get(taskId) || []),
+          ...(attachmentLinksByLog.get(source.source_id) || []),
+        ],
         source.source_date
       ),
     }));
@@ -368,7 +411,11 @@ function renderWorkLogSection(
         const first = logsById.get(group.ids[0]) ?? earliest;
         const attachmentLines = group.ids.flatMap((id) => {
           const source = logsById.get(id);
-          return source ? linkedTaskIdsOf(source).flatMap((taskId) => attachmentLinksByTask.get(taskId) || []) : [];
+          if (!source) return [];
+          return [
+            ...linkedTaskIdsOf(source).flatMap((taskId) => attachmentLinksByTask.get(taskId) || []),
+            ...(attachmentLinksByLog.get(id) || []),
+          ];
         });
         const date = group.ids.length === 1 ? first.source_date : undefined;
         return {
@@ -444,6 +491,7 @@ function composeManifestContent(
   names: Map<string, string>,
   creative: boolean,
   attachmentLinksByTask: Map<string, string[]>,
+  attachmentLinksByLog: Map<string, string[]>,
   workLogGroups?: WorkItemGroup[],
   serviceGrouping?: WorkLogServiceGrouping,
   // See renderWorkLogSection's own comment: true for employee-scope reports, so the subject's name
@@ -463,7 +511,7 @@ function composeManifestContent(
   const notes = manifest.sources.filter((source) => source.source_kind === 'extra_note');
   const tasks = manifest.sources.filter((source) => source.source_kind === 'task');
   const sections: string[] = [];
-  if (logs.length) sections.push(`${REPORT_SECTION_HEADINGS.workLogs}\n${renderWorkLogSection(logs, names, attachmentLinksByTask, workLogGroups, serviceGrouping, omitAuthorPrefix)}`);
+  if (logs.length) sections.push(`${REPORT_SECTION_HEADINGS.workLogs}\n${renderWorkLogSection(logs, names, attachmentLinksByTask, attachmentLinksByLog, workLogGroups, serviceGrouping, omitAuthorPrefix)}`);
   if (creative && tasks.length) {
     const count = (kind: string) => tasks.filter((source) => source.snapshot.work_kind === kind).length;
     sections.push(`${REPORT_SECTION_HEADINGS.creativeSummary}\nDesign tasks evidenced by linked work logs: ${count('design')}\nVideo tasks evidenced by linked work logs: ${count('video')}\nMixed or unclassified tasks requiring review: ${count('mixed') + count('unclassified')}`);
@@ -761,6 +809,7 @@ export const ReportDraftWorkspace: React.FC<Props> = ({
   ): Promise<{ items: CampaignSummaryWorkItem[]; groups: WorkItemGroup[] }> => {
     const logSources = sourceList.filter((source) => source.source_kind === 'daily_log');
     const attachmentLinksByTask = await fetchTaskAttachmentLinks(logSources.flatMap(linkedTaskIdsOf), tasksById);
+    const attachmentLinksByLog = await fetchDailyLogAttachmentLinks(logSources.map((source) => source.source_id));
     const logsById = new Map(logSources.map((source) => [source.source_id, source]));
 
     const effectiveGroups: WorkItemGroup[] = groups && groups.length
@@ -776,13 +825,22 @@ export const ReportDraftWorkspace: React.FC<Props> = ({
         const { cleanText, links } = extractLinks(group.text.trim());
         const attachmentLinks = group.ids.flatMap((id) => {
           const source = logsById.get(id);
-          return source ? linkedTaskIdsOf(source).flatMap((taskId) => attachmentLinksByTask.get(taskId) || []) : [];
+          if (!source) return [];
+          return [
+            ...linkedTaskIdsOf(source).flatMap((taskId) => attachmentLinksByTask.get(taskId) || []),
+            ...(attachmentLinksByLog.get(id) || []),
+          ];
         });
         const allLinks = [...links, ...attachmentLinks];
+        // A log whose only "evidence" is a direct attachment (no typed description) used to be
+        // dropped here entirely (!!item.text) — see fetchDailyLogAttachmentLinks' own comment.
+        // Same 'مرفق' placeholder renderLine already falls back to, so this entry still reaches
+        // the AI as a real (if minimal) work item instead of vanishing from the summary input.
+        const text = cleanText || (allLinks.length ? 'مرفق' : cleanText);
         return {
           id: group.ids[0],
           employee: names.get(first.user_id) || undefined,
-          text: cleanText,
+          text,
           ...(allLinks.length ? { links: allLinks } : {}),
         };
       })
@@ -796,11 +854,10 @@ export const ReportDraftWorkspace: React.FC<Props> = ({
       const manifest = await fetchSourceManifest();
       if (!manifest) return;
       setPreviewManifest(manifest);
-      const attachmentLinksByTask = await fetchTaskAttachmentLinks(
-        manifest.sources.filter((source) => source.source_kind === 'daily_log').flatMap(linkedTaskIdsOf),
-        tasksById
-      );
-      setDraftText(composeManifestContent(manifest, creatorNote, names, !!selectedSubject && isCreativeReportSubject(selectedSubject), attachmentLinksByTask, undefined, workLogServiceGrouping, effectiveScopeType === 'employee'));
+      const logSources = manifest.sources.filter((source) => source.source_kind === 'daily_log');
+      const attachmentLinksByTask = await fetchTaskAttachmentLinks(logSources.flatMap(linkedTaskIdsOf), tasksById);
+      const attachmentLinksByLog = await fetchDailyLogAttachmentLinks(logSources.map((source) => source.source_id));
+      setDraftText(composeManifestContent(manifest, creatorNote, names, !!selectedSubject && isCreativeReportSubject(selectedSubject), attachmentLinksByTask, attachmentLinksByLog, undefined, workLogServiceGrouping, effectiveScopeType === 'employee'));
       setActiveWorkLogGroups(undefined);
       creationKey.current = null;
       setMessage(`Preview built from ${manifest.source_count} authorized immutable source(s).`);
@@ -1292,10 +1349,11 @@ export const ReportDraftWorkspace: React.FC<Props> = ({
       if (!manifest) return;
       const logSources = manifest.sources.filter((source) => source.source_kind === 'daily_log');
       const attachmentLinksByTask = await fetchTaskAttachmentLinks(logSources.flatMap(linkedTaskIdsOf), tasksById);
+      const attachmentLinksByLog = await fetchDailyLogAttachmentLinks(logSources.map((source) => source.source_id));
       const creativeSubject = !!selectedSubject && isCreativeReportSubject(selectedSubject);
       if (!logSources.length) {
         setPreviewManifest(manifest);
-        setDraftTextWithUndo(composeManifestContent(manifest, creatorNote, names, creativeSubject, attachmentLinksByTask, undefined, workLogServiceGrouping, effectiveScopeType === 'employee'), undefined);
+        setDraftTextWithUndo(composeManifestContent(manifest, creatorNote, names, creativeSubject, attachmentLinksByTask, attachmentLinksByLog, undefined, workLogServiceGrouping, effectiveScopeType === 'employee'), undefined);
         setMessage('No work-log lines to group for this period.');
         return;
       }
@@ -1303,13 +1361,25 @@ export const ReportDraftWorkspace: React.FC<Props> = ({
       (activeWorkLogGroups || []).forEach((group) => {
         if (group.ids.length === 1) activeTextById.set(group.ids[0], group.text);
       });
+      // A log whose only "evidence" is a direct daily_log_attachments file (no linked task, no
+      // typed description) used to be filtered out here entirely (bare `.filter((item) =>
+      // item.text)`) — so it never got a group at all, and renderWorkLogSection's workLogGroups
+      // branch (composeManifestContent below) only ever renders logs that DO belong to a group,
+      // silently dropping it from the final draft. Same 'مرفق' fallback as renderLine/
+      // workItemsFromOriginalSources keeps it a real (singleton) group instead of vanishing.
       const items = logSources
-        .map((source) => ({
-          id: source.source_id,
-          employee: names.get(source.user_id) || undefined,
-          employeeKey: source.user_id,
-          text: activeTextById.get(source.source_id) ?? String(source.snapshot.summary_text || '').trim(),
-        }))
+        .map((source) => {
+          const text = activeTextById.get(source.source_id) ?? String(source.snapshot.summary_text || '').trim();
+          const hasAttachment =
+            linkedTaskIdsOf(source).some((taskId) => (attachmentLinksByTask.get(taskId) || []).length > 0) ||
+            (attachmentLinksByLog.get(source.source_id) || []).length > 0;
+          return {
+            id: source.source_id,
+            employee: names.get(source.user_id) || undefined,
+            employeeKey: source.user_id,
+            text: text || (hasAttachment ? 'مرفق' : text),
+          };
+        })
         .filter((item) => item.text);
       const result = await onGroupWorkItems(items);
       if (!result.ok) {
@@ -1317,7 +1387,7 @@ export const ReportDraftWorkspace: React.FC<Props> = ({
         return;
       }
       setPreviewManifest(manifest);
-      setDraftTextWithUndo(composeManifestContent(manifest, creatorNote, names, creativeSubject, attachmentLinksByTask, result.result.groups, workLogServiceGrouping, effectiveScopeType === 'employee'), result.result.groups);
+      setDraftTextWithUndo(composeManifestContent(manifest, creatorNote, names, creativeSubject, attachmentLinksByTask, attachmentLinksByLog, result.result.groups, workLogServiceGrouping, effectiveScopeType === 'employee'), result.result.groups);
       const mergedCount = result.result.groups.filter((group) => group.ids.length > 1).length;
       setMessage(
         mergedCount
@@ -1347,13 +1417,12 @@ export const ReportDraftWorkspace: React.FC<Props> = ({
     try {
       const manifest = await fetchSourceManifest();
       if (!manifest) return;
-      const attachmentLinksByTask = await fetchTaskAttachmentLinks(
-        manifest.sources.filter((source) => source.source_kind === 'daily_log').flatMap(linkedTaskIdsOf),
-        tasksById
-      );
+      const logSources = manifest.sources.filter((source) => source.source_kind === 'daily_log');
+      const attachmentLinksByTask = await fetchTaskAttachmentLinks(logSources.flatMap(linkedTaskIdsOf), tasksById);
+      const attachmentLinksByLog = await fetchDailyLogAttachmentLinks(logSources.map((source) => source.source_id));
       const creativeSubject = !!selectedSubject && isCreativeReportSubject(selectedSubject);
       setDraftTextWithUndo(
-        composeManifestContent(manifest, creatorNote, names, creativeSubject, attachmentLinksByTask, undefined, workLogServiceGrouping, effectiveScopeType === 'employee'),
+        composeManifestContent(manifest, creatorNote, names, creativeSubject, attachmentLinksByTask, attachmentLinksByLog, undefined, workLogServiceGrouping, effectiveScopeType === 'employee'),
         undefined
       );
       setMessage('Draft text reverted to the original sources — any grouping or AI rephrasing was discarded. Save a version to keep it.');
