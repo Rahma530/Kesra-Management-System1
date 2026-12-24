@@ -2,7 +2,13 @@
 // (taskRegistry.ts) / runner (taskRunner.ts). Still no rotation/cooldown state or usage logging
 // (Phases 3-4) — see index.ts's header comment.
 
-export type AiProvider = 'gemini' | 'groq' | 'openrouter';
+// 'openrouter2' added 2026-12-24: a second OpenRouter model configured as a 4th fallback slot,
+// reusing the same OPENROUTER_API_KEY but a DIFFERENT model (OPENROUTER_MODEL_2) — see
+// dispatch.ts's OPENROUTER2_CONFIG. Not a new vendor/account: the owner's free OpenRouter model
+// (OPENROUTER_MODEL) kept hitting a 429 shared across every OpenRouter user of that specific free
+// model upstream, even when her own account had quota left — a different model id draws from a
+// separate upstream pool, so it isn't correlated with the first one's rate limit.
+export type AiProvider = 'gemini' | 'groq' | 'openrouter' | 'openrouter2';
 
 export interface AiCallInput {
   prompt: string;

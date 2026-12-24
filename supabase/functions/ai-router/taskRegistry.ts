@@ -334,8 +334,8 @@ export function buildAnalyzeInput(payload: CampaignSummaryPayload): unknown {
 // already catches and turns into an ok:false for that stage alone (same pattern as
 // TaskDefinition.buildInitialInput's own throw-on-invalid-payload).
 // ----------------------------------------------------------------------------
-const KNOWN_PROVIDERS: readonly AiProvider[] = ['gemini', 'groq', 'openrouter'];
-const DEFAULT_ANALYZE_ORDER: AiProvider[] = ['groq', 'gemini', 'openrouter'];
+const KNOWN_PROVIDERS: readonly AiProvider[] = ['gemini', 'groq', 'openrouter', 'openrouter2'];
+const DEFAULT_ANALYZE_ORDER: AiProvider[] = ['groq', 'gemini', 'openrouter', 'openrouter2'];
 
 function parseAnalyzeProviderOrder(raw: string): AiProvider[] {
   const seen = new Set<AiProvider>();
@@ -1355,7 +1355,7 @@ export const TASK_REGISTRY: Record<string, TaskDefinition> = {
         name: 'ANALYZE',
         // Fixed default order, not configurable via its own env var for this phase (no separate
         // ask for that) — same providers/fallback order CAMPAIGN_SUMMARY defaults to.
-        providers: () => ['groq', 'gemini', 'openrouter'],
+        providers: () => ['groq', 'gemini', 'openrouter', 'openrouter2'],
         systemPrompt: (language) => buildUnifiedReportSystemPrompt(language),
         // ~4000 tokens: a genuine cross-service narrative (3-6 sentences weaving multiple
         // services together, per the system prompt) plus up to 5 recommendations needs more room
@@ -1375,7 +1375,7 @@ export const TASK_REGISTRY: Record<string, TaskDefinition> = {
     stages: [
       {
         name: 'REWRITE',
-        providers: () => ['groq', 'gemini', 'openrouter'],
+        providers: () => ['groq', 'gemini', 'openrouter', 'openrouter2'],
         systemPrompt: (language) => buildReportRewritePrompt(language),
         maxOutputTokens: () => 4000,
         outputFormat: 'json',
@@ -1389,7 +1389,7 @@ export const TASK_REGISTRY: Record<string, TaskDefinition> = {
     stages: [
       {
         name: 'GROUP',
-        providers: () => ['groq', 'gemini', 'openrouter'],
+        providers: () => ['groq', 'gemini', 'openrouter', 'openrouter2'],
         systemPrompt: (language) => buildWorkItemGroupSystemPrompt(language),
         // A pure clustering decision over short lines, never a rewrite of the period's full
         // content — MAX_GROUP_ITEMS (60) lines of at most MAX_WORK_ITEM_TEXT_CHARS each comfortably
@@ -1410,7 +1410,7 @@ export const TASK_REGISTRY: Record<string, TaskDefinition> = {
     stages: [
       {
         name: 'STRUCTURE',
-        providers: () => ['groq', 'gemini', 'openrouter'],
+        providers: () => ['groq', 'gemini', 'openrouter', 'openrouter2'],
         systemPrompt: (language) => buildStructuredClientReportSystemPrompt(language),
         // Much larger than REPORT_REWRITE's 4000 (flat single string) since this restructures up to
         // MAX_STRUCTURED_REPORT_SECTIONS (20) sections of up to MAX_STRUCTURED_REPORT_SECTION_BODY_CHARS
