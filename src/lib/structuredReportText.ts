@@ -117,15 +117,54 @@ export function serializeStructuredReportText(report: StructuredReportTextShape)
 
 // Same blank-line-separated-blocks split as pdfExport.ts's parseReportContentIntoParagraphs —
 // duplicated as three lines rather than imported, see this file's header comment for why.
+//
+// 2026-12-24 fix (owner-reported: inserting a photo into a structured-shape report's draft text
+// made it show up as a raw link in the exported HTML/PDF, not as a picture): every section this
+// format ever SERIALIZES has non-empty body by construction (serializeStructuredReportText only
+// ever pushes a section when it has real content — see its own `if (body)`/`.length` guards right
+// above). So a block with NO second line at all can only come from the draft being hand-edited
+// after the fact — most commonly "Insert image" splicing a signed image URL onto its own line,
+// which a blank line on either side (handleInsertImage's own leading/trailing-break logic,
+// ReportDraftWorkspace.tsx) then turns into its own one-line block here. Previously that one line
+// became `heading` with an empty `body`, which parseStructuredReportText had no way to tell apart
+// from a genuine (if oddly empty) section — so it round-tripped straight through as a brand-new
+// "section" whose h2 title IS the raw 150+ character signed URL, with nothing rendered beneath it
+// (exactly what the owner's exported HTML showed). Since no legitimate heading-only block can
+// exist, treat one as stray trailing content of whatever section came right before it instead —
+// this is the same "a lone line with nothing of its own attaches to what's already there" rule
+// parseWorkLogEntries already applies to a bare attachment link one level down (within a single
+// section's body), just at the whole-block level. The lone line's OWN heading-vs-body split
+// doesn't matter once it's folded in: it is reappended verbatim as one more line of the previous
+// section's body, so a link inside it is still there for renderPlainTextWithAttachments/
+// renderBodyItemHtml (both already image/attachment-aware) to pick up downstream.
+//
+// Reappended as a "- " bullet, not the bare line: the previous section's body most commonly still
+// needs to survive parseTitleBodyBlocks below (every per-service topic section and upcoming_work
+// item does), which reads any NON-"- " line as the start of yet another new title block and then
+// drops a title that never gets a body item under it — i.e. without the "- " prefix this would
+// just trade one bug (a raw link as a section heading) for the same bug one level down (a raw link
+// as a sub-heading, then silently dropped altogether). Prefixing it is harmless for the one case
+// that isn't parsed by parseTitleBodyBlocks (Executive Summary's free paragraph text) too:
+// extractLinks/renderPlainTextWithAttachments pick a link out of a line wherever it sits, "- " or
+// not.
 function splitIntoSections(text: string): { heading: string; body: string }[] {
-  return text
+  const sections: { heading: string; body: string }[] = [];
+  text
     .split(/\n\s*\n/)
     .map((block) => block.trim())
     .filter(Boolean)
-    .map((block) => {
+    .forEach((block) => {
       const lines = block.split('\n');
-      return { heading: lines[0].trim(), body: lines.slice(1).join('\n').trim() };
+      const heading = lines[0].trim();
+      const body = lines.slice(1).join('\n').trim();
+      if (!body && sections.length) {
+        const prev = sections[sections.length - 1];
+        prev.body = prev.body ? `${prev.body}\n- ${heading}` : `- ${heading}`;
+        return;
+      }
+      sections.push({ heading, body });
     });
+  return sections;
 }
 
 // Reverses serializeBlock above: a line starting with "- " is a body item of the block currently
