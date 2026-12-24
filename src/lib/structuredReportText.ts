@@ -19,11 +19,13 @@
 //    plain template) — detected purely from content_text itself, never a separate flag/column, so
 //    no schema change and no migration for reports saved before this existed.
 //
-// Kept dependency-free (no import of pdfExport.ts/ComparisonDisplay.tsx) so both
+// Kept dependency-free of pdfExport.ts/ComparisonDisplay.tsx (not of textLinks.ts, a small leaf
+// util both this file and pdfExport.ts already depend on with no cycle risk either way) so both
 // ReportDraftWorkspace.tsx (writes this format after an AI Summary call) and reportHtmlExport.ts
 // (reads it back at export time) can import it without adding to either file's existing import
 // graph — reportHtmlExport.ts already imports pdfExport.ts, and ComparisonDisplay.tsx already
 // imports reportHtmlExport.ts, so a file sitting below all three avoids any risk of a cycle.
+import { extractLinks } from './textLinks';
 
 export const STRUCTURED_REPORT_HEADINGS = {
   executiveSummary: 'Executive Summary',
@@ -217,12 +219,37 @@ export function parseStructuredReportText(contentText: string): StructuredReport
     (s) => s.heading !== STRUCTURED_REPORT_HEADINGS.workByDate && s.heading !== STRUCTURED_REPORT_HEADINGS.upcomingWork
   );
 
-  const workByDate = workByDateSection
-    ? workByDateSection.body.split('\n').map((line) => line.trim()).filter(Boolean).map((line) => {
-        const dashIndex = line.indexOf(' — ');
-        return dashIndex === -1 ? { date: line, summary: '' } : { date: line.slice(0, dashIndex).trim(), summary: line.slice(dashIndex + 3).trim() };
-      })
-    : [];
+  // 2026-12-24 fix (owner-reported, part two): splitIntoSections above already keeps a stray
+  // "Insert image" link from becoming its own bogus section when it lands BETWEEN two sections
+  // (blank-line-separated). But a date row and an image inserted right where the user was already
+  // editing this section's own lines (no blank line at all, e.g. between two existing date rows)
+  // never goes through splitIntoSections' heading/body split in the first place — it's just one
+  // more plain line inside workByDateSection.body already. Every OTHER row shape here already
+  // handles an embedded link fine (parseTitleBodyBlocks' "- " items and the executive-summary
+  // paragraph both render through link-aware helpers downstream) — work_by_date was the one
+  // shape left reading a bare link as if it were a literal `date`, with no ` — summary` to split
+  // off, which buildStructuredClientReportHtml then prints as plain escaped text (unlike
+  // row.summary, which already goes through renderPlainTextWithAttachments). Treat a line that's
+  // NOTHING but a link the same way parseWorkLogEntries already treats one one level down: fold
+  // it into the previous row's own summary (so the picture shows up right under that day's
+  // existing text) instead of inventing a malformed row whose "date" is a raw signed URL.
+  const workByDate: { date: string; summary: string }[] = [];
+  if (workByDateSection) {
+    workByDateSection.body.split('\n').map((line) => line.trim()).filter(Boolean).forEach((line) => {
+      const { cleanText, links } = extractLinks(line);
+      if (!cleanText && links.length && workByDate.length) {
+        const prev = workByDate[workByDate.length - 1];
+        prev.summary = prev.summary ? `${prev.summary}\n${line}` : line;
+        return;
+      }
+      const dashIndex = line.indexOf(' — ');
+      workByDate.push(
+        dashIndex === -1
+          ? { date: line, summary: '' }
+          : { date: line.slice(0, dashIndex).trim(), summary: line.slice(dashIndex + 3).trim() }
+      );
+    });
+  }
 
   return {
     executive_summary: { paragraph: paragraphLines.join(' ').trim(), kpis, caveat },
