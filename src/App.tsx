@@ -160,6 +160,7 @@ import {
   deleteTasks,
   fetchTaskAssigneesForTasks,
   fetchTaskPlatformLinksForTasks,
+  fetchTasksByIds,
   fetchTeamTaskActivityFeed,
   getCapacitySnapshot,
   getServerToday,
@@ -2530,6 +2531,31 @@ export default function App() {
     if (!closedTasksWindowStartRef.current || fromIso < closedTasksWindowStartRef.current) {
       closedTasksWindowStartRef.current = fromIso;
     }
+  }, []);
+
+  // 2026-12-26 report-accuracy fix (see fetchTasksByIds's own comment in taskOperations.ts for the
+  // root cause): resolves a known, explicit set of task ids regardless of how old/out-of-window
+  // they are — unlike ensureTasksInDateRange above, which backfills by date range and can't help
+  // here since a task's own date columns don't reliably correlate with which report period a daily
+  // log referencing it falls in. Same merge-by-id, never-replaces-`tasks` pattern as
+  // ensureTasksInDateRange/searchAllTasks. Deliberately does not widen closedTasksWindowStartRef —
+  // these are one-off resolved references, not a claim that the whole window up to some date is
+  // now covered.
+  const ensureTasksByIds = useCallback(async (taskIds: string[]): Promise<void> => {
+    if (!isSupabaseConfigured() || taskIds.length === 0) return;
+    let fetched: TaskRecord[];
+    try {
+      fetched = await fetchTasksByIds(taskIds);
+    } catch (error) {
+      console.error('Failed to load referenced tasks by id:', error);
+      return;
+    }
+    if (fetched.length === 0) return;
+    setTasks((current) => {
+      const byId = new Map(current.map((t) => [t.id, t]));
+      for (const task of fetched) byId.set(task.id, task);
+      return Array.from(byId.values());
+    });
   }, []);
 
   // Fixes the Task Board search blind spot (2026-12-18): a search match outside the loaded window
@@ -11946,6 +11972,7 @@ export default function App() {
                   onEnsureExtraNotesSince={ensureExtraNotesSince}
                   onEnsureReportsSince={ensureReportsSince}
                   onEnsureClientComparisonsSince={ensureClientComparisonsSince}
+                  onEnsureTasksByIds={ensureTasksByIds}
                   onGenerateComparison={handleGenerateComparison}
                   onGenerateReport={handleGenerateReport}
                   onGenerateAiSummary={handleGenerateCampaignSummary}

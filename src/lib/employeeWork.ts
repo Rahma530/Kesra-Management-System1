@@ -1,5 +1,5 @@
 import { TaskRecord, TaskPriority, TaskStatus, TaskAssigneeRecord, TaskEventRecord, TaskTypeRecord } from '../types/database';
-import { isTaskDone, resolveTaskAssigneeIds } from './taskLifecycle';
+import { isTaskDone, resolveTaskAssigneeIds, resolveTaskAssigneeIdsFast } from './taskLifecycle';
 import { getTaskTypePoints } from './taskTypePoints';
 
 // Shared by DailyOperationsModule.tsx and MyWorkHub.tsx so both compute
@@ -44,13 +44,19 @@ export const countDeliveredToday = (
   userId: string,
   tasks: TaskRecord[],
   taskAssignees: Pick<TaskAssigneeRecord, 'task_id' | 'user_id'>[],
-  todayStr: string
+  todayStr: string,
+  // Optional precomputed buildTaskAssigneeIndex(taskAssignees) result (taskLifecycle.ts) — see
+  // that function's own comment. Falls back to the per-call scan exactly as before when omitted.
+  assigneeIndex?: Map<string, string[]>
 ): number =>
   tasks.filter(
     (t) =>
       !!t.delivered_at &&
       toCairoDateStr(t.delivered_at) === todayStr &&
-      resolveTaskAssigneeIds(t.id, taskAssignees, t.assigned_to).includes(userId)
+      (assigneeIndex
+        ? resolveTaskAssigneeIdsFast(t.id, t.assigned_to, assigneeIndex)
+        : resolveTaskAssigneeIds(t.id, taskAssignees, t.assigned_to)
+      ).includes(userId)
   ).length;
 
 // Points equivalent of countDeliveredToday above (Creative points system, owner's brief,

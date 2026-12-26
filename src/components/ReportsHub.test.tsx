@@ -341,6 +341,64 @@ function comparisonRow(overrides: Partial<ClientComparisonRecord> = {}): ClientC
   } as ClientComparisonRecord;
 }
 
+// 2026-12-26 report-accuracy fix: a daily log's linked_task_ids can point at a task that isn't in
+// the currently-loaded `tasks` (e.g. an older task referenced by a log that onEnsureDailyLogsSince
+// just backfilled for an out-of-window report period) — collectEmployeeReportSources
+// (reportDraftSources.ts) then silently drops that task's evidence from the report. This effect is
+// the fix: it diffs dailyLogs' linked_task_ids against the loaded `tasks` and asks the parent
+// (onEnsureTasksByIds) to resolve exactly what's missing, by id, every time dailyLogs/tasks change.
+describe('ReportsHub — backfills tasks referenced by daily logs but missing from the loaded `tasks` state', () => {
+  it('asks for exactly the linked task ids that are not already in `tasks`, de-duplicated', () => {
+    const onEnsureTasksByIds = vi.fn();
+    renderHub({
+      dailyLogs: [
+        dailyLog({ id: 'log1', linked_task_ids: ['t-old-1', 't-loaded'] }),
+        dailyLog({ id: 'log2', linked_task_ids: ['t-old-1', 't-old-2'] }),
+      ],
+      tasks: [{ id: 't-loaded' } as TaskRecord],
+      onEnsureTasksByIds,
+    });
+    expect(onEnsureTasksByIds).toHaveBeenCalledTimes(1);
+    const requestedIds = onEnsureTasksByIds.mock.calls[0][0] as string[];
+    expect([...requestedIds].sort()).toEqual(['t-old-1', 't-old-2']);
+  });
+
+  it('does not call onEnsureTasksByIds when every linked task id is already loaded', () => {
+    const onEnsureTasksByIds = vi.fn();
+    renderHub({
+      dailyLogs: [dailyLog({ linked_task_ids: ['t1'] })],
+      tasks: [{ id: 't1' } as TaskRecord],
+      onEnsureTasksByIds,
+    });
+    expect(onEnsureTasksByIds).not.toHaveBeenCalled();
+  });
+
+  it('never re-requests a task id it already asked for, even if that task never arrives (e.g. deleted)', () => {
+    const onEnsureTasksByIds = vi.fn();
+    const { rerender } = renderHub({
+      dailyLogs: [dailyLog({ id: 'log1', linked_task_ids: ['t-missing'] })],
+      tasks: [],
+      onEnsureTasksByIds,
+    });
+    expect(onEnsureTasksByIds).toHaveBeenCalledTimes(1);
+    // Parent re-renders (e.g. an unrelated prop changed) with the exact same dailyLogs/tasks
+    // identity-unstable but logically-unchanged data — t-missing still isn't in `tasks` because
+    // the backfill never found it (deleted task, or a genuinely bad reference).
+    rerender(
+      <ReportsHub
+        {...baseProps({
+          dailyLogs: [dailyLog({ id: 'log1', linked_task_ids: ['t-missing'] })],
+          tasks: [],
+          onEnsureTasksByIds,
+        })}
+        onUpdateDailyLog={vi.fn()}
+        onDeleteDailyLog={vi.fn()}
+      />
+    );
+    expect(onEnsureTasksByIds).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('ReportsHub — Anomalies panel', () => {
   it('flags a client whose latest ROAS is well below its own 3-period baseline, and shows the drop percentage', () => {
     const clients = [client({ id: 'c1', name: 'Natural Glow', am_agent_id: 'agent1' } as any)];

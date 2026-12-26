@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { Search, X, User, CheckSquare, Building2, Terminal } from 'lucide-react';
 import { UserRecord, TaskRecord, ClientRecord } from '../types/database';
 
@@ -36,13 +36,27 @@ export const GlobalSearch: React.FC<GlobalSearchProps> = ({ users, tasks, client
     }
   }, [isOpen]);
 
-  if (!isOpen) return null;
-
+  // 2026-12-26 CPU-load fix: these 3 filters used to re-run on every render of this component
+  // (every keystroke while the modal is open, plus any unrelated re-render of the parent that
+  // happens to pass new array identities) with no memoization at all. Wrapped in useMemo so each
+  // one only recomputes when its own inputs actually change — e.g. typing in the input now only
+  // re-filters, it doesn't also re-render-and-refilter from an unrelated parent update.
   const searchQuery = query.toLowerCase();
 
-  const filteredUsers = users.filter(u => u.name.toLowerCase().includes(searchQuery) || u.role.toLowerCase().includes(searchQuery));
-  const filteredTasks = tasks.filter(t => t.title.toLowerCase().includes(searchQuery));
-  const filteredClients = clients.filter(c => c.name.toLowerCase().includes(searchQuery));
+  const filteredUsers = useMemo(
+    () => users.filter(u => u.name.toLowerCase().includes(searchQuery) || u.role.toLowerCase().includes(searchQuery)),
+    [users, searchQuery]
+  );
+  const filteredTasks = useMemo(
+    () => tasks.filter(t => t.title.toLowerCase().includes(searchQuery)),
+    [tasks, searchQuery]
+  );
+  const filteredClients = useMemo(
+    () => clients.filter(c => c.name.toLowerCase().includes(searchQuery)),
+    [clients, searchQuery]
+  );
+
+  if (!isOpen) return null;
 
   return (
     <div className="fixed inset-0 z-[100] flex items-start justify-center pt-[10vh] px-4">

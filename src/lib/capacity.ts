@@ -1,6 +1,6 @@
 import { UserRecord, ClientRecord, TaskRecord, TaskAssigneeRecord, AssignmentRecord, UserRole } from '../types/database';
 import { isPausedClient } from './clientStatus';
-import { resolveTaskAssigneeIds } from './taskLifecycle';
+import { resolveTaskAssigneeIds, resolveTaskAssigneeIdsFast } from './taskLifecycle';
 import { isTaskWorkloadOpen, countDeliveredToday, toCairoDateStr } from './employeeWork';
 import { resolveDailyTaskTarget } from './designerScheduling';
 import { MAX_TASKS_PER_DAY } from '../config/designerScheduling';
@@ -80,7 +80,11 @@ const resolveActiveClientIds = (
   clients: ClientRecord[],
   tasks: TaskRecord[],
   taskAssignees: Pick<TaskAssigneeRecord, 'task_id' | 'user_id'>[],
-  assignments: Pick<AssignmentRecord, 'client_id' | 'agent_id'>[]
+  assignments: Pick<AssignmentRecord, 'client_id' | 'agent_id'>[],
+  // Optional precomputed buildTaskAssigneeIndex(taskAssignees) result — see that function's own
+  // comment in taskLifecycle.ts. When omitted, falls back to resolveTaskAssigneeIds' per-call scan
+  // exactly as before (zero behavior change for any existing caller that doesn't pass this).
+  assigneeIndex?: Map<string, string[]>
 ): Set<string> => {
   const activeClientIds = new Set(
     clients.filter((c) => c.status !== 'closed' && !isPausedClient(c)).map((c) => c.id)
@@ -95,7 +99,10 @@ const resolveActiveClientIds = (
   });
   tasks.forEach((t) => {
     if (!activeClientIds.has(t.client_id) || !isTaskWorkloadOpen(t.status)) return;
-    if (resolveTaskAssigneeIds(t.id, taskAssignees, t.assigned_to).includes(userId)) {
+    const assigneeIds = assigneeIndex
+      ? resolveTaskAssigneeIdsFast(t.id, t.assigned_to, assigneeIndex)
+      : resolveTaskAssigneeIds(t.id, taskAssignees, t.assigned_to);
+    if (assigneeIds.includes(userId)) {
       result.add(t.client_id);
     }
   });
@@ -120,14 +127,27 @@ export function getUserCapacityData(
   clients: ClientRecord[],
   tasks: TaskRecord[] = [],
   taskAssignees: Pick<TaskAssigneeRecord, 'task_id' | 'user_id'>[] = [],
-  assignments: Pick<AssignmentRecord, 'client_id' | 'agent_id'>[] = []
+  assignments: Pick<AssignmentRecord, 'client_id' | 'agent_id'>[] = [],
+  // 2026-12-26 CPU-load fix: optional precomputed buildTaskAssigneeIndex(taskAssignees) result
+  // (taskLifecycle.ts). A caller computing this for MANY users in one pass (CapacityManagement's
+  // whole-roster view) should build this once and pass it to every call instead of letting each
+  // call re-scan taskAssignees from scratch — see that function's own comment for the full
+  // reasoning. Omitted (every existing caller — CrossTeamTaskBoard, AMQueue,
+  // ServiceBriefsRoutingView, this function's own single-user call sites) falls back to the exact
+  // same per-call scan as before: zero behavior change for anything that doesn't opt in.
+  assigneeIndex?: Map<string, string[]>
 ): UserCapacityData {
   const workloadOpenTasks = tasks.filter(
-    (t) => isTaskWorkloadOpen(t.status) && resolveTaskAssigneeIds(t.id, taskAssignees, t.assigned_to).includes(user.id)
+    (t) =>
+      isTaskWorkloadOpen(t.status) &&
+      (assigneeIndex
+        ? resolveTaskAssigneeIdsFast(t.id, t.assigned_to, assigneeIndex)
+        : resolveTaskAssigneeIds(t.id, taskAssignees, t.assigned_to)
+      ).includes(user.id)
   );
 
   if (isCreativeCapacityRole(user.role)) {
-    const usedCapacity = countDeliveredToday(user.id, tasks, taskAssignees, toCairoDateStr(new Date().toISOString()));
+    const usedCapacity = countDeliveredToday(user.id, tasks, taskAssignees, toCairoDateStr(new Date().toISOString()), assigneeIndex);
     const target = resolveDailyTaskTarget(user);
     const capacityLimit = target ?? 0;
     const isUntracked = target === null;
@@ -154,7 +174,7 @@ export function getUserCapacityData(
     };
   }
 
-  const activeClientIds = resolveActiveClientIds(user.id, clients, tasks, taskAssignees, assignments);
+  const activeClientIds = resolveActiveClientIds(user.id, clients, tasks, taskAssignees, assignments, assigneeIndex);
   const assignedClients = clients.filter((c) => activeClientIds.has(c.id));
   const usedCapacity = activeClientIds.size;
 
