@@ -20,7 +20,7 @@ import {
   ReportScope,
   resolveClientsForSubject,
   resolveComparisonPeriods,
-  detectClientAnomalies,
+  detectClientAnomaliesFromRows,
   ClientAnomalyResult,
 } from '../lib/reportingEngine';
 import { matchesClientQuery } from '../lib/clientSearch';
@@ -750,9 +750,20 @@ export const ReportsHub: React.FC<ReportsHubProps> = ({
   // derived display, same as the narrative itself. Keyed by client_id so both the panel below and
   // each ComparisonCard's badge (only on that client's latest row) can look it up directly.
   const anomaliesByClientId = useMemo(() => {
+    // 2026-12-26 CPU-load audit: used to call detectClientAnomalies(client.id, clientComparisons)
+    // per client, which re-filters the *entire* clientComparisons array for every single client —
+    // O(myClients * clientComparisons). Grouping clientComparisons by client_id once (a single
+    // O(clientComparisons) pass) and looking each client's own rows up in O(1) drops this to
+    // O(clientComparisons + myClients).
+    const rowsByClientId = new Map<string, ClientComparisonRecord[]>();
+    clientComparisons.forEach((row) => {
+      const existing = rowsByClientId.get(row.client_id);
+      if (existing) existing.push(row);
+      else rowsByClientId.set(row.client_id, [row]);
+    });
     const map = new Map<string, ClientAnomalyResult>();
     myClients.forEach((client) => {
-      const result = detectClientAnomalies(client.id, clientComparisons);
+      const result = detectClientAnomaliesFromRows(rowsByClientId.get(client.id) || []);
       if (result && result.flags.length > 0) map.set(client.id, result);
     });
     return map;

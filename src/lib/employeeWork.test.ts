@@ -14,6 +14,7 @@ import {
   sumDeliveredTodayPointsByActor,
   toCairoDateStr,
 } from './employeeWork';
+import { buildTaskAssigneeIndex } from './taskLifecycle';
 import type { TaskRecord } from '../types/database';
 
 // New tests (Phase 2 of the coverage roadmap, continued): employeeWork.ts was still only lightly
@@ -126,6 +127,25 @@ describe('countDeliveredTodayByActor', () => {
     ];
     expect(countDeliveredTodayByActor('me', events, [], '2026-12-16')).toBe(1);
   });
+
+  // 2026-12-26 CPU-load fix (DailyOperationsModule.tsx's teamWorkloadSummary, same pattern as the
+  // capacity.ts assigneeIndex param from PR #548): passing a precomputed buildTaskAssigneeIndex
+  // result must produce byte-identical results to the default (no-index) per-call scan.
+  it('passing a precomputed assigneeIndex produces identical results to the default (no-index) path', () => {
+    const events = [
+      { task_id: 't1', actor_id: null, old_value: 'todo', new_value: 'completed', created_at: '2026-12-16T10:00:00Z' },
+      { task_id: 't2', actor_id: null, old_value: 'todo', new_value: 'completed', created_at: '2026-12-16T11:00:00Z' },
+    ];
+    const assignees = [
+      { task_id: 't1', user_id: 'me' },
+      { task_id: 't2', user_id: 'someone-else' },
+    ];
+    const assigneeIndex = buildTaskAssigneeIndex(assignees);
+    expect(countDeliveredTodayByActor('me', events, assignees, '2026-12-16', assigneeIndex)).toBe(
+      countDeliveredTodayByActor('me', events, assignees, '2026-12-16')
+    );
+    expect(countDeliveredTodayByActor('me', events, assignees, '2026-12-16', assigneeIndex)).toBe(1);
+  });
 });
 
 describe('sumDeliveredTodayPointsByActor', () => {
@@ -147,6 +167,20 @@ describe('sumDeliveredTodayPointsByActor', () => {
     const tasks = [{ id: 't1', task_type: 'type-a' }];
     const taskTypes = [{ id: 'type-a', points: 4 }];
     expect(sumDeliveredTodayPointsByActor('me', events, [], tasks, '2026-12-16', taskTypes)).toBe(4);
+  });
+
+  it('passing a precomputed assigneeIndex produces identical results to the default (no-index) path', () => {
+    const events = [
+      { task_id: 't1', actor_id: null, old_value: 'todo', new_value: 'completed', created_at: '2026-12-16T09:00:00Z' },
+    ];
+    const assignees = [{ task_id: 't1', user_id: 'me' }];
+    const tasks = [{ id: 't1', task_type: 'type-a' }];
+    const taskTypes = [{ id: 'type-a', points: 4 }];
+    const assigneeIndex = buildTaskAssigneeIndex(assignees);
+    expect(sumDeliveredTodayPointsByActor('me', events, assignees, tasks, '2026-12-16', taskTypes, assigneeIndex)).toBe(
+      sumDeliveredTodayPointsByActor('me', events, assignees, tasks, '2026-12-16', taskTypes)
+    );
+    expect(sumDeliveredTodayPointsByActor('me', events, assignees, tasks, '2026-12-16', taskTypes, assigneeIndex)).toBe(4);
   });
 });
 

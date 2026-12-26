@@ -755,14 +755,29 @@ function flagIfBelowBaseline(
 // order — this filters to the one client's own client-scoped rows (never agent-pooled rows, which
 // carry client_id: null and are excluded by the equality filter) and sorts them itself. Returns
 // null when there's no prior period to baseline against yet (0 or 1 total rows for this client).
+// 2026-12-26 CPU-load audit: detectClientAnomalies below re-filters + re-sorts the *entire*
+// allComparisons array on every single call (O(allComparisons) per call). Fine for the one-off,
+// single-client call sites (ClientDashboard.tsx), but ReportsHub.tsx's anomaliesByClientId used to
+// call detectClientAnomalies once per visible client while building the whole list's anomaly
+// badges — O(clients * allComparisons), recomputed whenever either changes. Split out the part
+// that actually does the analysis (this function, taking an already-scoped, already-sorted row
+// list) so a caller building anomalies for many clients at once can group allComparisons by
+// client_id ONCE (a single O(allComparisons) pass) and look its rows up per client in O(1), instead
+// of re-scanning the full array per client. detectClientAnomalies itself is unchanged behavior-wise
+// — it's now just a thin wrapper that does the filter+sort once and delegates here.
+export function detectClientAnomaliesFromRows(rows: ClientComparisonRecord[]): ClientAnomalyResult | null {
+  const sorted = rows.slice().sort((a, b) => a.period_current.localeCompare(b.period_current));
+  return detectClientAnomaliesFromSortedRows(sorted);
+}
+
 export function detectClientAnomalies(
   clientId: string,
   allComparisons: ClientComparisonRecord[]
 ): ClientAnomalyResult | null {
-  const rows = allComparisons
-    .filter((r) => r.client_id === clientId)
-    .slice()
-    .sort((a, b) => a.period_current.localeCompare(b.period_current));
+  return detectClientAnomaliesFromRows(allComparisons.filter((r) => r.client_id === clientId));
+}
+
+function detectClientAnomaliesFromSortedRows(rows: ClientComparisonRecord[]): ClientAnomalyResult | null {
   if (rows.length < 2) return null;
 
   const latest = rows[rows.length - 1];

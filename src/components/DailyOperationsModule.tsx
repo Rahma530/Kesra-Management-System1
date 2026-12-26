@@ -55,7 +55,7 @@ import { isActiveEmployee, canHardDeleteTasks } from '../lib/permissions';
 import { TEAM_LEAD_ROLES, resolveDailyWorkCapacityLimit, isCreativeCapacityRole } from '../lib/capacity';
 import { buildTaskTypePointsMap } from '../lib/taskTypePoints';
 import { resolveDailyTaskTarget } from '../lib/designerScheduling';
-import { TASK_STATUS_ORDER, isTaskDone, canCloseTask, canSubmitTaskForClosing, canShowDoneLink, parseDoneLinks, resolveTaskAssigneeIds } from '../lib/taskLifecycle';
+import { TASK_STATUS_ORDER, isTaskDone, canCloseTask, canSubmitTaskForClosing, canShowDoneLink, parseDoneLinks, resolveTaskAssigneeIds, buildTaskAssigneeIndex, resolveTaskAssigneeIdsFast } from '../lib/taskLifecycle';
 import { computeTaskDeletionPreview, collectTaskSubtreeIds, StagedTaskAttachment } from '../lib/taskOperations';
 import { canEditOwnDailyLog } from '../lib/dailyLogs';
 import { DateRangeFilterState, defaultDateRangeFilterState, resolveDateRangeFilter } from '../lib/dateRangePresets';
@@ -516,21 +516,31 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
     });
   }, [teamMembers]);
 
+  // 2026-12-26 CPU-load audit (the same nested-loop pattern fixed in CapacityManagement, PR #548):
+  // teamWorkloadSummary below used to call resolveTaskAssigneeIds (a full taskAssignees.filter()
+  // scan) once per (team member × task) while building the whole team's workload summary —
+  // O(members * tasks * taskAssignees), recomputed on every tasks/taskAssignees realtime update.
+  // Precomputing this index once (O(taskAssignees)) and looking it up per task via
+  // resolveTaskAssigneeIdsFast (O(1)) drops that to O(members * tasks). allVisibleBlockers below
+  // picks up the same index for a smaller, incidental speedup (it was already only O(tasks), not
+  // nested over members).
+  const assigneeIndex = useMemo(() => buildTaskAssigneeIndex(taskAssignees), [taskAssignees]);
+
   // All blockers across visible tasks for Blockers Hub — a blocked task with ANY real assignee
   // (task_assignees membership, not just the legacy column) on this team is included.
   const allVisibleBlockers = useMemo(() => {
     const visibleMemberIds = new Set(teamMembers.map((m) => m.id));
     return tasks.filter((t) => {
       if (t.status !== 'blocked') return false;
-      const assigneeIds = resolveTaskAssigneeIds(t.id, taskAssignees, t.assigned_to);
+      const assigneeIds = resolveTaskAssigneeIdsFast(t.id, t.assigned_to, assigneeIndex);
       return assigneeIds.length === 0 || assigneeIds.some((id) => visibleMemberIds.has(id));
     });
-  }, [tasks, taskAssignees, teamMembers]);
+  }, [tasks, assigneeIndex, teamMembers]);
 
   // Employee workload metrics for manager
   const teamWorkloadSummary = useMemo(() => {
     return teamMembers.map((member) => {
-      const memberTasks = tasks.filter((t) => resolveTaskAssigneeIds(t.id, taskAssignees, t.assigned_to).includes(member.id));
+      const memberTasks = tasks.filter((t) => resolveTaskAssigneeIdsFast(t.id, t.assigned_to, assigneeIndex).includes(member.id));
       // Workload-open (todo/in_progress/blocked/edit) feeds the active count and the capacity
       // rate below — a duplicated Edit-column task counts as active workload, same as any other
       // open task (owner decision, 2026-11-08).
@@ -544,12 +554,12 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
       // an error, just nothing to compute a rate against.
       const isUntracked = limit === 0;
       const rate = isUntracked ? 0 : Math.round((active.length / limit) * 100);
-      const deliveredToday = countDeliveredTodayByActor(member.id, taskDeliveryEvents, taskAssignees, effectiveTodayStr);
+      const deliveredToday = countDeliveredTodayByActor(member.id, taskDeliveryEvents, taskAssignees, effectiveTodayStr, assigneeIndex);
       const dailyTarget = resolveDailyTaskTarget(member);
       // Same points figure as the self-view card above, for the manager's per-member summary —
       // see pointsToday's own comment.
       const pointsToday = isCreativeCapacityRole(member.role)
-        ? sumDeliveredTodayPointsByActor(member.id, taskDeliveryEvents, taskAssignees, tasks, effectiveTodayStr, taskTypePointsMap)
+        ? sumDeliveredTodayPointsByActor(member.id, taskDeliveryEvents, taskAssignees, tasks, effectiveTodayStr, taskTypePointsMap, assigneeIndex)
         : 0;
 
       return {
@@ -568,7 +578,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
         rate,
       };
     });
-  }, [teamMembers, tasks, taskAssignees, taskDeliveryEvents, todayStr, effectiveTodayStr, taskTypePointsMap]);
+  }, [teamMembers, tasks, assigneeIndex, taskAssignees, taskDeliveryEvents, todayStr, effectiveTodayStr, taskTypePointsMap]);
 
   // Daily Logs filtered for current employee or team — sorted by the log's own `date` (newest
   // first), then by `created_at` as a tiebreaker for logs sharing the same date, so a backdated
