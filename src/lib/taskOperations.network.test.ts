@@ -112,6 +112,67 @@ describe('fetchTasksByIds (exact-id resolution for report-linked tasks)', () => 
   });
 });
 
+// 2026-12-26 (first scoped-query conversion for the 6-screens CPU-audit project —
+// EmployeePerformancePage's "All Time"/"This Quarter" points). Exercises the exact
+// task_assignees-first/legacy-assigned_to-fallback precedence resolveTaskAssigneeIds itself
+// implements, just resolved for one person instead of applied per-task against a loaded array —
+// see fetchAllTasksForAssignee's own comment in taskOperations.ts.
+describe('fetchAllTasksForAssignee (one employee\'s full task history, task_assignees-first/legacy-fallback precedence)', () => {
+  it('returns [] immediately for an empty userId, without querying', async () => {
+    const { fetchAllTasksForAssignee } = await import('./taskOperations');
+    expect(await fetchAllTasksForAssignee('')).toEqual([]);
+    expect(fromMock).not.toHaveBeenCalled();
+  });
+
+  it('resolves tasks via real task_assignees membership when there are no legacy candidates at all', async () => {
+    fromMock
+      .mockReturnValueOnce(fakeChain(ok([{ task_id: 't1' }]))) // membership
+      .mockReturnValueOnce(fakeChain(ok([]))) // legacy candidates (assigned_to = userId): none
+      .mockReturnValueOnce(fakeChain(ok([{ id: 't1', title: 'Via task_assignees' }]))); // fetchTasksByIds(['t1'])
+    const { fetchAllTasksForAssignee } = await import('./taskOperations');
+    const result = await fetchAllTasksForAssignee('u1');
+    expect(result).toEqual([{ id: 't1', title: 'Via task_assignees' }]);
+    expect(fromMock).toHaveBeenNthCalledWith(1, 'task_assignees');
+    expect(fromMock).toHaveBeenNthCalledWith(2, 'tasks');
+    expect(fromMock).toHaveBeenNthCalledWith(3, 'tasks');
+  });
+
+  it('includes a legacy assigned_to-only task that genuinely has zero task_assignees rows', async () => {
+    fromMock
+      .mockReturnValueOnce(fakeChain(ok([]))) // membership: none
+      .mockReturnValueOnce(fakeChain(ok([{ id: 't2', assigned_to: 'u1', title: 'Legacy only' }]))) // legacy candidates
+      .mockReturnValueOnce(fakeChain(ok([]))); // verify: t2 has zero task_assignees rows -> truly legacy-only
+    const { fetchAllTasksForAssignee } = await import('./taskOperations');
+    const result = await fetchAllTasksForAssignee('u1');
+    expect(result).toEqual([{ id: 't2', assigned_to: 'u1', title: 'Legacy only' }]);
+    expect(fromMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('excludes a stale legacy assigned_to pointer whose task has since been reassigned via task_assignees', async () => {
+    fromMock
+      .mockReturnValueOnce(fakeChain(ok([]))) // membership: none (not a current real assignee)
+      .mockReturnValueOnce(fakeChain(ok([{ id: 't3', assigned_to: 'u1', title: 'Stale pointer' }]))) // legacy candidate
+      .mockReturnValueOnce(fakeChain(ok([{ task_id: 't3' }]))); // verify: t3 DOES have rows (for someone else) -> excluded
+    const { fetchAllTasksForAssignee } = await import('./taskOperations');
+    const result = await fetchAllTasksForAssignee('u1');
+    expect(result).toEqual([]);
+  });
+
+  it('merges real-membership and genuinely-legacy-only tasks together', async () => {
+    fromMock
+      .mockReturnValueOnce(fakeChain(ok([{ task_id: 't1' }]))) // membership
+      .mockReturnValueOnce(fakeChain(ok([{ id: 't2', assigned_to: 'u1', title: 'Legacy only' }]))) // legacy candidates
+      .mockReturnValueOnce(fakeChain(ok([]))) // verify: t2 truly legacy-only
+      .mockReturnValueOnce(fakeChain(ok([{ id: 't1', title: 'Via task_assignees' }]))); // fetchTasksByIds(['t1'])
+    const { fetchAllTasksForAssignee } = await import('./taskOperations');
+    const result = await fetchAllTasksForAssignee('u1');
+    expect(result).toEqual([
+      { id: 't1', title: 'Via task_assignees' },
+      { id: 't2', assigned_to: 'u1', title: 'Legacy only' },
+    ]);
+  });
+});
+
 describe('setTaskAssignees', () => {
   it('calls the set_task_assignees RPC with a de-duplicated, truthy-only user id list', async () => {
     rpcMock.mockResolvedValue(ok(null));

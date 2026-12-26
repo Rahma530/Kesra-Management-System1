@@ -223,6 +223,64 @@ export const fetchTasksByIds = async (taskIds: string[]): Promise<TaskRecord[]> 
   return results.flat();
 };
 
+// 2026-12-26 (first scoped-query conversion for the 6-screens CPU-audit project — see
+// EmployeePerformancePage.tsx's own comment on pointsTasksInPeriod for where this is used). The
+// global windowed `tasks` state (fetchTasksWindowed in supabase.ts) already reliably carries every
+// OPEN-status task_assignees-linked to the CURRENTLY LOGGED-IN user regardless of age (via the
+// assignedTaskIds safety net in App.tsx's loadData/resolveAssignedTaskIdsForOpenWindow), so
+// EmployeePerformancePage's "Current Snapshot" section (always a self-view — see that file's own
+// header comment) is correct as-is for anything recent. The one real gap: a task reachable only
+// through the LEGACY tasks.assigned_to column (no task_assignees row at all — pre-dates that
+// table, or lost its row some other way) that also falls outside the 14-day open-task window would
+// be silently missing from an employee's own "All Time"/"This Quarter" delivered-points total. This
+// function closes that gap by resolving the SAME task_assignees-first/legacy-fallback precedence
+// resolveTaskAssigneeIds itself implements (never approximated), just scoped to one person instead
+// of the whole table:
+//   1. Every task_id this user has a real task_assignees row for (always wins, exactly like
+//      resolveTaskAssigneeIds).
+//   2. Every task whose LEGACY assigned_to points at this user AND that genuinely has zero
+//      task_assignees rows of its own (so the legacy column is still the real, un-superseded
+//      assignment — matching resolveTaskAssigneeIds' fallback-only-when-no-rows-exist precedence
+//      exactly, not an approximation of it).
+// Scoped to one employee's own lifetime task history — bounded and cheap regardless of
+// company-wide task volume, unlike a company-wide query would be.
+export const fetchAllTasksForAssignee = async (userId: string): Promise<TaskRecord[]> => {
+  if (!userId) return [];
+
+  const [membershipRes, legacyCandidatesRes] = await Promise.all([
+    supabaseRaw.from('task_assignees').select('task_id').eq('user_id', userId),
+    supabaseRaw.from('tasks').select('*').eq('assigned_to', userId),
+  ]);
+  throwIfError(membershipRes.error, 'Unable to load this employee\'s task assignments.');
+  throwIfError(legacyCandidatesRes.error, 'Unable to load this employee\'s tasks.');
+
+  const membershipTaskIds = ((membershipRes.data as { task_id: string }[] | null) || []).map((r) => r.task_id);
+  const legacyCandidates = (legacyCandidatesRes.data as TaskRecord[] | null) || [];
+  const membershipTaskIdSet = new Set(membershipTaskIds);
+
+  // Of the legacy candidates NOT already covered by a real task_assignees row, keep only the ones
+  // that genuinely have zero task_assignees rows at all -- a legacy candidate that DOES have rows
+  // (for some other, now-current assignee) is a stale pointer and must be excluded, exactly as
+  // resolveTaskAssigneeIds would exclude it.
+  const uncoveredLegacyIds = legacyCandidates.filter((t) => !membershipTaskIdSet.has(t.id)).map((t) => t.id);
+  let trulyLegacyOnlyIds = new Set<string>(uncoveredLegacyIds);
+  if (uncoveredLegacyIds.length > 0) {
+    const results = await Promise.all(
+      chunk(uncoveredLegacyIds, TASK_ID_FETCH_CHUNK_SIZE).map(async (idsChunk) => {
+        const { data, error } = await supabaseRaw.from('task_assignees').select('task_id').in('task_id', idsChunk);
+        throwIfError(error, 'Unable to verify legacy task assignments.');
+        return (data as { task_id: string }[] | null) || [];
+      })
+    );
+    const taskIdsWithAnyAssigneeRow = new Set(results.flat().map((r) => r.task_id));
+    trulyLegacyOnlyIds = new Set(uncoveredLegacyIds.filter((id) => !taskIdsWithAnyAssigneeRow.has(id)));
+  }
+
+  const legacyOnlyTasks = legacyCandidates.filter((t) => trulyLegacyOnlyIds.has(t.id));
+  const membershipTasks = await fetchTasksByIds(membershipTaskIds);
+  return [...membershipTasks, ...legacyOnlyTasks];
+};
+
 export const setTaskAssignees = async (taskId: string, userIds: string[]): Promise<void> => {
   const { error } = await supabaseRaw.rpc('set_task_assignees', {
     p_task_id: taskId,

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { X, Gauge, TrendingUp, Building2, CheckSquare, Sparkles, Calendar, Star } from 'lucide-react';
 import { UserRecord, ClientRecord, TaskRecord, TaskAssigneeRecord, AssignmentRecord, CapacityLogRecord, TaskTypeRecord } from '../types/database';
 import { getRoleInfo } from '../data/roles';
@@ -7,6 +7,7 @@ import { resolveTaskAssigneeIds } from '../lib/taskLifecycle';
 import { toCairoDateStr } from '../lib/employeeWork';
 import { getTaskTypePoints, buildTaskTypePointsMap } from '../lib/taskTypePoints';
 import { resolveComparisonPeriods, ComparisonGranularity } from '../lib/reportingEngine';
+import { fetchAllTasksForAssignee } from '../lib/taskOperations';
 
 interface EmployeePerformancePageProps {
   employee: UserRecord;
@@ -197,9 +198,52 @@ export const EmployeePerformancePage: React.FC<EmployeePerformancePageProps> = (
     const granularity: ComparisonGranularity = performancePeriod === 'month' ? 'monthly' : 'quarterly';
     return resolveComparisonPeriods(granularity).current.range;
   }, [performancePeriod]);
+
+  // 2026-12-26 (first scoped-query conversion of the 6-screens CPU-audit project — see
+  // fetchAllTasksForAssignee's own comment in lib/taskOperations.ts for the full reasoning).
+  // employeeTasks above is filtered from the shared, company-wide windowed `tasks` state, which
+  // already reliably covers "This Month" for any role (the default view) via the assignedTaskIds
+  // safety net every OPEN-status task_assignees-linked task gets for the currently logged-in user
+  // (this page is always a self-view — see that comment). The one real gap is "This Quarter"/"All
+  // Time": a task reachable ONLY via the legacy tasks.assigned_to column (no task_assignees row at
+  // all) that also falls outside the 14-day open-task window would be silently missing from a
+  // creative employee's own lifetime delivered-points total. Fetched lazily — only once this
+  // employee actually picks a period wider than "This Month" — and cached for the rest of this
+  // modal's lifetime (switching back and forth between Quarter/All Time never refetches).
+  const [allTimeTasks, setAllTimeTasks] = useState<TaskRecord[] | null>(null);
+  const [isLoadingAllTimeTasks, setIsLoadingAllTimeTasks] = useState(false);
+  useEffect(() => {
+    // isLoadingAllTimeTasks is in the guard (not just the deps) so that quickly switching
+    // Quarter -> All Time -> Quarter -> All Time while the first fetch is still in flight can't
+    // fire a second, overlapping fetchAllTasksForAssignee call — whichever one resolved last would
+    // otherwise silently overwrite the cached allTimeTasks with its own result.
+    if (!isCreative || performancePeriod === 'month' || allTimeTasks !== null || isLoadingAllTimeTasks) return;
+    let cancelled = false;
+    setIsLoadingAllTimeTasks(true);
+    fetchAllTasksForAssignee(employee.id)
+      .then((rows) => {
+        if (!cancelled) setAllTimeTasks(rows);
+      })
+      .catch((err) => {
+        console.error("Failed to load this employee's full task history:", err);
+      })
+      .finally(() => {
+        if (!cancelled) setIsLoadingAllTimeTasks(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isCreative, performancePeriod, allTimeTasks, employee.id]);
+
+  // Source for the points calculation below: the complete, scoped fetch once it has loaded for a
+  // wider-than-month period, falling back to the already-available windowed employeeTasks while
+  // that load is in flight (or for "This Month", which never needs it) — never empty/blank purely
+  // because of timing.
+  const pointsSourceTasks = performancePeriod !== 'month' && allTimeTasks !== null ? allTimeTasks : employeeTasks;
+
   const pointsTasksInPeriod = useMemo(() => {
     if (!isCreative) return [];
-    return employeeTasks
+    return pointsSourceTasks
       .filter((t) => {
         if (!t.delivered_at) return false;
         if (!performanceRange) return true;
@@ -208,7 +252,7 @@ export const EmployeePerformancePage: React.FC<EmployeePerformancePageProps> = (
       })
       .map((t) => ({ task: t, points: getTaskTypePoints(t.task_type, taskTypePointsMap) }))
       .sort((a, b) => (b.task.delivered_at || '').localeCompare(a.task.delivered_at || ''));
-  }, [isCreative, employeeTasks, performanceRange, taskTypePointsMap]);
+  }, [isCreative, pointsSourceTasks, performanceRange, taskTypePointsMap]);
   const totalPointsInPeriod = useMemo(
     () => pointsTasksInPeriod.reduce((sum, row) => sum + row.points, 0),
     [pointsTasksInPeriod]
@@ -345,10 +389,16 @@ export const EmployeePerformancePage: React.FC<EmployeePerformancePageProps> = (
             <div className="p-3 rounded-xl bg-stone-900/60 border border-stone-800 mb-3 text-center">
               <p className="text-[10px] text-stone-400 font-semibold">Total Points Delivered</p>
               <p className="text-2xl font-bold text-white mt-0.5">{totalPointsInPeriod}</p>
-              <p className="text-[9px] text-stone-500 mt-0.5">{pointsTasksInPeriod.length} task(s) delivered in this period</p>
+              <p className="text-[9px] text-stone-500 mt-0.5">
+                {isLoadingAllTimeTasks
+                  ? 'Loading full task history…'
+                  : `${pointsTasksInPeriod.length} task(s) delivered in this period`}
+              </p>
             </div>
 
-            {pointsTasksInPeriod.length > 0 ? (
+            {isLoadingAllTimeTasks ? (
+              <p className="text-xs text-stone-500 italic">Loading full task history…</p>
+            ) : pointsTasksInPeriod.length > 0 ? (
               <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
                 {pointsTasksInPeriod.map(({ task, points }) => (
                   <div

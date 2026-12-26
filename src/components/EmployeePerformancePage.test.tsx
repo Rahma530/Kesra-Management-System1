@@ -13,6 +13,18 @@ import type {
   TaskTypeRecord,
 } from '../types/database';
 
+// 2026-12-26: this page now lazily calls fetchAllTasksForAssignee (lib/taskOperations.ts) once a
+// creative employee picks a period wider than "This Month" — see that function's own comment and
+// this file's own header comment above pointsSourceTasks for the full reasoning (closing the
+// legacy-assigned_to-only/stale-window gap in All Time/This Quarter points). Mocked here so these
+// component tests stay deterministic and never attempt a real network call; its own correctness
+// (the task_assignees-first/legacy-fallback precedence) has its own dedicated coverage in
+// taskOperations.network.test.ts.
+const fetchAllTasksForAssigneeMock = vi.fn();
+vi.mock('../lib/taskOperations', () => ({
+  fetchAllTasksForAssignee: (...args: unknown[]) => fetchAllTasksForAssigneeMock(...args),
+}));
+
 // New test file: EmployeePerformancePage.tsx (396 lines) was only ever mocked from MyWorkHub's
 // own tests (My Performance button, prior batch) — it had no test of its own. This is the "My
 // Performance" self-view modal, built around three pieces of real business logic reused from
@@ -30,6 +42,8 @@ const NOW = new Date('2026-12-16T12:00:00Z');
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(NOW);
+  fetchAllTasksForAssigneeMock.mockReset();
+  fetchAllTasksForAssigneeMock.mockResolvedValue([]);
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -244,8 +258,12 @@ describe('EmployeePerformancePage — Points Summary (Creative roles only)', () 
     expect(screen.queryByText('Old post')).not.toBeInTheDocument();
   });
 
-  it('uses singular "pt" for exactly 1 point, and switches to All Time to include an older delivery', () => {
+  it('uses singular "pt" for exactly 1 point, and switches to All Time to include an older delivery', async () => {
     const tasks = [task({ id: 't1', title: 'Old post', task_type: 'tt1', status: 'completed', delivered_at: '2026-11-20T09:00:00Z' })];
+    // 2026-12-26: "All Time" now sources from the dedicated fetchAllTasksForAssignee fetch (see
+    // this file's header comment), not the windowed `tasks` prop — mock it to return the same
+    // task this test is exercising.
+    fetchAllTasksForAssigneeMock.mockResolvedValueOnce(tasks);
     renderPage({
       employee: user({ id: 'gd1', role: 'graphic_designer', team: 'Creative & Design' }),
       tasks,
@@ -257,8 +275,52 @@ describe('EmployeePerformancePage — Points Summary (Creative roles only)', () 
     expect(screen.getByText('No delivered tasks in this period yet.')).toBeInTheDocument();
 
     fireEvent.click(screen.getByText('All Time'));
-    expect(screen.getByText('Old post')).toBeInTheDocument();
+    await vi.waitFor(() => expect(screen.getByText('Old post')).toBeInTheDocument());
     expect(screen.getByText('1 pt')).toBeInTheDocument();
+    expect(fetchAllTasksForAssigneeMock).toHaveBeenCalledWith('gd1');
+  });
+
+  it('never calls fetchAllTasksForAssignee for the default "This Month" view', () => {
+    renderPage({ employee: user({ id: 'gd1', role: 'graphic_designer', team: 'Creative & Design' }) });
+    expect(fetchAllTasksForAssigneeMock).not.toHaveBeenCalled();
+  });
+
+  it('shows a loading note instead of a premature "0 tasks" message while the all-time fetch is in flight', async () => {
+    let resolveFetch: (tasks: TaskRecord[]) => void = () => {};
+    fetchAllTasksForAssigneeMock.mockReturnValueOnce(
+      new Promise<TaskRecord[]>((resolve) => {
+        resolveFetch = resolve;
+      })
+    );
+    renderPage({ employee: user({ id: 'gd1', role: 'graphic_designer', team: 'Creative & Design' }) });
+
+    fireEvent.click(screen.getByText('All Time'));
+    // Both the points-list area and the small count line show the loading note while in flight.
+    expect(screen.getAllByText('Loading full task history…').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText('No delivered tasks in this period yet.')).not.toBeInTheDocument();
+
+    resolveFetch([]);
+    await vi.waitFor(() => expect(screen.getByText('No delivered tasks in this period yet.')).toBeInTheDocument());
+  });
+
+  it('fetches once and reuses the cached result when switching back and forth between Quarter and All Time', async () => {
+    const tasks = [task({ id: 't1', title: 'Old post', task_type: 'tt1', status: 'completed', delivered_at: '2026-09-20T09:00:00Z' })];
+    fetchAllTasksForAssigneeMock.mockResolvedValueOnce(tasks);
+    renderPage({
+      employee: user({ id: 'gd1', role: 'graphic_designer', team: 'Creative & Design' }),
+      taskAssignees: [assignee('t1', 'gd1')],
+      taskTypes: [taskType({ id: 'tt1', points: 1 })],
+    });
+
+    fireEvent.click(screen.getByText('All Time'));
+    await vi.waitFor(() => expect(screen.getByText('Old post')).toBeInTheDocument());
+    expect(fetchAllTasksForAssigneeMock).toHaveBeenCalledTimes(1);
+
+    fireEvent.click(screen.getByText('This Quarter'));
+    fireEvent.click(screen.getByText('All Time'));
+    expect(screen.getByText('Old post')).toBeInTheDocument();
+    // Still exactly one call — the result from the first fetch is cached and reused.
+    expect(fetchAllTasksForAssigneeMock).toHaveBeenCalledTimes(1);
   });
 });
 
