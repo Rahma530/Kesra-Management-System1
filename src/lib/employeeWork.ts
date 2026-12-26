@@ -101,7 +101,14 @@ export const countDeliveredTodayByActor = (
   userId: string,
   events: DeliveryEventRow[],
   taskAssignees: Pick<TaskAssigneeRecord, 'task_id' | 'user_id'>[],
-  todayStr: string
+  todayStr: string,
+  // 2026-12-26 CPU-load fix (same reasoning as countDeliveredToday's own assigneeIndex param
+  // above): the actor_id-missing fallback below does a full taskAssignees.some() linear scan per
+  // event. Harmless for a single caller, but DailyOperationsModule.tsx's teamWorkloadSummary calls
+  // this once per team member while building its whole-team summary — pass a precomputed
+  // buildTaskAssigneeIndex(taskAssignees) (taskLifecycle.ts) there to make that O(1) per event
+  // instead. Falls back to the exact old per-call scan when omitted.
+  assigneeIndex?: Map<string, string[]>
 ): number => {
   const counted = new Set<string>();
   for (const event of events) {
@@ -112,7 +119,9 @@ export const countDeliveredTodayByActor = (
     if (toCairoDateStr(event.created_at) !== todayStr) continue;
     const doneByUser = event.actor_id
       ? event.actor_id === userId
-      : taskAssignees.some((a) => a.task_id === event.task_id && a.user_id === userId);
+      : assigneeIndex
+        ? (assigneeIndex.get(event.task_id) || []).includes(userId)
+        : taskAssignees.some((a) => a.task_id === event.task_id && a.user_id === userId);
     if (doneByUser) counted.add(event.task_id);
   }
   return counted.size;
@@ -130,7 +139,9 @@ export const sumDeliveredTodayPointsByActor = (
   taskAssignees: Pick<TaskAssigneeRecord, 'task_id' | 'user_id'>[],
   tasks: Pick<TaskRecord, 'id' | 'task_type'>[],
   todayStr: string,
-  taskTypes: Pick<TaskTypeRecord, 'id' | 'points'>[] | Map<string, number>
+  taskTypes: Pick<TaskTypeRecord, 'id' | 'points'>[] | Map<string, number>,
+  // Same optional precomputed-index fast path as countDeliveredTodayByActor above — see its comment.
+  assigneeIndex?: Map<string, string[]>
 ): number => {
   const counted = new Set<string>();
   for (const event of events) {
@@ -139,7 +150,9 @@ export const sumDeliveredTodayPointsByActor = (
     if (toCairoDateStr(event.created_at) !== todayStr) continue;
     const doneByUser = event.actor_id
       ? event.actor_id === userId
-      : taskAssignees.some((a) => a.task_id === event.task_id && a.user_id === userId);
+      : assigneeIndex
+        ? (assigneeIndex.get(event.task_id) || []).includes(userId)
+        : taskAssignees.some((a) => a.task_id === event.task_id && a.user_id === userId);
     if (doneByUser) counted.add(event.task_id);
   }
   const tasksById = new Map(tasks.map((t) => [t.id, t]));

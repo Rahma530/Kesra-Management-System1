@@ -9,6 +9,7 @@ import {
   computeComparisonDelta,
   customPeriod,
   detectClientAnomalies,
+  detectClientAnomaliesFromRows,
   generateClientComparison,
   generateComparisonNarrative,
   generatePeriodSummary,
@@ -412,6 +413,28 @@ describe('detectClientAnomalies', () => {
       comparisonRow({ id: 'latest', period_current: '2026-10' }),
     ];
     expect(detectClientAnomalies('client', rows)).toBeNull();
+  });
+
+  // 2026-12-26 CPU-load fix (ReportsHub.tsx's anomaliesByClientId): detectClientAnomaliesFromRows
+  // is the extracted core that a caller building anomalies for many clients at once can call with
+  // an already-grouped-by-client_id row list, instead of re-filtering the whole comparisons array
+  // per client via detectClientAnomalies. Must produce byte-identical results to the original
+  // function when given that same client's own rows pre-filtered (any order — it sorts itself).
+  it('detectClientAnomaliesFromRows produces identical results to detectClientAnomalies given the same client\'s pre-filtered rows', () => {
+    const rows = [
+      comparisonRow({ id: 'r1', period_current: '2026-07', metrics_current: { media_buying: { spend: 0, roas: 4, conversions: 0, cpa: null } } }),
+      comparisonRow({ id: 'r2', period_current: '2026-08', metrics_current: { media_buying: { spend: 0, roas: 4, conversions: 0, cpa: null } } }),
+      comparisonRow({ id: 'latest', period_current: '2026-10', metrics_current: { media_buying: { spend: 0, roas: 1, conversions: 0, cpa: null } } }),
+    ];
+    const viaWrapper = detectClientAnomalies('client', rows);
+    const viaRows = detectClientAnomaliesFromRows(rows);
+    expect(viaRows).toEqual(viaWrapper);
+    expect(viaRows?.flags.find((f) => f.metricLabel === 'ROAS')).toBeDefined();
+  });
+
+  it('detectClientAnomaliesFromRows returns null when given fewer than 2 rows', () => {
+    expect(detectClientAnomaliesFromRows([])).toBeNull();
+    expect(detectClientAnomaliesFromRows([comparisonRow({ period_current: '2026-10' })])).toBeNull();
   });
 });
 

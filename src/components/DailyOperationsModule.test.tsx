@@ -339,6 +339,39 @@ describe('DailyOperationsModule — Manager View workload summary', () => {
     expect(screen.getByText('100% load')).toBeInTheDocument();
   });
 
+  // 2026-12-26 CPU-load fix: teamWorkloadSummary now resolves each member's tasks via a
+  // precomputed assigneeIndex (buildTaskAssigneeIndex/resolveTaskAssigneeIdsFast) instead of
+  // scanning taskAssignees per (member × task) — this guards that the task_assignees-first /
+  // legacy-assigned_to-fallback precedence still holds correctly per member after that refactor,
+  // with both kinds of task present in the same team at once.
+  it('resolves each member\'s tasks correctly via real task_assignees rows and the legacy assigned_to fallback together', () => {
+    const tasks = [
+      // Resolved via a real task_assignees row for agent1 — its own (stale) assigned_to points
+      // at someone else entirely, so this only passes if membership rows are consulted first.
+      task({ id: 't1', assigned_to: 'someone-else', status: 'todo' }),
+      // Resolved via the legacy assigned_to column for agent2 — no task_assignees row at all.
+      task({ id: 't2', assigned_to: 'agent2', status: 'todo' }),
+    ];
+    const taskAssignees = [{ id: 'ta1', task_id: 't1', user_id: 'agent1' } as any];
+    const users = [
+      user({ id: 'lead1', role: 'seo_team_lead', team: 'SEO' }),
+      user({ id: 'agent1', name: 'Mona Khaled', role: 'seo_agent', team: 'SEO' }),
+      user({ id: 'agent2', name: 'Omar Said', role: 'seo_agent', team: 'SEO' }),
+    ];
+    renderModule({
+      tasks,
+      taskAssignees,
+      users,
+      taskDirectoryUsers: users,
+      currentUser: user({ id: 'lead1', role: 'seo_team_lead', team: 'SEO' }),
+    });
+    fireEvent.click(screen.getByText('Manager View'));
+    expect(screen.getByText('Mona Khaled')).toBeInTheDocument();
+    expect(screen.getByText('Omar Said')).toBeInTheDocument();
+    const activeTaskCounts = screen.getAllByText('Active tasks: 1 / 12');
+    expect(activeTaskCounts).toHaveLength(2);
+  });
+
   it('shows "N/A" (untracked) for a team lead with no tracked capacity buffer instead of a 0%-looking rate', () => {
     const users = [
       user({ id: 'lead1', name: 'Team Lead', role: 'seo_team_lead', team: 'SEO', capacity_limit: 0 }),
