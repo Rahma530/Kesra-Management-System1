@@ -73,6 +73,45 @@ describe('fetchTaskAssigneesForTasks (scoped, bounded by .in())', () => {
   });
 });
 
+// 2026-12-26 report-accuracy fix: ReportsHub resolves a daily log's linked_task_ids against
+// whatever `tasks` the app happens to have loaded, and silently drops a reference it can't find
+// (see fetchTasksByIds' own comment in taskOperations.ts, and ReportsHub.tsx's new
+// onEnsureTasksByIds effect). This is the one function that closes that gap — tested in isolation
+// the same way fetchTaskAssigneesForTasks is above.
+describe('fetchTasksByIds (exact-id resolution for report-linked tasks)', () => {
+  it('returns [] immediately for an empty task id list, without querying', async () => {
+    const { fetchTasksByIds } = await import('./taskOperations');
+    expect(await fetchTasksByIds([])).toEqual([]);
+    expect(fromMock).not.toHaveBeenCalled();
+  });
+
+  it('queries tasks filtered by the given ids, from the "tasks" table', async () => {
+    fromMock.mockReturnValueOnce(fakeChain(ok([{ id: 't1', title: 'Old task' }])));
+    const { fetchTasksByIds } = await import('./taskOperations');
+    const result = await fetchTasksByIds(['t1']);
+    expect(result).toEqual([{ id: 't1', title: 'Old task' }]);
+    expect(fromMock).toHaveBeenCalledWith('tasks');
+  });
+
+  it('throws a clear error when the query reports an error', async () => {
+    fromMock.mockReturnValueOnce(fakeChain(err('permission denied')));
+    const { fetchTasksByIds } = await import('./taskOperations');
+    await expect(fetchTasksByIds(['t1'])).rejects.toThrow('permission denied');
+  });
+
+  it('chunks a large id list across multiple requests and merges the results', async () => {
+    const manyIds = Array.from({ length: 320 }, (_, i) => `t${i}`);
+    fromMock
+      .mockReturnValueOnce(fakeChain(ok(manyIds.slice(0, 150).map((id) => ({ id })))))
+      .mockReturnValueOnce(fakeChain(ok(manyIds.slice(150, 300).map((id) => ({ id })))))
+      .mockReturnValueOnce(fakeChain(ok(manyIds.slice(300).map((id) => ({ id })))));
+    const { fetchTasksByIds } = await import('./taskOperations');
+    const result = await fetchTasksByIds(manyIds);
+    expect(result).toHaveLength(320);
+    expect(fromMock).toHaveBeenCalledTimes(3);
+  });
+});
+
 describe('setTaskAssignees', () => {
   it('calls the set_task_assignees RPC with a de-duplicated, truthy-only user id list', async () => {
     rpcMock.mockResolvedValue(ok(null));

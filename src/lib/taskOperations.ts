@@ -198,6 +198,31 @@ export const fetchTaskAssigneesForTasks = async (taskIds: string[]): Promise<Tas
   return results.flat();
 };
 
+// 2026-12-26 report-accuracy fix: ReportsHub/ReportDraftWorkspace resolve a daily log's
+// linked_task_ids against the global `tasks` state purely in memory (tasksById.get(taskId) in
+// collectEmployeeReportSources) and silently drop any task that isn't found there — no error, no
+// placeholder, the task-derived evidence (Creative Summary design/video counts, "evidenced tasks")
+// just quietly goes missing from the report. That global `tasks` state is only ever windowed by
+// recency (fetchTasksWindowed's CLOSED/OPEN_TASKS_DEFAULT_WINDOW_DAYS) or widened by date range
+// (ensureTasksInDateRange, keyed off completed_at/created_at) — neither covers "a task referenced
+// by a daily log that itself got backfilled for an older report period" (ReportsHub already
+// backfills dailyLogs/extraNotes/reports/client_comparisons for an out-of-window periodStart via
+// onEnsureDailyLogsSince & co., but had no equivalent for the tasks those older logs point at).
+// Fetches by exact id rather than by a date-range guess, since a task's own completed_at/due_date
+// has no reliable relationship to which report period a log mentioning it falls in. Chunked for
+// the same URL-length reason as fetchTaskAssigneesForTasks above.
+export const fetchTasksByIds = async (taskIds: string[]): Promise<TaskRecord[]> => {
+  if (taskIds.length === 0) return [];
+  const results = await Promise.all(
+    chunk(taskIds, TASK_ID_FETCH_CHUNK_SIZE).map(async (idsChunk) => {
+      const { data, error } = await supabaseRaw.from('tasks').select('*').in('id', idsChunk);
+      throwIfError(error, 'Unable to load referenced tasks.');
+      return (data as TaskRecord[] | null) || [];
+    })
+  );
+  return results.flat();
+};
+
 export const setTaskAssignees = async (taskId: string, userIds: string[]): Promise<void> => {
   const { error } = await supabaseRaw.rpc('set_task_assignees', {
     p_task_id: taskId,

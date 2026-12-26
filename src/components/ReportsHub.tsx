@@ -91,6 +91,13 @@ interface ReportsHubProps {
   // ensureClientComparisonsSince (2026-12-12, replacing their earlier flat row cap).
   onEnsureReportsSince?: (sinceIso: string) => void;
   onEnsureClientComparisonsSince?: (sinceIso: string) => void;
+  // 2026-12-26 report-accuracy fix: dailyLogs gets backfilled for an out-of-window period above
+  // (onEnsureDailyLogsSince), but `tasks` never did — so a backfilled older log's linked_task_ids
+  // could point at a task that simply isn't in the windowed `tasks` state, and
+  // collectEmployeeReportSources (reportDraftSources.ts) silently drops that task's evidence from
+  // the report (tasksById.get(taskId) returns undefined -> filtered out, no error shown). See the
+  // useEffect below and fetchTasksByIds' own comment in lib/taskOperations.ts.
+  onEnsureTasksByIds?: (taskIds: string[]) => void;
   onGenerateComparison: (
     scope: ReportScope,
     mode: ReportMode,
@@ -155,6 +162,7 @@ export const ReportsHub: React.FC<ReportsHubProps> = ({
   onEnsureExtraNotesSince,
   onEnsureReportsSince,
   onEnsureClientComparisonsSince,
+  onEnsureTasksByIds,
   onGenerateComparison,
   onGenerateReport,
   onGenerateAiSummary,
@@ -519,6 +527,30 @@ export const ReportsHub: React.FC<ReportsHubProps> = ({
       onEnsureAllDailyLogsLoaded?.();
     }
   }, [dailyLogAllDates, onEnsureAllDailyLogsLoaded]);
+
+  // 2026-12-26 report-accuracy fix (see this prop's own comment above, and fetchTasksByIds' in
+  // lib/taskOperations.ts, for the full root cause). Every time dailyLogs grows (e.g. the
+  // onEnsureDailyLogsSince backfill above just pulled in an older period), check whether any
+  // linked_task_ids it references aren't in the currently-loaded `tasks` yet, and resolve exactly
+  // those by id — never a date-range guess. requestedTaskIdsRef remembers every id already asked
+  // for in this session so a task genuinely missing/deleted server-side (fetchTasksByIds silently
+  // returns nothing for it) is never retried on every subsequent render.
+  const requestedTaskIdsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!onEnsureTasksByIds) return;
+    const loadedTaskIds = new Set(tasks.map((t) => t.id));
+    const missingIds = new Set<string>();
+    dailyLogs.forEach((log) => {
+      (log.linked_task_ids || []).forEach((taskId) => {
+        if (!loadedTaskIds.has(taskId) && !requestedTaskIdsRef.current.has(taskId)) {
+          missingIds.add(taskId);
+        }
+      });
+    });
+    if (missingIds.size === 0) return;
+    missingIds.forEach((id) => requestedTaskIdsRef.current.add(id));
+    onEnsureTasksByIds([...missingIds]);
+  }, [dailyLogs, tasks, onEnsureTasksByIds]);
 
   // Weekly/Monthly/Quarterly/Yearly shortcut (point 4): fills top-bar period A from
   // resolveComparisonPeriods (same reportingEngine.ts logic PeriodSelector.tsx already uses), and

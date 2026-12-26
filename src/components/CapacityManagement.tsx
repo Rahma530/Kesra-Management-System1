@@ -43,7 +43,7 @@ import { getActiveCustomRole } from '../data/customRoles';
 import { isActiveEmployee, canManageClientsFromCapacity, canManageEmployeesFromCapacity, canManageEmployee, canSetDailyTaskTarget } from '../lib/permissions';
 import { resolveDailyTaskTarget } from '../lib/designerScheduling';
 import { isTeamLeadRole, isCreativeCapacityRole, resolveCapacityLimit, getUserCapacityData as getSharedUserCapacityData } from '../lib/capacity';
-import { isTaskDone, resolveTaskAssigneeIds } from '../lib/taskLifecycle';
+import { isTaskDone, resolveTaskAssigneeIds, buildTaskAssigneeIndex } from '../lib/taskLifecycle';
 import { getEmployeesByDepartment } from '../lib/departmentStaffing';
 import { getTodayStr, sumDeliveredTodayPoints, toCairoDateStr } from '../lib/employeeWork';
 import { getTaskTypePoints, buildTaskTypePointsMap } from '../lib/taskTypePoints';
@@ -341,12 +341,24 @@ export const CapacityManagement: React.FC<CapacityManagementProps> = ({
     ];
   }, [operationalUsers, availableRoles]);
 
+  // 2026-12-26 CPU-load fix: getUserCapacityData below used to be called TWICE per operational
+  // user (once for filteredUserData, once again for allUserData), and each call re-scanned the
+  // ENTIRE taskAssignees array from scratch for every task it looked at (resolveTaskAssigneeIds'
+  // own per-call filter) — confirmed via audit as O(users * tasks * taskAssignees) overall, the
+  // dominant cost on this screen and the one that scales worst as headcount/task volume grow.
+  // buildTaskAssigneeIndex (taskLifecycle.ts) turns the taskAssignees side of that into a single
+  // O(taskAssignees) pass, reused via O(1) lookups by every user instead of re-scanned per user —
+  // see getSharedUserCapacityData's/resolveActiveClientIds' own comments in lib/capacity.ts for how
+  // it's threaded through. This never changes what's visible to anyone — same formula, same
+  // inputs, just computed once instead of redundantly.
+  const assigneeIndex = useMemo(() => buildTaskAssigneeIndex(taskAssignees), [taskAssignees]);
+
   // Helper to calculate workload and status for each user — delegates to the
   // shared definition (src/lib/capacity.ts) that CrossTeamTaskBoard, AMQueue
   // and ServiceBriefsRoutingView also use, adding this screen's own
   // date-scoped capacity log lookup on top.
   const getUserCapacityData = (user: UserRecord) => {
-    const base = getSharedUserCapacityData(user, clients, tasks, taskAssignees, assignments);
+    const base = getSharedUserCapacityData(user, clients, tasks, taskAssignees, assignments, assigneeIndex);
 
     // Historical capacity log for this user if date selected
     const userLogs = capacityLogs.filter((log) => log.agent_id === user.id);
@@ -361,39 +373,43 @@ export const CapacityManagement: React.FC<CapacityManagementProps> = ({
     };
   };
 
-  // Filtered list of users
+  // Overall Statistics for KPIs — computed once per operational user (not duplicated — see the
+  // 2026-12-26 comment above); filteredUserData below now filters THIS array instead of
+  // recomputing it from scratch.
+  const allUserData = useMemo(
+    () => operationalUsers.map(getUserCapacityData),
+    [operationalUsers, clients, tasks, taskAssignees, assignments, capacityLogs, assigneeIndex]
+  );
+
+  // Filtered list of users — filters the already-computed allUserData instead of re-running
+  // getUserCapacityData over every operational user a second time (2026-12-26 fix; see above).
   const filteredUserData = useMemo(() => {
-    return operationalUsers
-      .map(getUserCapacityData)
-      .filter((item) => {
-        // Department filter
-        const matchDept =
-          selectedDepartment === 'all' ||
-          (selectedDepartment === 'Creative & Design'
-            ? item.user.team === 'Creative & Design' || item.user.team === 'Video Production'
-            : item.user.team === selectedDepartment);
+    return allUserData.filter((item) => {
+      // Department filter
+      const matchDept =
+        selectedDepartment === 'all' ||
+        (selectedDepartment === 'Creative & Design'
+          ? item.user.team === 'Creative & Design' || item.user.team === 'Video Production'
+          : item.user.team === selectedDepartment);
 
-        // Role filter
-        const matchRole = selectedRole === 'all' || item.user.role === selectedRole;
+      // Role filter
+      const matchRole = selectedRole === 'all' || item.user.role === selectedRole;
 
-        // Status filter
-        const matchStatus = selectedStatus === 'all' || item.status === selectedStatus;
+      // Status filter
+      const matchStatus = selectedStatus === 'all' || item.status === selectedStatus;
 
-        // Search query filter (employee name or team)
-        const matchSearch =
-          !searchQuery.trim() ||
-          item.user.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-          (item.user.team && item.user.team.toLowerCase().includes(searchQuery.toLowerCase()));
+      // Search query filter (employee name or team)
+      const matchSearch =
+        !searchQuery.trim() ||
+        item.user.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+        (item.user.team && item.user.team.toLowerCase().includes(searchQuery.toLowerCase()));
 
-        // Date filter check: if a date is selected, check if user has logs on that date or is active
-        const matchDate = !selectedDate || item.userLogs.some((l) => l.date === selectedDate);
+      // Date filter check: if a date is selected, check if user has logs on that date or is active
+      const matchDate = !selectedDate || item.userLogs.some((l) => l.date === selectedDate);
 
-        return matchDept && matchRole && matchStatus && matchSearch && matchDate;
-      });
-  }, [operationalUsers, selectedDepartment, selectedRole, selectedStatus, searchQuery, selectedDate, clients, tasks, taskAssignees, assignments, capacityLogs]);
-
-  // Overall Statistics for KPIs
-  const allUserData = useMemo(() => operationalUsers.map(getUserCapacityData), [operationalUsers, clients, tasks, taskAssignees, assignments, capacityLogs]);
+      return matchDept && matchRole && matchStatus && matchSearch && matchDate;
+    });
+  }, [allUserData, selectedDepartment, selectedRole, selectedStatus, searchQuery, selectedDate]);
 
   const totalCapacitySum = allUserData.reduce((acc, curr) => acc + curr.capacityLimit, 0);
   const totalUsedSum = allUserData.reduce((acc, curr) => acc + curr.usedCapacity, 0);
@@ -528,7 +544,7 @@ export const CapacityManagement: React.FC<CapacityManagementProps> = ({
   const drilldownUser = drilldownUserId ? users.find((u) => u.id === drilldownUserId) || null : null;
   const drilldownData = useMemo(() => {
     if (!drilldownUser) return null;
-    const capacity = getSharedUserCapacityData(drilldownUser, clients, tasks, taskAssignees, assignments);
+    const capacity = getSharedUserCapacityData(drilldownUser, clients, tasks, taskAssignees, assignments, assigneeIndex);
     const deliveredTasks = tasks.filter(
       (t) => isTaskDone(t.status) && resolveTaskAssigneeIds(t.id, taskAssignees, t.assigned_to).includes(drilldownUser.id)
     );

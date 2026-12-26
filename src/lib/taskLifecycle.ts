@@ -82,6 +82,42 @@ export const resolveTaskAssigneeIds = (
   return ids.length > 0 ? ids : (legacyAssignedTo ? [legacyAssignedTo] : []);
 };
 
+// 2026-12-26 CPU-load fix: resolveTaskAssigneeIds above does a full linear scan of `taskAssignees`
+// on every single call (`.filter((row) => row.task_id === taskId)`). That's fine for a one-off
+// lookup, but CapacityManagement.tsx calls it once per (task × operational user) while computing
+// capacity for every employee on the page — O(tasks * users * taskAssignees), confirmed via code
+// audit as the dominant cost in that screen and the one that scales worst as headcount/task volume
+// grow (exactly this project's "assume a large number of users" standing requirement). Fixed by
+// precomputing this Map ONCE (O(taskAssignees)) and looking it up (O(1)) per task instead —
+// buildTaskAssigneeIndex/resolveTaskAssigneeIdsFast below. resolveTaskAssigneeIds itself is left
+// completely unchanged (still used as-is by every other existing caller) so this is purely
+// additive — zero behavior change anywhere that doesn't opt in.
+export const buildTaskAssigneeIndex = (
+  taskAssignees: Pick<TaskAssigneeRecord, 'task_id' | 'user_id'>[]
+): Map<string, string[]> => {
+  const index = new Map<string, string[]>();
+  taskAssignees.forEach((row) => {
+    const existing = index.get(row.task_id);
+    if (existing) existing.push(row.user_id);
+    else index.set(row.task_id, [row.user_id]);
+  });
+  return index;
+};
+
+// Same exact precedence/fallback as resolveTaskAssigneeIds (task_assignees rows when any exist,
+// else the legacy single assigned_to column) — just reading from a pre-built index instead of
+// re-scanning taskAssignees every call. Callers choose at the top of their own loop whether to
+// build the index once (this file's buildTaskAssigneeIndex) and use this, or keep calling
+// resolveTaskAssigneeIds directly for a single/occasional lookup.
+export const resolveTaskAssigneeIdsFast = (
+  taskId: string,
+  legacyAssignedTo: string | null | undefined,
+  assigneeIndex: Map<string, string[]>
+): string[] => {
+  const ids = assigneeIndex.get(taskId);
+  return ids && ids.length > 0 ? ids : (legacyAssignedTo ? [legacyAssignedTo] : []);
+};
+
 // Display order for a task's assignees. The newest task_assignees row is the primary assignee;
 // the legacy tasks.assigned_to value is only consulted when the task has no membership rows.
 // Missing created_at values sort behind timestamped rows. task_assignees has no sequence/id column,

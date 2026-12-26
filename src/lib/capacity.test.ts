@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { getUserCapacityData, resolveCapacityLimit, DEFAULT_CAPACITY_LIMIT } from './capacity';
+import { buildTaskAssigneeIndex } from './taskLifecycle';
 import { UserRecord, ClientRecord, TaskRecord, TaskAssigneeRecord, AssignmentRecord } from '../types/database';
 
 // Ported from scripts/checkCapacityModel.ts, as part of the project's testing-strategy plan
@@ -143,5 +144,60 @@ describe('getUserCapacityData', () => {
   it('lets an explicit admin-set capacity_limit win over the 12 default', () => {
     const agentWithLimit = makeUser({ id: 'agent4', role: 'seo_agent', capacity_limit: 20 });
     expect(resolveCapacityLimit(agentWithLimit)).toBe(20);
+  });
+
+  // 2026-12-26 CPU-load fix regression coverage: CapacityManagement.tsx now builds
+  // buildTaskAssigneeIndex(taskAssignees) once and passes it to every getUserCapacityData call
+  // instead of letting each call re-scan taskAssignees per task. This must be byte-identical to
+  // the un-indexed path for every branch getUserCapacityData has (creative, team-lead, default),
+  // including multi-assignee tasks, a legacy assigned_to-only task (no task_assignees row at all),
+  // and a client reachable via two different sources at once — a real behavior drift here would
+  // silently misreport capacity for an entire company-wide view, not just one user.
+  it('passing a precomputed assigneeIndex produces identical results to the default (no-index) path', () => {
+    const designer = makeUser({ id: 'designer', role: 'graphic_designer', team: 'Creative & Design', capacity_limit: null });
+    const todayIso = new Date().toISOString();
+    const creativeTasks = [
+      task('t1', 'c1', 'completed', 'designer', todayIso),
+      // Multi-assignee: designer is a co-assignee via task_assignees only, no legacy assigned_to.
+      task('t2', 'c1', 'completed', null, todayIso),
+    ] as TaskRecord[];
+    const creativeAssignees = [assignee('t1', 'designer'), assignee('t2', 'designer'), assignee('t2', 'other-user')] as TaskAssigneeRecord[];
+    const creativeIndex = buildTaskAssigneeIndex(creativeAssignees);
+    const withoutIndex = getUserCapacityData(designer, [] as ClientRecord[], creativeTasks, creativeAssignees, [] as AssignmentRecord[]);
+    const withIndex = getUserCapacityData(designer, [] as ClientRecord[], creativeTasks, creativeAssignees, [] as AssignmentRecord[], creativeIndex);
+    expect(withIndex.usedCapacity).toBe(withoutIndex.usedCapacity);
+    expect(withIndex.usedCapacity).toBe(2);
+    expect(withIndex.status).toBe(withoutIndex.status);
+    expect(withIndex.activeTasks.map((t) => t.id)).toEqual(withoutIndex.activeTasks.map((t) => t.id));
+
+    const seoAgent = makeUser({ id: 'seo1', role: 'seo_agent', capacity_limit: null });
+    const clients = [
+      client('c2', 'active', null),
+      client('c3', 'active', null),
+    ] as ClientRecord[];
+    const mixedTasks = [
+      // Reached via task_assignees (multi-assignee).
+      task('t3', 'c2', 'in_progress', null, null),
+      // Reached via the legacy assigned_to fallback only (no task_assignees row for this task).
+      task('t4', 'c3', 'todo', 'seo1', null),
+      // Completed/closed — must never count as workload for either path.
+      task('t5', 'c2', 'completed', 'seo1', todayIso),
+    ] as TaskRecord[];
+    const mixedAssignees = [assignee('t3', 'seo1'), assignee('t3', 'other-user')] as TaskAssigneeRecord[];
+    const mixedIndex = buildTaskAssigneeIndex(mixedAssignees);
+    const defaultData = getUserCapacityData(seoAgent, clients, mixedTasks, mixedAssignees, [] as AssignmentRecord[]);
+    const indexedData = getUserCapacityData(seoAgent, clients, mixedTasks, mixedAssignees, [] as AssignmentRecord[], mixedIndex);
+    expect(indexedData.usedCapacity).toBe(defaultData.usedCapacity);
+    expect(indexedData.usedCapacity).toBe(2);
+    expect(indexedData.assignedClients.map((c) => c.id).sort()).toEqual(defaultData.assignedClients.map((c) => c.id).sort());
+    expect(indexedData.activeTasks.map((t) => t.id).sort()).toEqual(defaultData.activeTasks.map((t) => t.id).sort());
+    expect(indexedData.status).toBe(defaultData.status);
+
+    const lead = makeUser({ id: 'lead1', role: 'am_team_lead', capacity_limit: 0 });
+    const leadClients = [client('c6', 'active', 'lead1')] as ClientRecord[];
+    const leadDefault = getUserCapacityData(lead, leadClients, [] as TaskRecord[], [] as TaskAssigneeRecord[], [] as AssignmentRecord[]);
+    const leadIndexed = getUserCapacityData(lead, leadClients, [] as TaskRecord[], [] as TaskAssigneeRecord[], [] as AssignmentRecord[], buildTaskAssigneeIndex([]));
+    expect(leadIndexed.usedCapacity).toBe(leadDefault.usedCapacity);
+    expect(leadIndexed.status).toBe(leadDefault.status);
   });
 });
