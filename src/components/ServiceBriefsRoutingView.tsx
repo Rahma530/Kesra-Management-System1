@@ -64,7 +64,7 @@ import { BriefFieldSchemaEditor } from './BriefFieldSchemaEditor';
 import { ComparisonGranularity, DateRange, ReportMode, ReportScope } from '../lib/reportingEngine';
 import { CampaignSummaryPayload, CampaignSummaryGenerationResult, UnifiedReportGenerationResult } from './reporting/ComparisonDisplay';
 import { canSeeContractValue, canEditBriefFieldSchema, canEditServiceBrief, canViewBriefContent } from '../lib/permissions';
-import { reviewBrief, briefCompletenessScore } from '../lib/briefReview';
+import { reviewBrief, briefCompletenessScore, buildBriefsByClientIndex, getClientBriefsFast } from '../lib/briefReview';
 import { BriefFieldDef, BriefFieldSchemaRow, BriefAttachmentRecord } from '../types/database';
 import { BriefAttachmentsPanel } from './BriefAttachmentsPanel';
 
@@ -299,13 +299,25 @@ const AMServiceBriefsPanel: React.FC<{
 
   const clientServices = (client: ClientRecord): ServiceType[] => getClientServices(client);
 
+  // Performance audit (2026-12-26, AM TL Portal): this used to be `briefs.some(...)` /
+  // `briefs.filter(...)` scanning the ENTIRE briefs array once per client (O(clients x briefs)),
+  // un-memoized, worst for am_team_lead since that role's authorizedClients is every client
+  // company-wide. briefsByClientId groups briefs by client_id once; each client's briefs are then
+  // an O(1) map lookup via getClientBriefsFast. See src/lib/briefReview.ts for the shared index
+  // helper (same pattern as buildTaskAssigneeIndex for task_assignees).
+  const briefsByClientId = useMemo(() => buildBriefsByClientIndex(briefs), [briefs]);
+
   const clientBriefsDocumented = (client: ClientRecord) => {
     const services = clientServices(client);
-    const documented = services.filter((s) => briefs.some((b) => b.client_id === client.id && b.service_type === s && b.version > 0));
+    const clientBriefs = getClientBriefsFast(client.id, briefsByClientId);
+    const documented = services.filter((s) => clientBriefs.some((b) => b.service_type === s && b.version > 0));
     return { documented: documented.length, total: services.length };
   };
 
-  const totalBriefsDocumented = briefs.filter((b) => authorizedClients.some((c) => c.id === b.client_id) && b.version > 0).length;
+  const totalBriefsDocumented = authorizedClients.reduce(
+    (count, c) => count + getClientBriefsFast(c.id, briefsByClientId).filter((b) => b.version > 0).length,
+    0
+  );
   const clientsMissingBriefs = authorizedClients.filter((c) => {
     const { documented, total } = clientBriefsDocumented(c);
     return total > 0 && documented < total;
@@ -658,6 +670,13 @@ export const ServiceBriefsRoutingView: React.FC<ServiceBriefsRoutingViewProps> =
     }
   });
 
+  // Performance audit (2026-12-26, AM TL Portal): getLifecycleStatus and the client-row rendering
+  // below used to call `briefs.find(...)` per client (a scan of the whole briefs array per row).
+  // This groups briefs by client_id once per render (O(briefs)) instead of per-client (O(clients x
+  // briefs)) — see src/lib/briefReview.ts for the shared helper (same pattern already used for
+  // AMServiceBriefsPanel above and for task_assignees via buildTaskAssigneeIndex).
+  const briefsByClientId = buildBriefsByClientIndex(briefs);
+
   const [selectedClientId, setSelectedClientId] = useState<string | null>(
     authorizedClients[0]?.id || null
   );
@@ -704,7 +723,7 @@ export const ServiceBriefsRoutingView: React.FC<ServiceBriefsRoutingViewProps> =
   const assignedAgent = users.find((u) => u.id === currentAssignment?.agent_id);
 
   const getLifecycleStatus = (client: ClientRecord) => {
-    const brf = briefs.find((b) => b.client_id === client.id && b.service_type === serviceType);
+    const brf = getClientBriefsFast(client.id, briefsByClientId).find((b) => b.service_type === serviceType);
     const asg = assignments.find((a) => a.client_id === client.id && a.service_type === serviceType);
 
     if (!brf || !brf.submitted_at) {
@@ -932,7 +951,7 @@ export const ServiceBriefsRoutingView: React.FC<ServiceBriefsRoutingViewProps> =
             {
               authorizedClients.filter((c) => {
                 const asg = assignments.find((a) => a.client_id === c.id && a.service_type === serviceType);
-                const brf = briefs.find((b) => b.client_id === c.id && b.service_type === serviceType);
+                const brf = getClientBriefsFast(c.id, briefsByClientId).find((b) => b.service_type === serviceType);
                 return asg?.agent_id && brf && brf.version > 0;
               }).length
             }
@@ -1006,7 +1025,7 @@ export const ServiceBriefsRoutingView: React.FC<ServiceBriefsRoutingViewProps> =
                 const status = getLifecycleStatus(client);
                 const asg = assignments.find((a) => a.client_id === client.id && a.service_type === serviceType);
                 const assignedPerson = users.find((u) => u.id === asg?.agent_id);
-                const clientBrief = briefs.find((b) => b.client_id === client.id && b.service_type === serviceType);
+                const clientBrief = getClientBriefsFast(client.id, briefsByClientId).find((b) => b.service_type === serviceType);
                 // "New"/completeness badges require submitted_at — an unsubmitted draft is
                 // invisible to this Team Lead (renderBriefContent shows a placeholder for it), so
                 // neither its existence-as-"New" nor its completeness score should leak here either.

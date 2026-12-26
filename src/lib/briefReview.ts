@@ -85,3 +85,30 @@ export function briefCompletenessScore(brief: BriefRecord, fieldDefs: BriefField
   const filled = fieldDefs.filter((def) => !isFieldEmpty(brief.fields?.[def.key])).length;
   return Math.round((filled / fieldDefs.length) * 100);
 }
+
+// Audit (2026-12-26, AM TL Portal performance): ServiceBriefsRoutingView.tsx and AMQueue.tsx both
+// answered "which briefs does this client have?" by scanning the ENTIRE briefs array per client
+// (briefs.filter((b) => b.client_id === client.id)), repeated once per client in a loop — an
+// O(clients x briefs) scan, un-memoized in both call sites, worst for am_team_lead specifically
+// since that role sees every client company-wide rather than a scoped subset. This builds the
+// same client_id -> briefs[] grouping once (O(briefs)), so each client's briefs become an O(1)
+// map lookup instead of a fresh full-array scan — same indexing pattern already used for
+// task_assignees via buildTaskAssigneeIndex (src/lib/taskLifecycle.ts).
+export function buildBriefsByClientIndex(briefs: BriefRecord[]): Map<string, BriefRecord[]> {
+  const index = new Map<string, BriefRecord[]>();
+  for (const brief of briefs) {
+    const existing = index.get(brief.client_id);
+    if (existing) {
+      existing.push(brief);
+    } else {
+      index.set(brief.client_id, [brief]);
+    }
+  }
+  return index;
+}
+
+// Convenience accessor for the common "get this client's briefs, or an empty list" read —
+// avoids every call site repeating `index.get(id) || []`.
+export function getClientBriefsFast(clientId: string, index: Map<string, BriefRecord[]>): BriefRecord[] {
+  return index.get(clientId) || [];
+}

@@ -261,6 +261,33 @@ describe('ServiceBriefsRoutingView — lifecycle status badges', () => {
   });
 });
 
+// Regression test for the 2026-12-26 performance fix (getLifecycleStatus and the "Active & Brief
+// Documented" KPI card now read a client_id-keyed Map instead of scanning the whole briefs array
+// per client) — counts clients that have BOTH an assigned agent AND a submitted (version > 0)
+// brief for this specific serviceType, out of several clients/briefs/service types mixed together,
+// to make sure the indexed lookup still only matches a client's own briefs for the right service.
+describe('ServiceBriefsRoutingView — "Active & Brief Documented" KPI card', () => {
+  it('counts only clients with an assigned agent and a documented (version > 0) brief for this service', () => {
+    const clients = [
+      client({ id: 'c1', name: 'Fully Set Up', services: ['seo'] }),
+      client({ id: 'c2', name: 'No Agent Yet', services: ['seo'] }),
+      client({ id: 'c3', name: 'Agent But No Brief', services: ['seo'] }),
+    ];
+    const briefs = [
+      brief({ id: 'b1', client_id: 'c1', service_type: 'seo', version: 1 }),
+      // A different service's brief for the same client must not be mistaken for the seo one.
+      brief({ id: 'b2', client_id: 'c1', service_type: 'social_media', version: 1 }),
+      brief({ id: 'b3', client_id: 'c3', service_type: 'seo', version: 0 }), // not yet submitted
+    ];
+    const assignments = [
+      assignment({ id: 'a1', client_id: 'c1', service_type: 'seo', agent_id: 'agent1' }),
+      assignment({ id: 'a2', client_id: 'c3', service_type: 'seo', agent_id: 'agent1' }),
+    ];
+    renderView({ currentUser: user({ id: 'lead1', role: 'seo_team_lead' }), clients, briefs, assignments });
+    expect(screen.getByText('Active & Brief Documented').nextElementSibling?.textContent).toBe('1');
+  });
+});
+
 describe('ServiceBriefsRoutingView — brief content visibility (canViewBriefContent)', () => {
   it('a department agent cannot see brief content until the AM submits it (placeholder shown instead)', () => {
     const clients = [client({ id: 'c1', name: 'Natural Glow', services: ['seo'] })];

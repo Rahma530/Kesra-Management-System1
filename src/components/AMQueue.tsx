@@ -86,6 +86,7 @@ import { ClientDashboard } from './ClientDashboard';
 import { ClientKanbanColumn } from './ClientKanbanColumn';
 import { MergeClientsModal } from './MergeClientsModal';
 import { ComparisonGranularity, DateRange, ReportMode, ReportScope } from '../lib/reportingEngine';
+import { buildBriefsByClientIndex, getClientBriefsFast } from '../lib/briefReview';
 import { CampaignSummaryPayload, CampaignSummaryGenerationResult, UnifiedReportGenerationResult } from './reporting/ComparisonDisplay';
 
 interface AMQueueProps {
@@ -678,7 +679,16 @@ export const AMQueue: React.FC<AMQueueProps> = ({
   const [selectedClientIds, setSelectedClientIds] = useState<Set<string>>(new Set());
   const [mergeModalInitialIds, setMergeModalInitialIds] = useState<string[] | null>(null);
 
-  const getClientBriefs = (clientId: string) => briefs.filter((b) => b.client_id === clientId);
+  // Performance audit (2026-12-26, AM TL Portal): getClientBriefs used to scan the ENTIRE briefs
+  // array per client (briefs.filter((b) => b.client_id === clientId)), called once per client in
+  // the stats-bar badge counts below and in displayedClients' Pending/Documented Briefs filters —
+  // an O(clients x briefs) scan recomputed on every render, worst for am_team_lead specifically
+  // since visibleClients is every client company-wide for that role. briefsByClientId groups
+  // briefs by client_id once; getClientBriefs below is now an O(1) map lookup per client. See
+  // src/lib/briefReview.ts for the shared index helper (same pattern used in
+  // ServiceBriefsRoutingView.tsx and for task_assignees via buildTaskAssigneeIndex).
+  const briefsByClientId = useMemo(() => buildBriefsByClientIndex(briefs), [briefs]);
+  const getClientBriefs = (clientId: string) => getClientBriefsFast(clientId, briefsByClientId);
 
   // Module 14: search narrows only the rendered list below — the stats bar and Renewal Queue
   // above stay scoped to the full visibleClients portfolio, same precedent as SalesPortalView's
