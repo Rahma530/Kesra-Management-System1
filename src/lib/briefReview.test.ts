@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { briefCompletenessScore, reviewBrief, SHORT_TEXT_MIN_LENGTH } from './briefReview';
+import { briefCompletenessScore, reviewBrief, SHORT_TEXT_MIN_LENGTH, buildBriefsByClientIndex, getClientBriefsFast } from './briefReview';
 import { BriefFieldDef, BriefRecord } from '../types/database';
 
 function fieldDef(overrides: Partial<BriefFieldDef> = {}): BriefFieldDef {
@@ -84,5 +84,40 @@ describe('briefCompletenessScore', () => {
   it('returns 0 when every field is empty', () => {
     const defs = [fieldDef({ key: 'a' }), fieldDef({ key: 'b' })];
     expect(briefCompletenessScore(brief({}), defs)).toBe(0);
+  });
+});
+
+function briefFor(clientId: string, serviceType: BriefRecord['service_type'], version = 1): BriefRecord {
+  return { id: `${clientId}-${serviceType}`, client_id: clientId, service_type: serviceType, fields: {}, submitted_by: 'u1', version } as BriefRecord;
+}
+
+describe('buildBriefsByClientIndex / getClientBriefsFast', () => {
+  it('groups briefs by client_id so each client only gets its own briefs back', () => {
+    const briefs = [
+      briefFor('c1', 'seo'),
+      briefFor('c1', 'social_media'),
+      briefFor('c2', 'seo'),
+    ];
+    const index = buildBriefsByClientIndex(briefs);
+    expect(getClientBriefsFast('c1', index)).toEqual([briefFor('c1', 'seo'), briefFor('c1', 'social_media')]);
+    expect(getClientBriefsFast('c2', index)).toEqual([briefFor('c2', 'seo')]);
+  });
+
+  it('returns an empty array (not undefined) for a client with no briefs at all', () => {
+    const index = buildBriefsByClientIndex([briefFor('c1', 'seo')]);
+    expect(getClientBriefsFast('does-not-exist', index)).toEqual([]);
+  });
+
+  it('matches what a plain briefs.filter((b) => b.client_id === clientId) scan would return, for every client', () => {
+    const briefs = [
+      briefFor('c1', 'seo'),
+      briefFor('c2', 'social_media'),
+      briefFor('c1', 'graphic_design'),
+      briefFor('c3', 'seo'),
+    ];
+    const index = buildBriefsByClientIndex(briefs);
+    for (const clientId of ['c1', 'c2', 'c3', 'c4']) {
+      expect(getClientBriefsFast(clientId, index)).toEqual(briefs.filter((b) => b.client_id === clientId));
+    }
   });
 });

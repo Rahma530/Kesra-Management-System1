@@ -199,6 +199,26 @@ describe('AMQueue — Client Portfolio filtering', () => {
     expect(screen.getByText('Unassigned Co')).toBeInTheDocument();
   });
 
+  // Regression test for the 2026-12-26 performance fix (getClientBriefs now reads a
+  // client_id-keyed Map instead of scanning the whole briefs array per client) — this exercises
+  // the am_agent "Pending Briefs" path specifically, since the am_team_lead label ("Awaiting
+  // Assignment") uses a different, simpler condition (!c.am_agent_id) covered by the test above.
+  it('"Pending Briefs" (am_agent label) shows only clients missing a documented brief for one of their services', () => {
+    const clients = [
+      client({ id: 'c1', name: 'Fully Documented', am_agent_id: 'agent1', services: ['seo'] }),
+      client({ id: 'c2', name: 'Missing SEO Brief', am_agent_id: 'agent1', services: ['seo'] }),
+    ];
+    const briefs = [
+      brief({ client_id: 'c1', service_type: 'seo', version: 1 }),
+      brief({ client_id: 'c1', service_type: 'graphic_design', version: 1 }),
+      // c2 has no briefs at all — missing both seo and the baseline graphic_design brief.
+    ];
+    renderQueue({ currentUser: user({ id: 'agent1', role: 'am_agent' }), clients, briefs });
+    fireEvent.click(screen.getByText('Pending Briefs'));
+    expect(screen.queryByText('Fully Documented')).not.toBeInTheDocument();
+    expect(screen.getByText('Missing SEO Brief')).toBeInTheDocument();
+  });
+
   it('"Renewals Due Soon" shows only clients whose renewal_date falls within the next 7 days', () => {
     const now = new Date('2026-12-17T12:00:00Z');
     vi.useFakeTimers();
