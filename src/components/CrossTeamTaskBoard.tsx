@@ -2035,20 +2035,30 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
       if (quickFilter === 'unassigned' && assigneeIds.length > 0) return false;
       if (quickFilter === 'my_tasks' && t.created_by !== currentUserId && !assigneeIds.includes(currentUserId)) return false;
 
-      // Date filter — every task relevant to that date range, any status included: due anywhere
-      // in the range OR completed anywhere in the range (an OR, kept unchanged from the original
-      // single-day version per the owner's explicit decision when this became a range: a separate
-      // Status filter already narrows further, so this stays broad on purpose).
+      // Date filter — every task relevant to that date range, any status/column included.
+      // 2026-12-27 (owner-requested): due_date dropped from this condition entirely — same reasoning
+      // already applied to the board-wide "Date range (all statuses)" picker above (see
+      // handleApplyTaskRange's own comment): due_date is just a raw "today + 3 days" placeholder on
+      // the create-task form that many employees never bother to change, so even a correctly-entered
+      // one isn't a meaningful signal here. Matches instead on created_at (when the task was
+      // registered, whatever status/column it's in now — a DB-set, never-edited timestamp) OR
+      // completed_at (when it was actually delivered — also DB-set, at the real completion moment).
+      // A still-open task with no due_date is no longer silently excluded by this filter: it's judged
+      // purely by when it was created, same as every other task.
       if (resolvedDateRangeFilter) {
-        const dueMatch =
-          !!t.due_date && t.due_date >= resolvedDateRangeFilter.start && t.due_date <= resolvedDateRangeFilter.end;
+        const createdMatch =
+          !!t.created_at &&
+          (() => {
+            const createdDateStr = toLocalDateStr(t.created_at as string);
+            return createdDateStr >= resolvedDateRangeFilter.start && createdDateStr <= resolvedDateRangeFilter.end;
+          })();
         const completedMatch =
           !!t.completed_at &&
           (() => {
             const completedDateStr = toLocalDateStr(t.completed_at as string);
             return completedDateStr >= resolvedDateRangeFilter.start && completedDateStr <= resolvedDateRangeFilter.end;
           })();
-        if (!dueMatch && !completedMatch) return false;
+        if (!createdMatch && !completedMatch) return false;
       }
 
       // Team filter. 'Creative' is a synthetic, assignee-ROLE-scoped value (only ever offered to

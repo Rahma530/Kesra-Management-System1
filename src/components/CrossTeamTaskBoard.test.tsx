@@ -292,6 +292,70 @@ describe('CrossTeamTaskBoard — detailed dropdown filters (Table view)', () => 
   });
 });
 
+describe('CrossTeamTaskBoard — "Date:" range filter (2026-12-27: due_date dropped entirely)', () => {
+  // Goal: confirm due_date no longer takes part in this filter's condition at all (owner-requested
+  // 2026-12-27 — due_date is an unreliable, rarely-edited placeholder, so even a correctly-entered
+  // one shouldn't decide whether a task is "in range"). The filter now matches on created_at (when
+  // the task was registered, whatever status/column it's in now) OR completed_at (when it was
+  // actually delivered) — never due_date. Fixed system time so the default "This Month" preset
+  // resolves to a known, deterministic range.
+  beforeAll(() => vi.setSystemTime(new Date(2026, 11, 15))); // 2026-12-15 (This Month = Dec 1-31)
+  afterAll(() => vi.useRealTimers());
+
+  it('a task created this month is shown even though its due_date falls in a completely different month', () => {
+    const tasks = [
+      task({
+        id: 't1', title: 'Created in range, due far outside it',
+        created_at: '2026-12-05T00:00:00Z', due_date: '2027-06-01', status: 'todo',
+      }),
+    ];
+    renderBoard({ tasks, currentUser: user({ id: 'me' }), currentUserId: 'me' });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(screen.getByText('Any Date')); // activates the default "This Month" preset
+    expect(screen.getByText('Created in range, due far outside it')).toBeInTheDocument();
+  });
+
+  it('a still-open task with a due_date inside this month but created in an earlier month is NOT shown (due_date is no longer a match condition)', () => {
+    const tasks = [
+      task({
+        id: 't1', title: 'Due in range, but created last month and still open',
+        created_at: '2026-11-02T00:00:00Z', due_date: '2026-12-20', status: 'todo', completed_at: null,
+      }),
+    ];
+    renderBoard({ tasks, currentUser: user({ id: 'me' }), currentUserId: 'me' });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(screen.getByText('Any Date'));
+    expect(screen.queryByText('Due in range, but created last month and still open')).not.toBeInTheDocument();
+  });
+
+  it('a task completed this month is still shown even if it was created in an earlier month (completed_at match preserved)', () => {
+    const tasks = [
+      task({
+        id: 't1', title: 'Created earlier, completed this month',
+        created_at: '2026-10-01T00:00:00Z', due_date: '2026-10-05', status: 'completed',
+        completed_at: '2026-12-10T12:00:00Z',
+      }),
+    ];
+    renderBoard({ tasks, currentUser: user({ id: 'me' }), currentUserId: 'me' });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(screen.getByText('Any Date'));
+    expect(screen.getByText('Created earlier, completed this month')).toBeInTheDocument();
+  });
+
+  it('a task created and due entirely outside this month, and not completed, is excluded', () => {
+    const tasks = [
+      task({
+        id: 't1', title: 'Fully out of range',
+        created_at: '2026-09-01T00:00:00Z', due_date: '2026-09-10', status: 'todo', completed_at: null,
+      }),
+    ];
+    renderBoard({ tasks, currentUser: user({ id: 'me' }), currentUserId: 'me' });
+    fireEvent.click(screen.getByText('Task List'));
+    fireEvent.click(screen.getByText('Any Date'));
+    expect(screen.queryByText('Fully out of range')).not.toBeInTheDocument();
+  });
+});
+
 describe('CrossTeamTaskBoard — Task Details: moving status (handleMoveStatus)', () => {
   it('moves a task to a new status via the "Update Status" quick-pick grid', () => {
     const tasks = [task({ id: 't1', title: 'Write SEO audit', status: 'todo' })];
