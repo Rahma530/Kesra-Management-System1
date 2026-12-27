@@ -121,6 +121,7 @@ export const DailyLogEditModal: React.FC<DailyLogEditModalProps> = ({ log, clien
             <textarea
               rows={4}
               required
+              dir="auto"
               value={summaryText}
               onChange={(e) => setSummaryText(e.target.value)}
               className="w-full p-3 rounded-xl text-xs bg-stone-900 border border-stone-800 text-white placeholder-stone-500 focus:outline-none focus:border-purple-500"

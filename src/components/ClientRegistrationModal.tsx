@@ -896,6 +896,7 @@ export const ClientRegistrationModal: React.FC<ClientRegistrationModalProps> = (
             <div className="relative">
               <StickyNote className="w-4 h-4 absolute left-3 top-3 text-purple-400 pointer-events-none" />
               <textarea
+                dir="auto"
                 value={salesBrief}
                 onChange={(e) => setSalesBrief(e.target.value)}
                 rows={2}

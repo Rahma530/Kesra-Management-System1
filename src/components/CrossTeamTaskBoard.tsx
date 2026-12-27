@@ -3608,14 +3608,14 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                           </td>
                         )}
                         <td className="p-3.5">
-                          <p className="font-bold text-white hover:text-purple-300 transition-colors">
+                          <p dir="auto" className="font-bold text-white hover:text-purple-300 transition-colors">
                             {task.task_number != null && (
                               <span className="text-stone-500 font-mono font-normal">#{task.task_number} </span>
                             )}
                             {task.title}
                           </p>
                           {task.description && (
-                            <p className="text-[11px] text-stone-400 line-clamp-1 max-w-xs">
+                            <p dir="auto" className="text-[11px] text-stone-400 line-clamp-1 max-w-xs">
                               {task.description}
                             </p>
                           )}
@@ -4146,7 +4146,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                     </span>
                   )}
                 </div>
-                <h3 className="text-base font-bold text-white">
+                <h3 dir="auto" className="text-base font-bold text-white">
                   {selectedTaskDetails.task_number != null && (
                     <span className="text-stone-500 font-mono font-normal">#{selectedTaskDetails.task_number} </span>
                   )}
@@ -4218,7 +4218,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
               {/* Description */}
               <div>
                 <label className="text-[11px] font-semibold text-stone-400 block mb-1">Description & Deliverables:</label>
-                <div className="p-3 rounded-xl bg-stone-900/80 border border-stone-800 text-xs text-stone-200 leading-relaxed">
+                <div dir="auto" className="p-3 rounded-xl bg-stone-900/80 border border-stone-800 text-xs text-stone-200 leading-relaxed">
                   {selectedTaskDetails.description || 'No detailed description provided.'}
                 </div>
               </div>
@@ -4747,6 +4747,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                 </label>
                 <input
                   type="text"
+                  dir="auto"
                   disabled={!!activeRecovery}
                   value={newTitle}
                   onChange={(e) => setNewTitle(e.target.value)}
@@ -4763,6 +4764,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                 </label>
                 <textarea
                   rows={3}
+                  dir="auto"
                   disabled={!!activeRecovery}
                   value={newDescription}
                   onChange={(e) => setNewDescription(e.target.value)}
@@ -5102,6 +5104,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                 </label>
                 <input
                   type="text"
+                  dir="auto"
                   value={editTitle}
                   onChange={(e) => setEditTitle(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl text-xs bg-stone-900 border border-stone-800 text-white focus:outline-none focus:border-purple-500"
@@ -5116,6 +5119,7 @@ export const CrossTeamTaskBoard: React.FC<CrossTeamTaskBoardProps> = ({
                 </label>
                 <textarea
                   rows={3}
+                  dir="auto"
                   value={editDescription}
                   onChange={(e) => setEditDescription(e.target.value)}
                   className="w-full px-3 py-2 rounded-xl text-xs bg-stone-900 border border-stone-800 text-white focus:outline-none focus:border-purple-500 resize-none"

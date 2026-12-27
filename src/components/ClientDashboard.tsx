@@ -2228,6 +2228,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
                       {isEditingChurnReason ? (
                         <div className="space-y-1.5">
                           <textarea
+                            dir="auto"
                             value={churnReasonEditDraft}
                             onChange={(e) => setChurnReasonEditDraft(e.target.value)}
                             placeholder="e.g. Budget cuts, switched to in-house team..."
@@ -2521,6 +2522,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
                       Closure Reason <span className="text-red-400">*</span> (required)
                     </label>
                     <textarea
+                      dir="auto"
                       value={churnReasonInput}
                       onChange={(e) => setChurnReasonInput(e.target.value)}
                       placeholder="e.g. Budget cuts, switched to in-house team..."
@@ -2597,6 +2599,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
                     />
                     <label className="block text-xs font-semibold text-lilac">Note (optional)</label>
                     <textarea
+                      dir="auto"
                       value={holdNoteInput}
                       onChange={(e) => setHoldNoteInput(e.target.value)}
                       placeholder="Anything extra worth noting about this Hold..."
@@ -3334,6 +3337,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
                             {visibleAccessFields.payment_card_details ? (
                               <textarea
                                 rows={2}
+                                dir="auto"
                                 value={clientAccessDraft.payment_card_details}
                                 onChange={(e) =>
                                   setClientAccessDraft((prev) => ({ ...prev, payment_card_details: e.target.value }))
