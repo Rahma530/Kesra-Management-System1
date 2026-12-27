@@ -74,6 +74,30 @@ describe('fetchTasksFilteredPage', () => {
     expect(calls.some((c) => c.table === 'task_platform_links')).toBe(false);
   });
 
+  it('dateRange filter matches on created_at OR completed_at, never due_date (2026-12-27 owner-requested fix)', async () => {
+    // Goal: this server-side filter is shared by fetchTaskBoardColumnsPage — the function behind the
+    // paginated Kanban board, the default view for most users — so it must stay in lockstep with the
+    // client-side filteredTasks fix (CrossTeamTaskBoard.tsx) that dropped due_date from this same
+    // condition. Without this, the Kanban board would have kept silently excluding still-open tasks
+    // with no due_date one layer below the already-fixed client-side filter/Table view.
+    const { client, calls } = makeFakeClient({
+      tasks: { data: [{ id: 't1' }], error: null },
+    });
+
+    await fetchTasksFilteredPage(
+      client,
+      { dateRange: { start: '2026-12-01', end: '2026-12-15' } },
+      null,
+      50
+    );
+
+    const orCall = calls.find((c) => c.table === 'tasks' && c.op === 'or');
+    expect(orCall?.args[0]).toBe(
+      'and(created_at.gte.2026-12-01T00:00:00,created_at.lte.2026-12-15T23:59:59.999),and(completed_at.gte.2026-12-01T00:00:00,completed_at.lte.2026-12-15T23:59:59.999)'
+    );
+    expect(String(orCall?.args[0])).not.toContain('due_date');
+  });
+
   it("resolves an assignee ANY-match via task_assignees first, then filters tasks by the resulting id list", async () => {
     const { client, calls } = makeFakeClient({
       task_assignees: { data: [{ task_id: 't1' }, { task_id: 't2' }], error: null },

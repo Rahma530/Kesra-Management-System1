@@ -1952,13 +1952,19 @@ function applyTaskBoardCommonFilters<Q extends { eq: Function; or: Function; in:
   if (filters.team && filters.team !== 'all' && filters.team !== 'Creative') q = q.eq('team', filters.team);
 
   if (filters.dateRange) {
-    // Mirrors CrossTeamTaskBoard's dueMatch/completedMatch OR exactly, but server-side completed_at
-    // comparison is by UTC date (comparing a timestamptz column's ::date) rather than the browser's
-    // local calendar day — can disagree with the client-side filter near a day boundary. Acceptable
-    // for this first pass; flagged rather than silently assumed identical.
+    // 2026-12-27 (owner-requested): mirrors CrossTeamTaskBoard's createdMatch/completedMatch OR
+    // exactly — due_date dropped entirely (unreliable, rarely-edited placeholder), matching instead
+    // on created_at OR completed_at. This function is shared by fetchTasksFilteredPage AND
+    // fetchTaskBoardColumnsPage, so without this fix the paginated Kanban board (the default view
+    // for most users — see boardPaginationSupported) would have kept filtering by due_date server-
+    // side even after the client-side filter below was fixed, silently reintroducing the exact same
+    // "open task with no due_date never matches" bug one layer down. Server-side completed_at/
+    // created_at comparison is by UTC date (comparing a timestamptz column's ::date) rather than the
+    // browser's local calendar day — can disagree with the client-side filter near a day boundary.
+    // Acceptable for this first pass; flagged rather than silently assumed identical.
     const { start, end } = filters.dateRange;
     q = q.or(
-      `and(due_date.gte.${start},due_date.lte.${end}),and(completed_at.gte.${start}T00:00:00,completed_at.lte.${end}T23:59:59.999)`
+      `and(created_at.gte.${start}T00:00:00,created_at.lte.${end}T23:59:59.999),and(completed_at.gte.${start}T00:00:00,completed_at.lte.${end}T23:59:59.999)`
     );
   }
 
