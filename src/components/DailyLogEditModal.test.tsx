@@ -77,6 +77,16 @@ describe('DailyLogEditModal — prefilled fields', () => {
     fireEvent.click(screen.getByText('Cancel'));
     expect(onClose).toHaveBeenCalledTimes(2);
   });
+
+  // RTL/bidi fix (2026-12-27): the summary textarea had no `dir` attribute at all, so it always
+  // inherited the document's dir="ltr" (index.html) regardless of the user typing Arabic — this is
+  // what caused the cursor/alignment inconsistency reported for Daily Log entries specifically.
+  // dir="auto" lets the browser pick RTL/LTR per the field's actual (Arabic vs English) content.
+  it('the summary textarea has dir="auto" so Arabic text gets correct RTL cursor/alignment', () => {
+    render(<DailyLogEditModal {...baseProps()} />);
+    const summaryTextarea = screen.getByDisplayValue('Worked on the brief.');
+    expect(summaryTextarea).toHaveAttribute('dir', 'auto');
+  });
 });
 
 describe('DailyLogEditModal — linked tasks checklist', () => {

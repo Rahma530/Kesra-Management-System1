@@ -1021,6 +1021,7 @@ export const MyWorkHub: React.FC<MyWorkHubProps> = ({
           )}
 
           <textarea
+            dir="auto"
             value={dailySummary}
             onChange={(e) => setDailySummary(e.target.value)}
             placeholder="What did you work on today?"
@@ -1129,7 +1130,7 @@ export const MyWorkHub: React.FC<MyWorkHubProps> = ({
                     </div>
                   )}
                 </div>
-                <p className="text-stone-200 mt-0.5 whitespace-pre-wrap break-words">{log.summary_text}</p>
+                <p dir="auto" className="text-stone-200 mt-0.5 whitespace-pre-wrap break-words">{log.summary_text}</p>
                 <DailyLogAttachmentsList
                   dailyLogId={log.id}
                   attachments={dailyLogAttachments}
@@ -1216,6 +1217,7 @@ export const MyWorkHub: React.FC<MyWorkHubProps> = ({
             />
           </div>
           <textarea
+            dir="auto"
             value={extraEffortText}
             onChange={(e) => setExtraEffortText(e.target.value)}
             placeholder="Describe the initiative or effort beyond your normal scope..."
@@ -1262,6 +1264,7 @@ export const MyWorkHub: React.FC<MyWorkHubProps> = ({
                   className="w-full px-2.5 py-1.5 rounded-lg text-xs bg-black/30 border border-stone-800 text-white outline-none focus:border-amber-400"
                 />
                 <textarea
+                  dir="auto"
                   value={editExtraNoteText}
                   onChange={(e) => setEditExtraNoteText(e.target.value)}
                   rows={2}
@@ -1315,7 +1318,7 @@ export const MyWorkHub: React.FC<MyWorkHubProps> = ({
                     </div>
                   )}
                 </div>
-                <p className="text-stone-200 mt-0.5">{note.note_text}</p>
+                <p dir="auto" className="text-stone-200 mt-0.5">{note.note_text}</p>
               </div>
             )
           )}

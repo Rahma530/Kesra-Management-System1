@@ -108,6 +108,7 @@ const CommentNode: React.FC<CommentNodeProps> = ({
         ) : isEditing ? (
           <div className="mt-1.5 space-y-1.5">
             <textarea
+              dir="auto"
               value={editBody}
               onChange={(e) => setEditBody(e.target.value)}
               rows={2}
@@ -129,7 +130,7 @@ const CommentNode: React.FC<CommentNodeProps> = ({
             </div>
           </div>
         ) : (
-          <p className="text-xs text-stone-200 mt-1.5 whitespace-pre-wrap">{comment.body}</p>
+          <p dir="auto" className="text-xs text-stone-200 mt-1.5 whitespace-pre-wrap">{comment.body}</p>
         )}
 
         {canReply && !isReplying && (
@@ -144,6 +145,7 @@ const CommentNode: React.FC<CommentNodeProps> = ({
         {isReplying && (
           <div className="mt-1.5 space-y-1.5">
             <textarea
+              dir="auto"
               value={replyBody}
               onChange={(e) => setReplyBody(e.target.value)}
               rows={2}
@@ -238,6 +240,7 @@ export const TaskCommentThread: React.FC<TaskCommentThreadProps> = ({
 
       <div className="flex items-start gap-2 pt-2 border-t border-stone-800">
         <textarea
+          dir="auto"
           value={newBody}
           onChange={(e) => setNewBody(e.target.value)}
           rows={2}

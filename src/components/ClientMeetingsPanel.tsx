@@ -206,6 +206,7 @@ export const ClientMeetingsPanel: React.FC<ClientMeetingsPanelProps> = ({
                     Transcript (manually entered — pending real AI transcription)
                   </label>
                   <textarea
+                    dir="auto"
                     value={draft.transcript_text}
                     onChange={(e) =>
                       setDraftNotes((prev) => ({ ...prev, [meeting.id]: { ...getDraft(meeting), transcript_text: e.target.value } }))
@@ -222,6 +223,7 @@ export const ClientMeetingsPanel: React.FC<ClientMeetingsPanelProps> = ({
                     Summary (manually entered — pending real AI summarization)
                   </label>
                   <textarea
+                    dir="auto"
                     value={draft.ai_summary_text}
                     onChange={(e) =>
                       setDraftNotes((prev) => ({ ...prev, [meeting.id]: { ...getDraft(meeting), ai_summary_text: e.target.value } }))

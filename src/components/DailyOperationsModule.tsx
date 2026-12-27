@@ -1585,14 +1585,14 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
                           onClick={() => setSelectedTaskDetails(task)}
                         >
                           <td className="p-3.5">
-                            <p className="font-bold text-white hover:text-purple-300 transition-colors">
+                            <p dir="auto" className="font-bold text-white hover:text-purple-300 transition-colors">
                               {task.task_number != null && (
                                 <span className="text-stone-500 font-mono font-normal">#{task.task_number} </span>
                               )}
                               {task.title}
                             </p>
                             {task.description && (
-                              <p className="text-[11px] text-stone-400 line-clamp-1 max-w-xs">
+                              <p dir="auto" className="text-[11px] text-stone-400 line-clamp-1 max-w-xs">
                                 {task.description}
                               </p>
                             )}
@@ -1980,7 +1980,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
                       </div>
                     </div>
 
-                    <p className="text-xs text-stone-200 leading-relaxed whitespace-pre-wrap break-words">
+                    <p dir="auto" className="text-xs text-stone-200 leading-relaxed whitespace-pre-wrap break-words">
                       {log.summary_text}
                     </p>
 
@@ -2089,7 +2089,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
                           Date: {note.date}
                         </span>
                       </div>
-                      <p className="text-xs text-stone-200 leading-relaxed whitespace-pre-wrap break-words">
+                      <p dir="auto" className="text-xs text-stone-200 leading-relaxed whitespace-pre-wrap break-words">
                         {note.note_text}
                       </p>
                     </div>
@@ -2308,7 +2308,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
               {selectedTaskDetails.description && (
                 <div className="p-3.5 rounded-xl bg-stone-900/80 border border-stone-800 text-xs text-stone-300 leading-relaxed">
                   <span className="font-bold text-stone-400 block mb-1">Task description and required deliverables:</span>
-                  <p className="whitespace-pre-wrap">{selectedTaskDetails.description}</p>
+                  <p dir="auto" className="whitespace-pre-wrap">{selectedTaskDetails.description}</p>
                 </div>
               )}
 
@@ -2327,6 +2327,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
                     {/* One link per line, not a single-line input — see parseDoneLinks in
                         lib/taskLifecycle.ts and the matching comment in CrossTeamTaskBoard.tsx. */}
                     <textarea
+                      dir="auto"
                       value={doneLinkDraft}
                       onChange={(e) => setDoneLinkDraft(e.target.value)}
                       placeholder="Link(s) to the finished work (Drive, Figma, ...) — one per line"
@@ -2569,6 +2570,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
                 <textarea
                   rows={4}
                   required
+                  dir="auto"
                   value={blockerReason}
                   onChange={(e) => setBlockerReason(e.target.value)}
                   placeholder="Example: Waiting on client to provide ad account access / missing content..."
@@ -2676,6 +2678,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
                 <textarea
                   rows={4}
                   required
+                  dir="auto"
                   value={dailySummary}
                   onChange={(e) => setDailySummary(e.target.value)}
                   placeholder="Write a summary of the tasks you worked on today, deliverables, and challenges..."
@@ -2819,6 +2822,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
                 <textarea
                   rows={4}
                   required
+                  dir="auto"
                   value={extraEffortText}
                   onChange={(e) => setExtraEffortText(e.target.value)}
                   placeholder="Describe the extra effort or initiative..."
