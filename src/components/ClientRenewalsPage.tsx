@@ -1604,12 +1604,22 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
               actually means something for that tab's own rows (see achievedClients/
               amRenewalUpsellEvents/amRenewalNewClientEvents below) — only the label here is
               generic now instead of "Due from/to", since the same control means something
-              different depending on which tab is open. */}
+              different depending on which tab is open.
+              Bug fixed 2026-12-28 (owner report: the range didn't show on the "Achievements" tab)
+              — this condition was still keyed to the OLD sub-tab names from before the 2026-12-05
+              reorganization: 'achievements' is actually today's "Renewal" tab, and the combined
+              feed the owner means by "Achievements" is 'all_achievements', which was missing here
+              entirely. 'performance' (Team Performance) was missing too, even though that tab
+              already reads this same range (see the "Achieved and Target for: ..." line below) —
+              it just couldn't be changed from there. Added both so every tab really does carry
+              this filter now, not just most of them. */}
           {(activeSubTab === 'due' ||
             activeSubTab === 'achievements' ||
+            activeSubTab === 'all_achievements' ||
             activeSubTab === 'new_client' ||
             activeSubTab === 'upsell' ||
-            activeSubTab === 'percentage') && (
+            activeSubTab === 'percentage' ||
+            activeSubTab === 'performance') && (
             <>
               <label className="flex flex-col text-[10px] text-stone-500">
                 From
