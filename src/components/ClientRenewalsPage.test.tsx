@@ -219,6 +219,33 @@ describe('ClientRenewalsPage — sub-tab segmented control', () => {
     // 1 renewal + 1 upsell + 1 new-client registration + 0 percentage agreements = 3.
     expect(screen.getByText(/^Achievements \(/)).toHaveTextContent('Achievements (3)');
   });
+
+  // Bug fixed 2026-12-28 (owner report: this page's Achieved total/percentage never matched its
+  // Target whenever a New Client registration was in range, because the credited "Value" was the
+  // client's EXPECTED monthly retainer (contract_value), not what was actually paid at
+  // registration. Actual paid = due_value ("Total Contract Value") minus remaining_value
+  // ("Remaining Amount") — here due_value=5000, remaining_value=2000, so actual paid=3000, which
+  // must be both the combined feed's own "Value" column AND what the Achieved/Target summary sums
+  // — contract_value (1200, a different, unrelated monthly-retainer figure) must appear nowhere.
+  it('credits a New Client registration\'s ACTUAL PAID amount (due_value - remaining_value), not its monthly-retainer contract_value, in both the combined Value column and the Achieved/Target summary', () => {
+    const clients = [
+      client({
+        id: 'c2',
+        name: 'Self Added Client',
+        am_renewal_registered_by: 'agent1',
+        created_at: '2026-12-05T00:00:00Z',
+        contract_value: 1200,
+        due_value: 5000,
+        remaining_value: 2000,
+      }),
+    ];
+    renderPage({ clients, currentUser: user({ id: 'agent1', role: 'am_agent' }) });
+
+    fireEvent.click(screen.getByText(/^Achievements \(/));
+    expect(screen.getAllByText('3,000').length).toBeGreaterThan(0);
+    expect(screen.queryByText('1,200')).not.toBeInTheDocument();
+    expect(screen.getByText('Achieved:').parentElement).toHaveTextContent('Achieved: 3,000');
+  });
 });
 
 const contract = {
