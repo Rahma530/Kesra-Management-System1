@@ -298,6 +298,17 @@ export interface ClientRecord {
   due_value?: number | null;
   remaining_value?: number | null;
   contract_duration_months?: number | null;
+  // Owner's 2026-12-28 request: a real, stored "actual paid" figure, distinct from the live
+  // due_value - remaining_value preview the Client Registration form always showed but never
+  // saved. Manually editable (same convention as due_value/remaining_value above) so an AM/AM Team
+  // Lead can correct it later via Edit Client. When set, this always wins over the derived
+  // due_value - remaining_value figure everywhere actual-paid is shown — see
+  // lib/clientPayment.ts's actualPaidAtRegistration, which every such screen goes through. Null
+  // for every client registered before this column existed (or if the AM leaves it as the
+  // suggested default and the derivation alone is enough) — falls back to the derivation in that
+  // case, same as before this column existed at all. See
+  // 20270268000000_client_actual_payment.sql.
+  actual_payment?: number | null;
   // Free-text, collected at registration (Sales or leadership — whoever registers the client).
   // Content visibility mirrors contract_value/the Signed Contract file exactly (see
   // canSeeContractValue): Executive/Head of Technical/AM Team Lead/the specific responsible AM
@@ -383,7 +394,7 @@ export interface ClientAccessFields {
 // 20270112000000_fix_design_drive_link_select_grant.sql, which fixed create_task_copy() failing
 // outright for any client-linked task (a separate, more serious symptom of the same oversight).
 export const NON_SENSITIVE_CLIENT_COLUMNS =
-  'id, name, sector, industry, company, client_contact_name, phone_number, website_or_social_link, services, other_services, status, sales_owner_id, am_agent_id, am_team_lead_id, contract_value, start_date, renewal_date, renewal_history_count, am_team_lead_viewed_at, churn_reason, churned_at, portal_slug, due_value, remaining_value, contract_duration_months, sales_brief, am_agent_assigned_at, profit_margin_pct, created_at, is_inhouse, sort_order, design_drive_link, renewal_value, am_renewal_registered_by, am_renewal_registration_payment_channel, hold_started_on, hold_expected_end_on, hold_note' as const;
+  'id, name, sector, industry, company, client_contact_name, phone_number, website_or_social_link, services, other_services, status, sales_owner_id, am_agent_id, am_team_lead_id, contract_value, start_date, renewal_date, renewal_history_count, am_team_lead_viewed_at, churn_reason, churned_at, portal_slug, due_value, remaining_value, contract_duration_months, sales_brief, am_agent_assigned_at, profit_margin_pct, created_at, is_inhouse, sort_order, design_drive_link, renewal_value, am_renewal_registered_by, am_renewal_registration_payment_channel, hold_started_on, hold_expected_end_on, hold_note, actual_payment' as const;
 // IMPORTANT: this is a STAFF-side allowlist only. It is a frontend convenience, not a security
 // boundary — Postgres RLS restricts which ROWS a session can see, never which COLUMNS, so any
 // query that reaches a `clients` row (via RLS) can request `select=*` and read every column on
