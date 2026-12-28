@@ -66,7 +66,9 @@ describe('SalesPortalView — header and stat cards', () => {
     expect(onOpenBulkUploadModal).toHaveBeenCalled();
   });
 
-  it('shows the count of only this sales user\'s own clients, and the summed contract value', () => {
+  it('shows the count of only this sales user\'s own clients, and the summed ACTUAL PAID amount (not contract_value) when due_value is unset', () => {
+    // No due_value on either client, so this exercises the legacy-row fallback to
+    // contract_value/renewal_value — not the normal, fixed path (see the test below for that).
     const clients = [
       client({ id: '1', sales_owner_id: 'sales-1', contract_value: 3000 }),
       client({ id: '2', sales_owner_id: 'sales-1', contract_value: 2000 }),
@@ -75,6 +77,22 @@ describe('SalesPortalView — header and stat cards', () => {
     render(<SalesPortalView {...baseProps({ clients })} />);
     expect(screen.getByText('Registered Clients').closest('div')!.parentElement).toHaveTextContent('2');
     expect(screen.getByText('5,000 SAR')).toBeInTheDocument();
+  });
+
+  // Bug fixed 2026-12-28 (owner report: same mistake as the AM Renewal page's Achieved value,
+  // found independently on this screen): this card used to sum contract_value (the recurring
+  // Monthly Retainer figure) under a "Total Contract Value" title — must sum the actual paid
+  // amount (due_value - remaining_value) instead, contract_value (1200, a different, unrelated
+  // monthly-retainer figure) must appear nowhere.
+  it('sums the ACTUAL PAID amount (due_value - remaining_value), not contract_value, once due_value is set', () => {
+    const clients = [
+      client({ id: '1', sales_owner_id: 'sales-1', contract_value: 1200, due_value: 5000, remaining_value: 2000 }),
+      client({ id: '2', sales_owner_id: 'sales-1', contract_value: 800, due_value: 1000, remaining_value: 0 }),
+    ];
+    render(<SalesPortalView {...baseProps({ clients })} />);
+    // 3,000 (5000-2000) + 1,000 (1000-0) = 4,000.
+    expect(screen.getByText('4,000 SAR')).toBeInTheDocument();
+    expect(screen.queryByText('2,000 SAR')).not.toBeInTheDocument();
   });
 
   it('shows the static "Auto-Routed to AM" handoff-workflow card', () => {
