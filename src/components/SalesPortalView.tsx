@@ -34,6 +34,7 @@ import { ClientDashboard } from './ClientDashboard';
 import { CLIENT_STATUS_META } from '../lib/clientStatus';
 import { matchesClientQuery } from '../lib/clientSearch';
 import { getDisplayableClientServices, SERVICE_LABELS } from '../lib/clientServices';
+import { actualPaidAtRegistration } from '../lib/clientPayment';
 
 interface SalesPortalViewProps {
   currentUser: UserRecord;
@@ -114,8 +115,14 @@ export const SalesPortalView: React.FC<SalesPortalViewProps> = ({
     );
   }, [personalClients, searchQuery]);
 
+  // Bug fixed 2026-12-28 (owner report: same mistake as the AM Renewal page's Achieved value,
+  // found independently here): this summed contract_value (labeled "Monthly Retainer" in
+  // ClientRegistrationModal — the recurring monthly figure, not a payment amount at all) under a
+  // card titled "Total Contract Value", which is actually the label ClientRegistrationModal gives
+  // its due_value field. Now sums the client's actual paid amount (due_value - remaining_value),
+  // same shared helper as the AM Renewal fixes.
   const totalContractValue = useMemo(() => {
-    return personalClients.reduce((sum, c) => sum + (c.contract_value || 0), 0);
+    return personalClients.reduce((sum, c) => sum + actualPaidAtRegistration(c), 0);
   }, [personalClients]);
 
   const activeDashboardClient = useMemo(

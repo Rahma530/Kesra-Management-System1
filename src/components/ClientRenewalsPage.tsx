@@ -56,6 +56,7 @@ import { getRenewalTeamSize as getRenewalTeamSizeSafe } from '../lib/renewalTeam
 // .from() calls actually throw), so every catch block in this file was discarding the real
 // server-side error message and showing only its generic fallback instead. See errorMessage.ts.
 import { getErrorMessage } from '../lib/errorMessage';
+import { actualPaidAtRegistration } from '../lib/clientPayment';
 
 // Every ServiceType that participates in the Team Size formula at all (i.e. every one of them —
 // a service missing a row just means +0, same as branding/graphic_design/moderation today).
@@ -1040,25 +1041,9 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   const effectiveRenewalValue = (client: ClientRecord): number | null =>
     client.renewal_value ?? client.contract_value ?? null;
 
-  // Actual amount paid at New Client registration (as opposed to the recurring Monthly Retainer
-  // figure, `contract_value` — what the AM is EXPECTED to eventually collect each cycle, not what
-  // was actually paid up front). Real paid = due_value ("Total Contract Value" at registration)
-  // minus remaining_value (whatever of that is still outstanding) — same convention as
-  // ClientDashboard's own "Fully Paid"/"Pending Payment" badge, which treats a null/0
-  // remaining_value as nothing outstanding. Falls back to contract_value/renewal_value only for a
-  // New Client registered before due_value/remaining_value existed on this record, so historical
-  // rows don't suddenly read 0.
-  //
-  // Bug fixed 2026-12-28 (owner report, round 2): this was already fixed in the Achieved
-  // summary/combined feed's Value column (2026-12-28, round 1), but the New Client tab's OWN
-  // list (desktop table + mobile cards below) still read contract_value directly under its
-  // "Contract Value" column — same underlying mistake, different spot. Pulled out into one
-  // shared helper so every place this client's "how much did they actually pay" is shown reads
-  // the same number, instead of re-deriving (and risking re-breaking) it in each spot.
-  const actualPaidAtRegistration = (client: ClientRecord): number =>
-    client.due_value != null
-      ? Math.max(0, Number(client.due_value) - Number(client.remaining_value ?? 0))
-      : Number(client.contract_value ?? client.renewal_value ?? 0);
+  // Actual amount paid at New Client registration — see lib/clientPayment.ts's
+  // actualPaidAtRegistration (now shared with SalesPortalView.tsx's "Total Contract Value" card,
+  // which had this exact same contract_value-vs-actual-paid mistake, found 2026-12-28 too).
 
   const effectiveDurationMonths = (client: ClientRecord): number | null =>
     latestDuration(client) ?? client.contract_duration_months ?? null;
