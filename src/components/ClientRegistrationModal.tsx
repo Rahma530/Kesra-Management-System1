@@ -698,6 +698,17 @@ export const ClientRegistrationModal: React.FC<ClientRegistrationModalProps> = (
                   }}
                 />
               </div>
+              {/* Added 2026-12-28 (owner request): a live, read-only preview of the actual paid
+                  amount (Total Contract Value - Remaining Amount) right next to the two fields it
+                  comes from — purely a display, not a separate stored field, same formula as
+                  lib/clientPayment.ts's actualPaidAtRegistration. Only shown once Total Contract
+                  Value is actually filled in; a blank/0 Remaining Amount is treated as nothing
+                  outstanding (fully paid), same convention used everywhere else this figure shows. */}
+              {dueValue !== '' && (
+                <p className="text-[11px] text-emerald-400 mt-1">
+                  Actual amount paid: {Math.max(0, Number(dueValue) - Number(remainingValue || 0)).toLocaleString()}
+                </p>
+              )}
             </div>
 
             <div>

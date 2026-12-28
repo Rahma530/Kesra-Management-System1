@@ -289,6 +289,34 @@ describe('ClientRegistrationModal — renewal date auto-calculation', () => {
   });
 });
 
+// Added 2026-12-28 (owner request): a live preview of the actual paid amount, right next to Total
+// Contract Value/Remaining Amount, so it's clear at registration time without opening any other
+// screen. Display-only — not submitted as its own field, same formula as
+// lib/clientPayment.ts's actualPaidAtRegistration.
+describe('ClientRegistrationModal — live "Actual amount paid" preview', () => {
+  it('shows nothing until Total Contract Value is filled in', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    expect(screen.queryByText(/Actual amount paid/)).not.toBeInTheDocument();
+  });
+
+  it('computes Total Contract Value minus Remaining Amount live as either field changes', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    const dueValueInput = screen.getByPlaceholderText('e.g. 60000');
+    fireEvent.change(dueValueInput, { target: { value: '5000' } });
+    // Remaining Amount still blank/0 — treated as nothing outstanding, so the full due_value shows.
+    expect(screen.getByText('Actual amount paid: 5,000')).toBeInTheDocument();
+    fireEvent.change(screen.getByPlaceholderText('e.g. 15000'), { target: { value: '2000' } });
+    expect(screen.getByText('Actual amount paid: 3,000')).toBeInTheDocument();
+  });
+
+  it('never goes negative, even if Remaining Amount is mistakenly typed larger than Total Contract Value', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    fireEvent.change(screen.getByPlaceholderText('e.g. 60000'), { target: { value: '1000' } });
+    fireEvent.change(screen.getByPlaceholderText('e.g. 15000'), { target: { value: '1500' } });
+    expect(screen.getByText('Actual amount paid: 0')).toBeInTheDocument();
+  });
+});
+
 describe('ClientRegistrationModal — prefillFrom ("same data" quick action)', () => {
   it('pre-fills identity/classification/services from an existing client but never the contract value, dates, or renewal date', () => {
     const existing = {
