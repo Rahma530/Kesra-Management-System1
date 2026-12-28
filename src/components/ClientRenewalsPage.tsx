@@ -1165,7 +1165,17 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
       date: (client.created_at || '').slice(0, 10),
       client,
       detail: getClientServices(client).map((s) => SERVICE_LABELS[s] || s).join(', ') || '—',
-      value: client.contract_value ?? null,
+      // Bug fixed 2026-12-28 (owner report: this feed's "Value" column showed the EXPECTED
+      // figure, not what was actually paid): contract_value is the client's recurring monthly
+      // retainer, not a payment amount at all — same mistake fixed in employeeStats above for the
+      // Achieved/Target totals. Actual paid = due_value ("Total Contract Value" at registration)
+      // minus remaining_value (whatever of that is still outstanding), same convention as
+      // ClientDashboard's "Fully Paid"/"Pending Payment" badge. Falls back to the old reading only
+      // for a New Client registered before due_value/remaining_value existed on this record.
+      value:
+        client.due_value != null
+          ? Math.max(0, Number(client.due_value) - Number(client.remaining_value ?? 0))
+          : client.contract_value ?? null,
       recordedByUserId: client.am_renewal_registered_by ?? null,
     }));
     const percentageRows: CombinedAchievementRow[] = amRenewalPercentageAgreements.map((event) => {
@@ -1259,15 +1269,22 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
         achievedByEmployee.set(e.recorded_by, (achievedByEmployee.get(e.recorded_by) || 0) + e.added_value);
       });
 
-    // Owner's 2026-12-05 request: a brand-new client's FULL value counts toward the registering
-    // AM's "Achieved" figure here too — renewal payments, Upsells and New Client registrations are
-    // all a financial result the same way, so all three get summed into the same total per AM.
-    // Unlike the Upsell case above (added_value — a delta on top of an existing base), a New
-    // Client has no earlier base to avoid double-counting against, so its own full contract/
-    // renewal value is what's credited, same date range (matched against the client's own
-    // created_at/registration date, same field amRenewalNewClientEvents already uses) and the
-    // same visibility scoping (against am_renewal_registered_by, the actual registering AM, not
-    // am_agent_id, which can differ when a client was later reassigned).
+    // Owner's 2026-12-05 request: a brand-new client's value counts toward the registering AM's
+    // "Achieved" figure here too — renewal payments, Upsells and New Client registrations are all
+    // a financial result the same way, so all three get summed into the same total per AM.
+    //
+    // Bug fixed 2026-12-28 (owner report: this screen's Achieved total/percentage never matched
+    // its Target, specifically whenever a New Client registration was in range): this used to
+    // credit `contract_value` — the client's recurring MONTHLY RETAINER figure (see "Monthly
+    // Retainer" in ClientRegistrationModal.tsx), i.e. what the AM is EXPECTED to eventually
+    // collect — not what was actually paid at registration. The actual amount already paid is
+    // `due_value` (ClientRegistrationModal's "Total Contract Value" field — the full signed
+    // engagement value) minus `remaining_value` (its "Remaining Amount" field — whatever of that
+    // is still outstanding); ClientDashboard's own "Fully Paid" vs "Pending Payment" badge already
+    // treats a null/0 remaining_value as nothing outstanding, so this follows the same convention.
+    // Falls back to the old contract_value/renewal_value reading only for a New Client registered
+    // before due_value/remaining_value existed on this record (so historical Achieved totals for
+    // old rows don't suddenly drop to 0).
     clients
       .filter(
         (c) =>
@@ -1278,7 +1295,10 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
       )
       .forEach((c) => {
         const registeredBy = c.am_renewal_registered_by as string;
-        const value = Number(c.contract_value ?? c.renewal_value ?? 0);
+        const value =
+          c.due_value != null
+            ? Math.max(0, Number(c.due_value) - Number(c.remaining_value ?? 0))
+            : Number(c.contract_value ?? c.renewal_value ?? 0);
         if (!Number.isNaN(value) && value > 0) {
           achievedByEmployee.set(registeredBy, (achievedByEmployee.get(registeredBy) || 0) + value);
         }
