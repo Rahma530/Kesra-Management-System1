@@ -56,6 +56,7 @@ import { getRenewalTeamSize as getRenewalTeamSizeSafe } from '../lib/renewalTeam
 // .from() calls actually throw), so every catch block in this file was discarding the real
 // server-side error message and showing only its generic fallback instead. See errorMessage.ts.
 import { getErrorMessage } from '../lib/errorMessage';
+import { actualPaidAtRegistration } from '../lib/clientPayment';
 
 // Every ServiceType that participates in the Team Size formula at all (i.e. every one of them —
 // a service missing a row just means +0, same as branding/graphic_design/moderation today).
@@ -889,17 +890,30 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   // actually paid.
   const latestConfirmedSequence = (client: ClientRecord) => client.renewal_history_count ?? 0;
 
-  const paidForCycle = (client: ClientRecord) => {
-    // Due rows represent the UPCOMING, not-yet-confirmed cycle — which, per the comment above, can
-    // never have a payment on file yet (paying it immediately confirms it, moving it out of "due").
-    // Only the Achievements tab needs a real figure here: how much was actually paid toward the
-    // client's latest CONFIRMED cycle.
-    if (activeSubTab !== 'achievements') return 0;
+  // Actual amount paid toward a client's latest CONFIRMED renewal cycle — full OR partial, same
+  // "full or partial payment" membership rule achievedClients below already uses. Tab-independent
+  // on purpose (see paidForCycle just below, which wraps this with a tab gate for a DIFFERENT,
+  // narrower need): combinedAchievementRows' useMemo (2026-12-28 bug fix) needs this real figure
+  // regardless of which sub-tab happens to be selected when it runs, since it's a freestanding feed
+  // of its own, not tied to rendering the Due/Achievements shared table below.
+  const paidForConfirmedCycle = (client: ClientRecord) => {
     const seq = latestConfirmedSequence(client);
     if (seq === 0) return 0;
     return (paymentsByClientId.get(client.id) || [])
       .filter((p) => p.renewal_sequence === seq)
       .reduce((sum, p) => sum + p.amount_paid, 0);
+  };
+
+  const paidForCycle = (client: ClientRecord) => {
+    // Due rows represent the UPCOMING, not-yet-confirmed cycle — which, per the comment above, can
+    // never have a payment on file yet (paying it immediately confirms it, moving it out of "due").
+    // Only the Achievements tab needs a real figure here: how much was actually paid toward the
+    // client's latest CONFIRMED cycle. This gate only matters because this function backs the
+    // Due/Achievements shared render path (rows.map below), which reuses the same cell code for
+    // both tabs — without it, a Due row would wrongly show the PREVIOUS, already-completed
+    // cycle's paid amount instead of 0 for its own not-yet-started cycle.
+    if (activeSubTab !== 'achievements') return 0;
+    return paidForConfirmedCycle(client);
   };
 
   // Used only to decide Achievements membership now (see dueClients below for why Due no longer
@@ -1040,25 +1054,9 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   const effectiveRenewalValue = (client: ClientRecord): number | null =>
     client.renewal_value ?? client.contract_value ?? null;
 
-  // Actual amount paid at New Client registration (as opposed to the recurring Monthly Retainer
-  // figure, `contract_value` — what the AM is EXPECTED to eventually collect each cycle, not what
-  // was actually paid up front). Real paid = due_value ("Total Contract Value" at registration)
-  // minus remaining_value (whatever of that is still outstanding) — same convention as
-  // ClientDashboard's own "Fully Paid"/"Pending Payment" badge, which treats a null/0
-  // remaining_value as nothing outstanding. Falls back to contract_value/renewal_value only for a
-  // New Client registered before due_value/remaining_value existed on this record, so historical
-  // rows don't suddenly read 0.
-  //
-  // Bug fixed 2026-12-28 (owner report, round 2): this was already fixed in the Achieved
-  // summary/combined feed's Value column (2026-12-28, round 1), but the New Client tab's OWN
-  // list (desktop table + mobile cards below) still read contract_value directly under its
-  // "Contract Value" column — same underlying mistake, different spot. Pulled out into one
-  // shared helper so every place this client's "how much did they actually pay" is shown reads
-  // the same number, instead of re-deriving (and risking re-breaking) it in each spot.
-  const actualPaidAtRegistration = (client: ClientRecord): number =>
-    client.due_value != null
-      ? Math.max(0, Number(client.due_value) - Number(client.remaining_value ?? 0))
-      : Number(client.contract_value ?? client.renewal_value ?? 0);
+  // Actual amount paid at New Client registration — see lib/clientPayment.ts's
+  // actualPaidAtRegistration (now shared with SalesPortalView.tsx's "Total Contract Value" card,
+  // which had this exact same contract_value-vs-actual-paid mistake, found 2026-12-28 too).
 
   const effectiveDurationMonths = (client: ClientRecord): number | null =>
     latestDuration(client) ?? client.contract_duration_months ?? null;
@@ -1176,7 +1174,14 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
         date: (latestPayment?.payment_date || latestEvent?.actual_renewal_date || client.renewal_date || '').slice(0, 10),
         client,
         detail: `Renewal #${seq}`,
-        value: effectiveRenewalValue(client),
+        // Bug fixed 2026-12-28 (round 3 — owner audit request): used to show
+        // effectiveRenewalValue(client), the full AGREED renewal value for this cycle, even
+        // though achievedClients explicitly includes a renewal paid only PARTIALLY ("full or
+        // partial payment", owner's rule above) — so a client who'd only paid part of this
+        // cycle's renewal showed the full target here, same class of mistake as the New Client
+        // bug fixed earlier today. paidForConfirmedCycle is the real amount paid toward this
+        // exact confirmed cycle, partial or full.
+        value: paidForConfirmedCycle(client),
         recordedByUserId: latestPayment?.recorded_by ?? latestEvent?.recorded_by ?? null,
       };
     });
@@ -1604,12 +1609,22 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
               actually means something for that tab's own rows (see achievedClients/
               amRenewalUpsellEvents/amRenewalNewClientEvents below) — only the label here is
               generic now instead of "Due from/to", since the same control means something
-              different depending on which tab is open. */}
+              different depending on which tab is open.
+              Bug fixed 2026-12-28 (owner report: the range didn't show on the "Achievements" tab)
+              — this condition was still keyed to the OLD sub-tab names from before the 2026-12-05
+              reorganization: 'achievements' is actually today's "Renewal" tab, and the combined
+              feed the owner means by "Achievements" is 'all_achievements', which was missing here
+              entirely. 'performance' (Team Performance) was missing too, even though that tab
+              already reads this same range (see the "Achieved and Target for: ..." line below) —
+              it just couldn't be changed from there. Added both so every tab really does carry
+              this filter now, not just most of them. */}
           {(activeSubTab === 'due' ||
             activeSubTab === 'achievements' ||
+            activeSubTab === 'all_achievements' ||
             activeSubTab === 'new_client' ||
             activeSubTab === 'upsell' ||
-            activeSubTab === 'percentage') && (
+            activeSubTab === 'percentage' ||
+            activeSubTab === 'performance') && (
             <>
               <label className="flex flex-col text-[10px] text-stone-500">
                 From

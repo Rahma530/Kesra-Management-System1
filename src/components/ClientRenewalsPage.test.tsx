@@ -198,6 +198,23 @@ describe('ClientRenewalsPage — sub-tab segmented control', () => {
     expect(screen.getByText('Team Performance')).toBeInTheDocument();
   });
 
+  // Bug fixed 2026-12-28 (owner report: the shared From/To date-range filter didn't show on the
+  // "Achievements" tab): the visibility condition was still keyed to the sub-tabs' OLD internal
+  // names from before the 2026-12-05 reorganization — 'all_achievements' (today's "Achievements"
+  // button) and 'performance' (Team Performance, which already reads this same range) were both
+  // missing from it, so switching to either tab hid the From/To inputs entirely.
+  it('shows the shared From/To date-range filter on every sub-tab, including Achievements and Team Performance', () => {
+    renderPage({ currentUser: user({ id: 'lead1', role: 'am_team_lead' }) });
+    // Default tab ("Due") already had the filter before this fix.
+    expect(screen.getByLabelText('From')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Achievements \(/ }));
+    expect(screen.getByLabelText('From')).toBeInTheDocument();
+    expect(screen.getByLabelText('To')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Team Performance' }));
+    expect(screen.getByLabelText('From')).toBeInTheDocument();
+    expect(screen.getByLabelText('To')).toBeInTheDocument();
+  });
+
   it('the "Achievements" combined tab\'s count sums renewals + upsells + new-client events + percentage agreements', () => {
     const clients = [
       client({ id: 'c1', name: 'Renewed Client', renewal_history_count: 1 }),
@@ -274,6 +291,28 @@ describe('ClientRenewalsPage — sub-tab segmented control', () => {
     // jsdom renders both the desktop table and the mobile cards, so '3,000' shows up twice here.
     expect(screen.getAllByText('3,000').length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText('1,200')).not.toBeInTheDocument();
+  });
+
+  it('credits a PARTIALLY-paid renewal\'s ACTUAL PAID amount, not the full agreed renewal_value, in the combined Value column (round 3 — owner audit request)', () => {
+    const clients = [
+      client({
+        id: 'c3',
+        name: 'Partial Payer',
+        renewal_history_count: 1,
+        renewal_value: 5000,
+      }),
+    ];
+    const clientRenewalPayments = [
+      payment({ id: 'p-partial', client_id: 'c3', renewal_sequence: 1, amount_paid: 2000, payment_date: '2026-12-10' }),
+    ];
+    renderPage({ clients, clientRenewalPayments, currentUser: user({ id: 'agent1', role: 'am_agent' }) });
+
+    fireEvent.click(screen.getByText(/^Achievements \(/));
+    // The combined feed's single "Value" column must show what was actually paid toward this
+    // cycle (2,000 — a partial payment), never the full agreed renewal_value (5,000) — the same
+    // class of mistake as the New Client bug above, but for a Renewal row instead.
+    expect(screen.getAllByText('2,000').length).toBeGreaterThan(0);
+    expect(screen.queryByText('5,000')).not.toBeInTheDocument();
   });
 });
 

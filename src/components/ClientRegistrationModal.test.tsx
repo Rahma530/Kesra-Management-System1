@@ -289,6 +289,53 @@ describe('ClientRegistrationModal — renewal date auto-calculation', () => {
   });
 });
 
+// Updated 2026-12-28 (owner request): "Actual Payment" is now a real, stored, EDITABLE field (it
+// started as a read-only live preview earlier the same day, then the owner asked for a separate
+// field she can fill by hand or let auto-compute) — defaults live to
+// Total Contract Value - Remaining Amount (same formula as lib/clientPayment.ts's
+// actualPaidAtRegistration), but stops auto-following the moment the AM types into it directly,
+// and is submitted as its own `actual_payment` field.
+describe('ClientRegistrationModal — "Actual Payment" field (auto-filled, overridable)', () => {
+  it('starts blank, with no default until Total Contract Value or Remaining Amount is touched', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    expect((screen.getByPlaceholderText('e.g. 3000') as HTMLInputElement).value).toBe('');
+  });
+
+  it('auto-fills from Total Contract Value minus Remaining Amount live as either field changes', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    const dueValueInput = screen.getByPlaceholderText('e.g. 60000');
+    fireEvent.change(dueValueInput, { target: { value: '5000' } });
+    // Remaining Amount still blank/0 — treated as nothing outstanding, so the full due_value shows.
+    expect((screen.getByPlaceholderText('e.g. 3000') as HTMLInputElement).value).toBe('5000');
+    fireEvent.change(screen.getByPlaceholderText('e.g. 15000'), { target: { value: '2000' } });
+    expect((screen.getByPlaceholderText('e.g. 3000') as HTMLInputElement).value).toBe('3000');
+  });
+
+  it('never goes negative, even if Remaining Amount is mistakenly typed larger than Total Contract Value', () => {
+    render(<ClientRegistrationModal {...baseProps()} />);
+    fireEvent.change(screen.getByPlaceholderText('e.g. 60000'), { target: { value: '1000' } });
+    fireEvent.change(screen.getByPlaceholderText('e.g. 15000'), { target: { value: '1500' } });
+    expect((screen.getByPlaceholderText('e.g. 3000') as HTMLInputElement).value).toBe('0');
+  });
+
+  it('stops auto-following once the AM types into it directly, and submits that manual value', () => {
+    const onSubmit = vi.fn().mockResolvedValue(undefined);
+    render(<ClientRegistrationModal {...baseProps({ onSubmit })} />);
+    fillRequiredFields();
+    fireEvent.change(screen.getByPlaceholderText('e.g. 60000'), { target: { value: '5000' } });
+    fireEvent.change(screen.getByPlaceholderText('e.g. 15000'), { target: { value: '2000' } });
+    expect((screen.getByPlaceholderText('e.g. 3000') as HTMLInputElement).value).toBe('3000');
+    // AM manually overrides the auto-filled default (e.g. a discount applied after the fact).
+    fireEvent.change(screen.getByPlaceholderText('e.g. 3000'), { target: { value: '2500' } });
+    // Further changes to Total Contract Value/Remaining Amount no longer move it.
+    fireEvent.change(screen.getByPlaceholderText('e.g. 60000'), { target: { value: '9000' } });
+    expect((screen.getByPlaceholderText('e.g. 3000') as HTMLInputElement).value).toBe('2500');
+
+    submitForm();
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ actual_payment: 2500 }), null, false);
+  });
+});
+
 describe('ClientRegistrationModal — prefillFrom ("same data" quick action)', () => {
   it('pre-fills identity/classification/services from an existing client but never the contract value, dates, or renewal date', () => {
     const existing = {
@@ -307,10 +354,16 @@ describe('ClientRegistrationModal — prefillFrom ("same data" quick action)', (
     expect(screen.getByDisplayValue('Existing Client (نسخة)')).toBeInTheDocument();
     expect(screen.getByDisplayValue('Mona')).toBeInTheDocument();
     expect(screen.getByDisplayValue('https://existing.com')).toBeInTheDocument();
-    // Contract value field should still be blank (not copied from the existing client). Two
-    // inputs share the "e.g. 60000" placeholder (Contract Value and Remaining Value) — both must
-    // be blank.
-    const moneyInputs = screen.getAllByPlaceholderText('e.g. 60000') as HTMLInputElement[];
+    // Contract value fields should still be blank (not copied from the existing client): Total
+    // Contract Value ("e.g. 60000"), Remaining Amount ("e.g. 15000", changed 2026-12-28 from the
+    // same "e.g. 60000" placeholder it used to share with Total Contract Value above it), and
+    // Actual Payment ("e.g. 3000", added 2026-12-28).
+    const moneyInputs = [
+      ...screen.getAllByPlaceholderText('e.g. 60000'),
+      ...screen.getAllByPlaceholderText('e.g. 15000'),
+      ...screen.getAllByPlaceholderText('e.g. 3000'),
+    ] as HTMLInputElement[];
+    expect(moneyInputs.length).toBe(3);
     moneyInputs.forEach((input) => expect(input.value).toBe(''));
   });
 });

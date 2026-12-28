@@ -40,6 +40,11 @@ interface ClientRegistrationModalProps {
       contract_value: number;
       due_value?: number;
       remaining_value?: number;
+      // Owner's 2026-12-28 request: a real, stored actual-paid figure. Defaults to
+      // due_value - remaining_value live as either is typed, but the AM can override it before
+      // submitting — see the Actual Payment field below and lib/clientPayment.ts's
+      // actualPaidAtRegistration, which prefers this over the derivation whenever it's set.
+      actual_payment?: number;
       start_date: string;
       contract_duration_months?: number;
       renewal_date: string;
@@ -70,6 +75,13 @@ const addMonths = (dateStr: string, months: number): string => {
   d.setMonth(d.getMonth() + months);
   return d.toISOString().split('T')[0];
 };
+
+// Same formula as lib/clientPayment.ts's actualPaidAtRegistration's due_value/remaining_value
+// branch — kept separate since this one works off the raw '' | number draft state the two inputs
+// use, before either is a real ClientRecord. '' (Total Contract Value not filled in yet) means
+// there's nothing to derive from yet.
+const deriveActualPayment = (due: number | '', remaining: number | ''): number | '' =>
+  due === '' ? '' : Math.max(0, Number(due) - Number(remaining || 0));
 
 const SECTOR_OPTIONS: ClientSector[] = ['E-Commerce', 'Service'];
 const INDUSTRY_OPTIONS = ['عطور/بخور', 'عبايات', 'أحذية وشنط', 'أخرى'];
@@ -111,6 +123,11 @@ export const ClientRegistrationModal: React.FC<ClientRegistrationModalProps> = (
   const [contractValue, setContractValue] = useState<number | ''>('');
   const [dueValue, setDueValue] = useState<number | ''>('');
   const [remainingValue, setRemainingValue] = useState<number | ''>('');
+  // Owner's 2026-12-28 request: a real, stored Actual Payment field — defaults to
+  // dueValue - remainingValue live (see the two onChange handlers below), same "touched" pattern
+  // as renewalDateTouched: once the AM types into this field directly, it stops auto-following.
+  const [actualPayment, setActualPayment] = useState<number | ''>('');
+  const [actualPaymentTouched, setActualPaymentTouched] = useState(false);
   const [startDate, setStartDate] = useState(new Date().toISOString().split('T')[0]);
   const [contractDurationMonths, setContractDurationMonths] = useState<number | ''>('');
   const [renewalDate, setRenewalDate] = useState(addOneYear(new Date().toISOString().split('T')[0]));
@@ -189,6 +206,7 @@ export const ClientRegistrationModal: React.FC<ClientRegistrationModalProps> = (
           contract_value: contractValue ? Number(contractValue) : 0,
           due_value: dueValue === '' ? undefined : Number(dueValue),
           remaining_value: remainingValue === '' ? undefined : Number(remainingValue),
+          actual_payment: actualPayment === '' ? undefined : Number(actualPayment),
           start_date: startDate,
           contract_duration_months: contractDurationMonths === '' ? undefined : Number(contractDurationMonths),
           renewal_date: renewalDate,
@@ -576,7 +594,11 @@ export const ClientRegistrationModal: React.FC<ClientRegistrationModalProps> = (
                 <input
                   type="number"
                   value={dueValue}
-                  onChange={(e) => setDueValue(e.target.value === '' ? '' : Number(e.target.value))}
+                  onChange={(e) => {
+                    const value = e.target.value === '' ? '' : Number(e.target.value);
+                    setDueValue(value);
+                    if (!actualPaymentTouched) setActualPayment(deriveActualPayment(value, remainingValue));
+                  }}
                   placeholder="e.g. 60000"
                   className="w-full pl-9 pr-3 py-2.5 rounded-xl text-sm transition-all focus:outline-none focus:ring-1 focus:ring-purple-400"
                   style={{
@@ -683,8 +705,17 @@ export const ClientRegistrationModal: React.FC<ClientRegistrationModalProps> = (
                 <input
                   type="number"
                   value={remainingValue}
-                  onChange={(e) => setRemainingValue(e.target.value === '' ? '' : Number(e.target.value))}
-                  placeholder="e.g. 60000"
+                  onChange={(e) => {
+                    const value = e.target.value === '' ? '' : Number(e.target.value);
+                    setRemainingValue(value);
+                    if (!actualPaymentTouched) setActualPayment(deriveActualPayment(dueValue, value));
+                  }}
+                  // Fixed 2026-12-28 (owner feedback: this placeholder copy-pasted the "Total
+                  // Contract Value" field's own "e.g. 60000" example, which reads as if the whole
+                  // contract were still outstanding and adds to the confusion between this field
+                  // and Monthly Retainer — a smaller example makes clear this is normally only
+                  // PART of the Total Contract Value above.
+                  placeholder="e.g. 15000"
                   className="w-full pl-9 pr-3 py-2.5 rounded-xl text-sm transition-all focus:outline-none focus:ring-1 focus:ring-purple-400"
                   style={{
                     background: 'rgba(10, 10, 13, 0.8)',
@@ -693,6 +724,40 @@ export const ClientRegistrationModal: React.FC<ClientRegistrationModalProps> = (
                   }}
                 />
               </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold mb-1.5" style={{ color: 'var(--lilac)' }}>
+                Actual Payment (optional)
+              </label>
+              <div className="relative">
+                <DollarSign className="w-4 h-4 absolute left-3 top-3 text-stone-400 pointer-events-none" />
+                <input
+                  type="number"
+                  value={actualPayment}
+                  onChange={(e) => {
+                    setActualPaymentTouched(true);
+                    setActualPayment(e.target.value === '' ? '' : Number(e.target.value));
+                  }}
+                  placeholder="e.g. 3000"
+                  className="w-full pl-9 pr-3 py-2.5 rounded-xl text-sm transition-all focus:outline-none focus:ring-1 focus:ring-purple-400"
+                  style={{
+                    background: 'rgba(10, 10, 13, 0.8)',
+                    border: '1px solid var(--border-soft)',
+                    color: 'var(--white)',
+                  }}
+                />
+              </div>
+              {/* Owner's 2026-12-28 request: a real, STORED field (not just a display-only preview
+                  as this was before) — defaults live to Total Contract Value - Remaining Amount
+                  (same formula as lib/clientPayment.ts's actualPaidAtRegistration), but the AM can
+                  type over it before submitting if the real paid amount needs to differ. Once the
+                  AM touches this field directly, it stops auto-following the other two. */}
+              <p className="text-[11px] mt-1" style={{ color: 'var(--text-muted, #a0a0a8)' }}>
+                {actualPaymentTouched
+                  ? 'Entered manually — won\u2019t auto-update from the fields above.'
+                  : 'Auto-filled from Total Contract Value \u2212 Remaining Amount; edit it if the real paid amount differs.'}
+              </p>
             </div>
 
             <div>
