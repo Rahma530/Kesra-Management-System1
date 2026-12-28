@@ -684,7 +684,12 @@ export const ClientRegistrationModal: React.FC<ClientRegistrationModalProps> = (
                   type="number"
                   value={remainingValue}
                   onChange={(e) => setRemainingValue(e.target.value === '' ? '' : Number(e.target.value))}
-                  placeholder="e.g. 60000"
+                  // Fixed 2026-12-28 (owner feedback: this placeholder copy-pasted the "Total
+                  // Contract Value" field's own "e.g. 60000" example, which reads as if the whole
+                  // contract were still outstanding and adds to the confusion between this field
+                  // and Monthly Retainer — a smaller example makes clear this is normally only
+                  // PART of the Total Contract Value above.
+                  placeholder="e.g. 15000"
                   className="w-full pl-9 pr-3 py-2.5 rounded-xl text-sm transition-all focus:outline-none focus:ring-1 focus:ring-purple-400"
                   style={{
                     background: 'rgba(10, 10, 13, 0.8)',
