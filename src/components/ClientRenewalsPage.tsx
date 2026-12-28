@@ -890,17 +890,30 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   // actually paid.
   const latestConfirmedSequence = (client: ClientRecord) => client.renewal_history_count ?? 0;
 
-  const paidForCycle = (client: ClientRecord) => {
-    // Due rows represent the UPCOMING, not-yet-confirmed cycle — which, per the comment above, can
-    // never have a payment on file yet (paying it immediately confirms it, moving it out of "due").
-    // Only the Achievements tab needs a real figure here: how much was actually paid toward the
-    // client's latest CONFIRMED cycle.
-    if (activeSubTab !== 'achievements') return 0;
+  // Actual amount paid toward a client's latest CONFIRMED renewal cycle — full OR partial, same
+  // "full or partial payment" membership rule achievedClients below already uses. Tab-independent
+  // on purpose (see paidForCycle just below, which wraps this with a tab gate for a DIFFERENT,
+  // narrower need): combinedAchievementRows' useMemo (2026-12-28 bug fix) needs this real figure
+  // regardless of which sub-tab happens to be selected when it runs, since it's a freestanding feed
+  // of its own, not tied to rendering the Due/Achievements shared table below.
+  const paidForConfirmedCycle = (client: ClientRecord) => {
     const seq = latestConfirmedSequence(client);
     if (seq === 0) return 0;
     return (paymentsByClientId.get(client.id) || [])
       .filter((p) => p.renewal_sequence === seq)
       .reduce((sum, p) => sum + p.amount_paid, 0);
+  };
+
+  const paidForCycle = (client: ClientRecord) => {
+    // Due rows represent the UPCOMING, not-yet-confirmed cycle — which, per the comment above, can
+    // never have a payment on file yet (paying it immediately confirms it, moving it out of "due").
+    // Only the Achievements tab needs a real figure here: how much was actually paid toward the
+    // client's latest CONFIRMED cycle. This gate only matters because this function backs the
+    // Due/Achievements shared render path (rows.map below), which reuses the same cell code for
+    // both tabs — without it, a Due row would wrongly show the PREVIOUS, already-completed
+    // cycle's paid amount instead of 0 for its own not-yet-started cycle.
+    if (activeSubTab !== 'achievements') return 0;
+    return paidForConfirmedCycle(client);
   };
 
   // Used only to decide Achievements membership now (see dueClients below for why Due no longer
@@ -1161,7 +1174,14 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
         date: (latestPayment?.payment_date || latestEvent?.actual_renewal_date || client.renewal_date || '').slice(0, 10),
         client,
         detail: `Renewal #${seq}`,
-        value: effectiveRenewalValue(client),
+        // Bug fixed 2026-12-28 (round 3 — owner audit request): used to show
+        // effectiveRenewalValue(client), the full AGREED renewal value for this cycle, even
+        // though achievedClients explicitly includes a renewal paid only PARTIALLY ("full or
+        // partial payment", owner's rule above) — so a client who'd only paid part of this
+        // cycle's renewal showed the full target here, same class of mistake as the New Client
+        // bug fixed earlier today. paidForConfirmedCycle is the real amount paid toward this
+        // exact confirmed cycle, partial or full.
+        value: paidForConfirmedCycle(client),
         recordedByUserId: latestPayment?.recorded_by ?? latestEvent?.recorded_by ?? null,
       };
     });

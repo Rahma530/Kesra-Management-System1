@@ -292,6 +292,28 @@ describe('ClientRenewalsPage — sub-tab segmented control', () => {
     expect(screen.getAllByText('3,000').length).toBeGreaterThanOrEqual(2);
     expect(screen.queryByText('1,200')).not.toBeInTheDocument();
   });
+
+  it('credits a PARTIALLY-paid renewal\'s ACTUAL PAID amount, not the full agreed renewal_value, in the combined Value column (round 3 — owner audit request)', () => {
+    const clients = [
+      client({
+        id: 'c3',
+        name: 'Partial Payer',
+        renewal_history_count: 1,
+        renewal_value: 5000,
+      }),
+    ];
+    const clientRenewalPayments = [
+      payment({ id: 'p-partial', client_id: 'c3', renewal_sequence: 1, amount_paid: 2000, payment_date: '2026-12-10' }),
+    ];
+    renderPage({ clients, clientRenewalPayments, currentUser: user({ id: 'agent1', role: 'am_agent' }) });
+
+    fireEvent.click(screen.getByText(/^Achievements \(/));
+    // The combined feed's single "Value" column must show what was actually paid toward this
+    // cycle (2,000 — a partial payment), never the full agreed renewal_value (5,000) — the same
+    // class of mistake as the New Client bug above, but for a Renewal row instead.
+    expect(screen.getAllByText('2,000').length).toBeGreaterThan(0);
+    expect(screen.queryByText('5,000')).not.toBeInTheDocument();
+  });
 });
 
 const contract = {
