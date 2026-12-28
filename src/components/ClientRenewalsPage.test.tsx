@@ -198,6 +198,23 @@ describe('ClientRenewalsPage — sub-tab segmented control', () => {
     expect(screen.getByText('Team Performance')).toBeInTheDocument();
   });
 
+  // Bug fixed 2026-12-28 (owner report: the shared From/To date-range filter didn't show on the
+  // "Achievements" tab): the visibility condition was still keyed to the sub-tabs' OLD internal
+  // names from before the 2026-12-05 reorganization — 'all_achievements' (today's "Achievements"
+  // button) and 'performance' (Team Performance, which already reads this same range) were both
+  // missing from it, so switching to either tab hid the From/To inputs entirely.
+  it('shows the shared From/To date-range filter on every sub-tab, including Achievements and Team Performance', () => {
+    renderPage({ currentUser: user({ id: 'lead1', role: 'am_team_lead' }) });
+    // Default tab ("Due") already had the filter before this fix.
+    expect(screen.getByLabelText('From')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^Achievements \(/ }));
+    expect(screen.getByLabelText('From')).toBeInTheDocument();
+    expect(screen.getByLabelText('To')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Team Performance' }));
+    expect(screen.getByLabelText('From')).toBeInTheDocument();
+    expect(screen.getByLabelText('To')).toBeInTheDocument();
+  });
+
   it('the "Achievements" combined tab\'s count sums renewals + upsells + new-client events + percentage agreements', () => {
     const clients = [
       client({ id: 'c1', name: 'Renewed Client', renewal_history_count: 1 }),
