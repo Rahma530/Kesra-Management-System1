@@ -172,6 +172,21 @@ describe('ClientRenewalsPage — Due vs. Renewal (Achievements) classification',
   });
 });
 
+// Bug fixed 2026-12-28 (owner report: the "All Services" filter dropdown shown above the client
+// list — on every sub-tab, Upsell included — was missing real services, specifically Moderation):
+// CORE_SERVICE_FILTERS had gone stale and was never updated when 'branding' and later
+// 'moderation' (2026-12-03) were promoted into real ServiceTypes elsewhere in the app.
+describe('ClientRenewalsPage — "All Services" filter dropdown', () => {
+  it('lists every real service, including Moderation and Branding (not just the original 3 core services)', () => {
+    renderPage({ currentUser: user({ id: 'agent1', role: 'am_agent' }) });
+    const serviceSelect = screen.getByDisplayValue('All Services') as HTMLSelectElement;
+    const optionLabels = Array.from(serviceSelect.options).map((o) => o.textContent);
+    expect(optionLabels).toEqual(
+      expect.arrayContaining(['SEO', 'Social Media', 'Media Buying', 'Moderation', 'Branding'])
+    );
+  });
+});
+
 describe('ClientRenewalsPage — sub-tab segmented control', () => {
   it('"Team Performance" tab is only offered to management/team-lead roles, not a plain agent', () => {
     renderPage({ currentUser: user({ id: 'agent1', role: 'am_agent' }) });

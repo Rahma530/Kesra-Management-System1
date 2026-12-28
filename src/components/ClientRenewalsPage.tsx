@@ -339,7 +339,22 @@ const DURATION_OPTIONS: { value: 1 | 3 | 6 | 12; label: string }[] = [
   { value: 12, label: '1 year' },
 ];
 
-const CORE_SERVICE_FILTERS: ServiceType[] = ['seo', 'social_media', 'media_buying', 'interface', 'creation'];
+// Bug fixed 2026-12-28 (owner report: the "All Services" filter dropdown above the client list
+// didn't show every real service — specifically Moderation was missing): this list went stale —
+// it was never updated when 'branding' and later 'moderation' (2026-12-03) were promoted into
+// real, toggle-able ServiceTypes in CLIENT_SERVICE_OPTIONS/clientServices.ts. Mirrors that file's
+// own list minus 'comprehensive' (not a real service, just a bundle shortcut) and 'graphic_design'
+// (a baseline every single client has — see clientServices.ts — so filtering by it would always
+// match 100% of clients and has no filtering value).
+const CORE_SERVICE_FILTERS: ServiceType[] = [
+  'seo',
+  'social_media',
+  'media_buying',
+  'interface',
+  'creation',
+  'branding',
+  'moderation',
+];
 
 interface ClientRenewalsPageProps {
   clients: ClientRecord[];
