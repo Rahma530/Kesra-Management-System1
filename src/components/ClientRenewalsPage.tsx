@@ -1040,6 +1040,26 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   const effectiveRenewalValue = (client: ClientRecord): number | null =>
     client.renewal_value ?? client.contract_value ?? null;
 
+  // Actual amount paid at New Client registration (as opposed to the recurring Monthly Retainer
+  // figure, `contract_value` — what the AM is EXPECTED to eventually collect each cycle, not what
+  // was actually paid up front). Real paid = due_value ("Total Contract Value" at registration)
+  // minus remaining_value (whatever of that is still outstanding) — same convention as
+  // ClientDashboard's own "Fully Paid"/"Pending Payment" badge, which treats a null/0
+  // remaining_value as nothing outstanding. Falls back to contract_value/renewal_value only for a
+  // New Client registered before due_value/remaining_value existed on this record, so historical
+  // rows don't suddenly read 0.
+  //
+  // Bug fixed 2026-12-28 (owner report, round 2): this was already fixed in the Achieved
+  // summary/combined feed's Value column (2026-12-28, round 1), but the New Client tab's OWN
+  // list (desktop table + mobile cards below) still read contract_value directly under its
+  // "Contract Value" column — same underlying mistake, different spot. Pulled out into one
+  // shared helper so every place this client's "how much did they actually pay" is shown reads
+  // the same number, instead of re-deriving (and risking re-breaking) it in each spot.
+  const actualPaidAtRegistration = (client: ClientRecord): number =>
+    client.due_value != null
+      ? Math.max(0, Number(client.due_value) - Number(client.remaining_value ?? 0))
+      : Number(client.contract_value ?? client.renewal_value ?? 0);
+
   const effectiveDurationMonths = (client: ClientRecord): number | null =>
     latestDuration(client) ?? client.contract_duration_months ?? null;
 
@@ -1181,16 +1201,8 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
       client,
       detail: getClientServices(client).map((s) => SERVICE_LABELS[s] || s).join(', ') || '—',
       // Bug fixed 2026-12-28 (owner report: this feed's "Value" column showed the EXPECTED
-      // figure, not what was actually paid): contract_value is the client's recurring monthly
-      // retainer, not a payment amount at all — same mistake fixed in employeeStats above for the
-      // Achieved/Target totals. Actual paid = due_value ("Total Contract Value" at registration)
-      // minus remaining_value (whatever of that is still outstanding), same convention as
-      // ClientDashboard's "Fully Paid"/"Pending Payment" badge. Falls back to the old reading only
-      // for a New Client registered before due_value/remaining_value existed on this record.
-      value:
-        client.due_value != null
-          ? Math.max(0, Number(client.due_value) - Number(client.remaining_value ?? 0))
-          : client.contract_value ?? null,
+      // figure, not what was actually paid) — see actualPaidAtRegistration above.
+      value: actualPaidAtRegistration(client),
       recordedByUserId: client.am_renewal_registered_by ?? null,
     }));
     const percentageRows: CombinedAchievementRow[] = amRenewalPercentageAgreements.map((event) => {
@@ -1289,17 +1301,8 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
     // a financial result the same way, so all three get summed into the same total per AM.
     //
     // Bug fixed 2026-12-28 (owner report: this screen's Achieved total/percentage never matched
-    // its Target, specifically whenever a New Client registration was in range): this used to
-    // credit `contract_value` — the client's recurring MONTHLY RETAINER figure (see "Monthly
-    // Retainer" in ClientRegistrationModal.tsx), i.e. what the AM is EXPECTED to eventually
-    // collect — not what was actually paid at registration. The actual amount already paid is
-    // `due_value` (ClientRegistrationModal's "Total Contract Value" field — the full signed
-    // engagement value) minus `remaining_value` (its "Remaining Amount" field — whatever of that
-    // is still outstanding); ClientDashboard's own "Fully Paid" vs "Pending Payment" badge already
-    // treats a null/0 remaining_value as nothing outstanding, so this follows the same convention.
-    // Falls back to the old contract_value/renewal_value reading only for a New Client registered
-    // before due_value/remaining_value existed on this record (so historical Achieved totals for
-    // old rows don't suddenly drop to 0).
+    // its Target, specifically whenever a New Client registration was in range) — see
+    // actualPaidAtRegistration above.
     clients
       .filter(
         (c) =>
@@ -1310,10 +1313,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
       )
       .forEach((c) => {
         const registeredBy = c.am_renewal_registered_by as string;
-        const value =
-          c.due_value != null
-            ? Math.max(0, Number(c.due_value) - Number(c.remaining_value ?? 0))
-            : Number(c.contract_value ?? c.renewal_value ?? 0);
+        const value = actualPaidAtRegistration(c);
         if (!Number.isNaN(value) && value > 0) {
           achievedByEmployee.set(registeredBy, (achievedByEmployee.get(registeredBy) || 0) + value);
         }
@@ -2079,7 +2079,11 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                     </td>
                     <td className="p-3.5 text-stone-300 font-mono text-xs">{(client.created_at || '').slice(0, 10)}</td>
                     <td className="p-3.5 text-stone-300 text-xs">{servicesLabel}</td>
-                    <td className="p-3.5 text-stone-200 font-mono">{(client.contract_value ?? 0).toLocaleString()}</td>
+                    {/* Bug fixed 2026-12-28 (owner report, round 2): used to show contract_value
+                        (the recurring Monthly Retainer figure) directly — same mistake already
+                        fixed elsewhere on this screen for the Achieved summary/combined feed, just
+                        missed here. Now shows what was actually paid at registration. */}
+                    <td className="p-3.5 text-stone-200 font-mono">{actualPaidAtRegistration(client).toLocaleString()}</td>
                     <td className="p-3.5 text-stone-300 text-xs">
                       {isEditingPaymentChannel ? (
                         <div className="flex flex-col gap-1">
@@ -2203,7 +2207,9 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                   </div>
                   <div>
                     <div className="text-stone-500 text-[10px] uppercase tracking-wide">Contract Value</div>
-                    <div className="text-stone-200 font-mono">{(client.contract_value ?? 0).toLocaleString()}</div>
+                    {/* Bug fixed 2026-12-28 (owner report, round 2) — same fix as the desktop
+                        table above: shows what was actually paid, not the Monthly Retainer. */}
+                    <div className="text-stone-200 font-mono">{actualPaidAtRegistration(client).toLocaleString()}</div>
                   </div>
                   <div className="col-span-2">
                     <div className="text-stone-500 text-[10px] uppercase tracking-wide">Services</div>

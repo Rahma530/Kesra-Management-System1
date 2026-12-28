@@ -242,7 +242,12 @@ describe('ClientRenewalsPage — sub-tab segmented control', () => {
   // ("Remaining Amount") — here due_value=5000, remaining_value=2000, so actual paid=3000, which
   // must be both the combined feed's own "Value" column AND what the Achieved/Target summary sums
   // — contract_value (1200, a different, unrelated monthly-retainer figure) must appear nowhere.
-  it('credits a New Client registration\'s ACTUAL PAID amount (due_value - remaining_value), not its monthly-retainer contract_value, in both the combined Value column and the Achieved/Target summary', () => {
+  //
+  // Round 2 (owner report, same day): the "New Client" tab's OWN list (not just the combined
+  // Achievements feed) still showed contract_value directly under its "Contract Value" column —
+  // same underlying mistake, missed in round 1 because that fix only touched the combined feed
+  // and the Achieved summary. Covered here too, on both the desktop table and mobile cards.
+  it('credits a New Client registration\'s ACTUAL PAID amount (due_value - remaining_value), not its monthly-retainer contract_value, in the combined Value column, the Achieved/Target summary, AND the New Client tab\'s own list', () => {
     const clients = [
       client({
         id: 'c2',
@@ -260,6 +265,15 @@ describe('ClientRenewalsPage — sub-tab segmented control', () => {
     expect(screen.getAllByText('3,000').length).toBeGreaterThan(0);
     expect(screen.queryByText('1,200')).not.toBeInTheDocument();
     expect(screen.getByText('Achieved:').parentElement).toHaveTextContent('Achieved: 3,000');
+
+    // Don't use showEventTab here — it resets the From/To range, and those inputs aren't even
+    // present while the combined Achievements tab (just clicked above) is active; the default
+    // range already covers this client's 2026-12-05 registration, same as the Achievements
+    // assertions above, so just switch tabs directly.
+    fireEvent.click(screen.getByRole('button', { name: /^New Client \(/ }));
+    // jsdom renders both the desktop table and the mobile cards, so '3,000' shows up twice here.
+    expect(screen.getAllByText('3,000').length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText('1,200')).not.toBeInTheDocument();
   });
 });
 
