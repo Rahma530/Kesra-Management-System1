@@ -172,6 +172,21 @@ describe('ClientRenewalsPage — Due vs. Renewal (Achievements) classification',
   });
 });
 
+// Bug fixed 2026-12-28 (owner report: the "All Services" filter dropdown shown above the client
+// list — on every sub-tab, Upsell included — was missing real services, specifically Moderation):
+// CORE_SERVICE_FILTERS had gone stale and was never updated when 'branding' and later
+// 'moderation' (2026-12-03) were promoted into real ServiceTypes elsewhere in the app.
+describe('ClientRenewalsPage — "All Services" filter dropdown', () => {
+  it('lists every real service, including Moderation and Branding (not just the original 3 core services)', () => {
+    renderPage({ currentUser: user({ id: 'agent1', role: 'am_agent' }) });
+    const serviceSelect = screen.getByDisplayValue('All Services') as HTMLSelectElement;
+    const optionLabels = Array.from(serviceSelect.options).map((o) => o.textContent);
+    expect(optionLabels).toEqual(
+      expect.arrayContaining(['SEO', 'Social Media', 'Media Buying', 'Moderation', 'Branding'])
+    );
+  });
+});
+
 describe('ClientRenewalsPage — sub-tab segmented control', () => {
   it('"Team Performance" tab is only offered to management/team-lead roles, not a plain agent', () => {
     renderPage({ currentUser: user({ id: 'agent1', role: 'am_agent' }) });
@@ -227,7 +242,12 @@ describe('ClientRenewalsPage — sub-tab segmented control', () => {
   // ("Remaining Amount") — here due_value=5000, remaining_value=2000, so actual paid=3000, which
   // must be both the combined feed's own "Value" column AND what the Achieved/Target summary sums
   // — contract_value (1200, a different, unrelated monthly-retainer figure) must appear nowhere.
-  it('credits a New Client registration\'s ACTUAL PAID amount (due_value - remaining_value), not its monthly-retainer contract_value, in both the combined Value column and the Achieved/Target summary', () => {
+  //
+  // Round 2 (owner report, same day): the "New Client" tab's OWN list (not just the combined
+  // Achievements feed) still showed contract_value directly under its "Contract Value" column —
+  // same underlying mistake, missed in round 1 because that fix only touched the combined feed
+  // and the Achieved summary. Covered here too, on both the desktop table and mobile cards.
+  it('credits a New Client registration\'s ACTUAL PAID amount (due_value - remaining_value), not its monthly-retainer contract_value, in the combined Value column, the Achieved/Target summary, AND the New Client tab\'s own list', () => {
     const clients = [
       client({
         id: 'c2',
@@ -245,6 +265,15 @@ describe('ClientRenewalsPage — sub-tab segmented control', () => {
     expect(screen.getAllByText('3,000').length).toBeGreaterThan(0);
     expect(screen.queryByText('1,200')).not.toBeInTheDocument();
     expect(screen.getByText('Achieved:').parentElement).toHaveTextContent('Achieved: 3,000');
+
+    // Don't use showEventTab here — it resets the From/To range, and those inputs aren't even
+    // present while the combined Achievements tab (just clicked above) is active; the default
+    // range already covers this client's 2026-12-05 registration, same as the Achievements
+    // assertions above, so just switch tabs directly.
+    fireEvent.click(screen.getByRole('button', { name: /^New Client \(/ }));
+    // jsdom renders both the desktop table and the mobile cards, so '3,000' shows up twice here.
+    expect(screen.getAllByText('3,000').length).toBeGreaterThanOrEqual(2);
+    expect(screen.queryByText('1,200')).not.toBeInTheDocument();
   });
 });
 
@@ -406,6 +435,11 @@ describe('ClientRenewalsPage — registering sales events', () => {
   it.each([
     { choice: 'media_buying', core: ['seo', 'media_buying'], other: ['graphic_design'], addedService: 'media_buying', addedOther: null },
     { choice: 'custom:Newsletter', core: ['seo'], other: ['graphic_design', 'Newsletter'], addedService: null, addedOther: 'Newsletter' },
+    // Bug fixed 2026-12-28 (owner report: core services weren't selectable/didn't record right in
+    // Upsell): 'seo' is a service this client ALREADY has (openWorkflow's fixture) — picking it
+    // must still correctly record added_service: 'seo', not silently come back null the way the
+    // old before/after diff against the client's existing services used to.
+    { choice: 'seo', core: ['seo'], other: ['graphic_design'], addedService: 'seo', addedOther: null },
   ])('logs the added value and classifies the chosen service ($choice)', async ({ choice, core, other, addedService, addedOther }) => {
     const props = openWorkflow({ upsellServiceOptions: [catalogOption] });
     openRegisteredEvent('Upsell');
@@ -414,7 +448,10 @@ describe('ClientRenewalsPage — registering sales events', () => {
 
     fireEvent.click(save);
     expect(form.getByText('Select a service to add.')).toBeInTheDocument();
-    expect(form.queryByRole('option', { name: /^SEO$/i })).not.toBeInTheDocument();
+    // Bug fixed 2026-12-28: SEO (a service this client already has, per openWorkflow's fixture)
+    // must still be offered — an Upsell can legitimately be on an already-held service (e.g. more
+    // value on an existing SEO retainer), so the dropdown no longer excludes it.
+    expect(form.getByRole('option', { name: /^SEO$/i })).toBeInTheDocument();
     enter(form.getByLabelText('Add Service'), choice);
     fireEvent.click(save);
     expect(form.getByText('Enter the value this Upsell is adding.')).toBeInTheDocument();

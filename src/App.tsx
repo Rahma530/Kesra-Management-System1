@@ -9403,7 +9403,19 @@ export default function App() {
       };
       setClientUpsellEvents((prev) => [...prev, newEvent]);
     }
-    showNotification('Upsell recorded — remember to also update the contract/services via Edit Client if this is being applied now.');
+    // Owner's 2026-12-28 decision (see 20270267000000_upsell_syncs_new_service_to_client.sql):
+    // the picked service now lands on the client's actual record automatically — the RPC itself
+    // already wrote patch.services/patch.other_services onto public.clients, so mirror that same
+    // write into local state here too, rather than waiting for a full refetch. Found via a real
+    // case (client "Natural Glow") where a service was added via Edit Client BEFORE its Upsell was
+    // logged, making it impossible to later tell whether a given Upsell's service was genuinely
+    // new or already held — Upsell is now the entry point for adding a new service, not Edit
+    // Client. Contract/renewal VALUE is deliberately NOT touched here — that still only changes
+    // manually via Edit Client, unchanged from the 2026-12-05 decision.
+    setClients((prev) =>
+      prev.map((c) => (c.id === clientId ? { ...c, services: patch.services, other_services: patch.other_services } : c))
+    );
+    showNotification('Upsell recorded — the service is now reflected on the client automatically. Remember to update the contract/renewal value via Edit Client if this changes it.');
   };
 
   // "Percentage" tab (2026-12-16 owner request) — client+AM agree on a revenue target over a

@@ -339,7 +339,22 @@ const DURATION_OPTIONS: { value: 1 | 3 | 6 | 12; label: string }[] = [
   { value: 12, label: '1 year' },
 ];
 
-const CORE_SERVICE_FILTERS: ServiceType[] = ['seo', 'social_media', 'media_buying', 'interface', 'creation'];
+// Bug fixed 2026-12-28 (owner report: the "All Services" filter dropdown above the client list
+// didn't show every real service — specifically Moderation was missing): this list went stale —
+// it was never updated when 'branding' and later 'moderation' (2026-12-03) were promoted into
+// real, toggle-able ServiceTypes in CLIENT_SERVICE_OPTIONS/clientServices.ts. Mirrors that file's
+// own list minus 'comprehensive' (not a real service, just a bundle shortcut) and 'graphic_design'
+// (a baseline every single client has — see clientServices.ts — so filtering by it would always
+// match 100% of clients and has no filtering value).
+const CORE_SERVICE_FILTERS: ServiceType[] = [
+  'seo',
+  'social_media',
+  'media_buying',
+  'interface',
+  'creation',
+  'branding',
+  'moderation',
+];
 
 interface ClientRenewalsPageProps {
   clients: ClientRecord[];
@@ -1025,6 +1040,26 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
   const effectiveRenewalValue = (client: ClientRecord): number | null =>
     client.renewal_value ?? client.contract_value ?? null;
 
+  // Actual amount paid at New Client registration (as opposed to the recurring Monthly Retainer
+  // figure, `contract_value` — what the AM is EXPECTED to eventually collect each cycle, not what
+  // was actually paid up front). Real paid = due_value ("Total Contract Value" at registration)
+  // minus remaining_value (whatever of that is still outstanding) — same convention as
+  // ClientDashboard's own "Fully Paid"/"Pending Payment" badge, which treats a null/0
+  // remaining_value as nothing outstanding. Falls back to contract_value/renewal_value only for a
+  // New Client registered before due_value/remaining_value existed on this record, so historical
+  // rows don't suddenly read 0.
+  //
+  // Bug fixed 2026-12-28 (owner report, round 2): this was already fixed in the Achieved
+  // summary/combined feed's Value column (2026-12-28, round 1), but the New Client tab's OWN
+  // list (desktop table + mobile cards below) still read contract_value directly under its
+  // "Contract Value" column — same underlying mistake, different spot. Pulled out into one
+  // shared helper so every place this client's "how much did they actually pay" is shown reads
+  // the same number, instead of re-deriving (and risking re-breaking) it in each spot.
+  const actualPaidAtRegistration = (client: ClientRecord): number =>
+    client.due_value != null
+      ? Math.max(0, Number(client.due_value) - Number(client.remaining_value ?? 0))
+      : Number(client.contract_value ?? client.renewal_value ?? 0);
+
   const effectiveDurationMonths = (client: ClientRecord): number | null =>
     latestDuration(client) ?? client.contract_duration_months ?? null;
 
@@ -1166,16 +1201,8 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
       client,
       detail: getClientServices(client).map((s) => SERVICE_LABELS[s] || s).join(', ') || '—',
       // Bug fixed 2026-12-28 (owner report: this feed's "Value" column showed the EXPECTED
-      // figure, not what was actually paid): contract_value is the client's recurring monthly
-      // retainer, not a payment amount at all — same mistake fixed in employeeStats above for the
-      // Achieved/Target totals. Actual paid = due_value ("Total Contract Value" at registration)
-      // minus remaining_value (whatever of that is still outstanding), same convention as
-      // ClientDashboard's "Fully Paid"/"Pending Payment" badge. Falls back to the old reading only
-      // for a New Client registered before due_value/remaining_value existed on this record.
-      value:
-        client.due_value != null
-          ? Math.max(0, Number(client.due_value) - Number(client.remaining_value ?? 0))
-          : client.contract_value ?? null,
+      // figure, not what was actually paid) — see actualPaidAtRegistration above.
+      value: actualPaidAtRegistration(client),
       recordedByUserId: client.am_renewal_registered_by ?? null,
     }));
     const percentageRows: CombinedAchievementRow[] = amRenewalPercentageAgreements.map((event) => {
@@ -1274,17 +1301,8 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
     // a financial result the same way, so all three get summed into the same total per AM.
     //
     // Bug fixed 2026-12-28 (owner report: this screen's Achieved total/percentage never matched
-    // its Target, specifically whenever a New Client registration was in range): this used to
-    // credit `contract_value` — the client's recurring MONTHLY RETAINER figure (see "Monthly
-    // Retainer" in ClientRegistrationModal.tsx), i.e. what the AM is EXPECTED to eventually
-    // collect — not what was actually paid at registration. The actual amount already paid is
-    // `due_value` (ClientRegistrationModal's "Total Contract Value" field — the full signed
-    // engagement value) minus `remaining_value` (its "Remaining Amount" field — whatever of that
-    // is still outstanding); ClientDashboard's own "Fully Paid" vs "Pending Payment" badge already
-    // treats a null/0 remaining_value as nothing outstanding, so this follows the same convention.
-    // Falls back to the old contract_value/renewal_value reading only for a New Client registered
-    // before due_value/remaining_value existed on this record (so historical Achieved totals for
-    // old rows don't suddenly drop to 0).
+    // its Target, specifically whenever a New Client registration was in range) — see
+    // actualPaidAtRegistration above.
     clients
       .filter(
         (c) =>
@@ -1295,10 +1313,7 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
       )
       .forEach((c) => {
         const registeredBy = c.am_renewal_registered_by as string;
-        const value =
-          c.due_value != null
-            ? Math.max(0, Number(c.due_value) - Number(c.remaining_value ?? 0))
-            : Number(c.contract_value ?? c.renewal_value ?? 0);
+        const value = actualPaidAtRegistration(c);
         if (!Number.isNaN(value) && value > 0) {
           achievedByEmployee.set(registeredBy, (achievedByEmployee.get(registeredBy) || 0) + value);
         }
@@ -2064,7 +2079,11 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                     </td>
                     <td className="p-3.5 text-stone-300 font-mono text-xs">{(client.created_at || '').slice(0, 10)}</td>
                     <td className="p-3.5 text-stone-300 text-xs">{servicesLabel}</td>
-                    <td className="p-3.5 text-stone-200 font-mono">{(client.contract_value ?? 0).toLocaleString()}</td>
+                    {/* Bug fixed 2026-12-28 (owner report, round 2): used to show contract_value
+                        (the recurring Monthly Retainer figure) directly — same mistake already
+                        fixed elsewhere on this screen for the Achieved summary/combined feed, just
+                        missed here. Now shows what was actually paid at registration. */}
+                    <td className="p-3.5 text-stone-200 font-mono">{actualPaidAtRegistration(client).toLocaleString()}</td>
                     <td className="p-3.5 text-stone-300 text-xs">
                       {isEditingPaymentChannel ? (
                         <div className="flex flex-col gap-1">
@@ -2188,7 +2207,9 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
                   </div>
                   <div>
                     <div className="text-stone-500 text-[10px] uppercase tracking-wide">Contract Value</div>
-                    <div className="text-stone-200 font-mono">{(client.contract_value ?? 0).toLocaleString()}</div>
+                    {/* Bug fixed 2026-12-28 (owner report, round 2) — same fix as the desktop
+                        table above: shows what was actually paid, not the Monthly Retainer. */}
+                    <div className="text-stone-200 font-mono">{actualPaidAtRegistration(client).toLocaleString()}</div>
                   </div>
                   <div className="col-span-2">
                     <div className="text-stone-500 text-[10px] uppercase tracking-wide">Services</div>
@@ -4741,22 +4762,31 @@ const UpsellPopover: React.FC<{
     try {
       const isCatalogChoice = serviceToAdd.startsWith(CUSTOM_OPTION_PREFIX);
       const valueToAdd = isCatalogChoice ? serviceToAdd.slice(CUSTOM_OPTION_PREFIX.length) : serviceToAdd;
-      const { services: servicesBefore, other_services: otherBefore } = splitClientServices([
-        ...existingServices,
-        ...existingCustom,
-      ]);
       const { services, other_services } = splitClientServices([
         ...existingServices,
         ...existingCustom,
         valueToAdd,
       ]);
-      // Which bucket the added value actually landed in, not whether it came from the free-text
-      // catalog — a catalog-promoted value like 'moderation' (2026-12-03 owner decision) now
-      // resolves through splitClientServices into other_services, not the catalogOptions bucket,
-      // so isCatalogChoice alone would mislabel it as a core "added_service". Diffing before/after
-      // is correct regardless of where the picked value came from.
-      const newCoreService = services.find((s) => !servicesBefore.includes(s)) ?? null;
-      const newOtherService = other_services.find((s) => !otherBefore.includes(s)) ?? null;
+      // Bug fixed 2026-12-28 (owner report: core services like SEO/Social Media/Media Buying
+      // never showed in the "Add Service" dropdown for most clients): this used to diff
+      // before/after splitClientServices() to find "the NEW service", which meant picking a
+      // service the client ALREADY had (very common — most clients already carry all 3 core
+      // services via شاملة) produced no diff at all, so added_service/added_other_service both
+      // came back null and the Upsell silently recorded with no service label. An Upsell is
+      // legitimately not always a brand-new service — it's just as often more value on a service
+      // the client already has (e.g. a price increase on their existing SEO retainer) — so the
+      // dropdown below no longer excludes a client's existing services, and this now classifies
+      // whichever value was actually PICKED (via splitClientServices on that value alone), not
+      // which value is new to the client.
+      // splitClientServices always injects 'graphic_design' into other_services as a baseline
+      // every client has (see that function's own comment), even for a single-value input list —
+      // so diff against what splitClientServices([]) alone produces (just that baseline, nothing
+      // else), not against index [0], or a Newsletter/custom pick would wrongly read back as
+      // "graphic_design" (baseline always sorts first).
+      const { services: baselineCore, other_services: baselineOther } = splitClientServices([]);
+      const { services: pickedCore, other_services: pickedOther } = splitClientServices([valueToAdd]);
+      const newCoreService = pickedCore.find((s) => !baselineCore.includes(s)) ?? null;
+      const newOtherService = pickedOther.find((s) => !baselineOther.includes(s)) ?? null;
       await onSubmit({
         services,
         other_services,
@@ -4792,12 +4822,15 @@ const UpsellPopover: React.FC<{
 
   return (
     <AnchoredPopover anchor={anchor} width={340} title={`Upsell — ${client.name}`} onClose={onClose}>
-        {/* Owner's 2026-12-05 decision: recording an Upsell here NEVER changes the client's actual
-            services or contract/renewal value — it only logs a financial-credit entry for Team
-            Performance. The AM or Management must separately apply it via Edit Client. */}
+        {/* Owner's 2026-12-28 decision (reverses part of the 2026-12-05 one, see
+            20270267000000_upsell_syncs_new_service_to_client.sql): the picked service now lands
+            on the client's actual record automatically — Upsell is the entry point for adding a
+            new service, not Edit Client. Contract/renewal VALUE is still untouched here and still
+            needs Edit Client, unchanged from 2026-12-05. */}
         <p className="text-[11px] text-amber-400/90 bg-amber-950/20 border border-amber-900/40 rounded-lg px-2.5 py-1.5">
-          This only logs the Upsell for Team Performance credit — it does not change the client's
-          actual services or contract value. Update those separately via Edit Client.
+          This logs the Upsell for Team Performance credit AND adds the picked service to the
+          client's record automatically. It does not change the contract/renewal value — update
+          that separately via Edit Client if this changes it.
         </p>
         <label className="block text-xs text-stone-400">
           Add Service
@@ -4807,9 +4840,13 @@ const UpsellPopover: React.FC<{
             className="w-full mt-1 px-2 py-1.5 rounded-lg text-sm bg-stone-900/60 border border-stone-700/50 text-stone-200"
           >
             <option value="">Select a service...</option>
-            {CLIENT_SERVICE_OPTIONS.filter(
-              (opt) => opt.value !== 'comprehensive' && !existingServices.includes(opt.value as ServiceType)
-            ).map((opt) => (
+            {/* Bug fixed 2026-12-28: this used to also filter out any service the client already
+                had (!existingServices.includes(...)), which hid core services like SEO/Social
+                Media/Media Buying from most clients (they already carry all 3 via شاملة) — an
+                Upsell can legitimately be on an already-held service too (e.g. more value on an
+                existing SEO retainer), so every real service (minus 'comprehensive', not a real
+                service) is offered regardless of what the client already has. */}
+            {CLIENT_SERVICE_OPTIONS.filter((opt) => opt.value !== 'comprehensive').map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.label}
               </option>
