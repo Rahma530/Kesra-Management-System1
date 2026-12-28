@@ -4816,12 +4816,15 @@ const UpsellPopover: React.FC<{
 
   return (
     <AnchoredPopover anchor={anchor} width={340} title={`Upsell — ${client.name}`} onClose={onClose}>
-        {/* Owner's 2026-12-05 decision: recording an Upsell here NEVER changes the client's actual
-            services or contract/renewal value — it only logs a financial-credit entry for Team
-            Performance. The AM or Management must separately apply it via Edit Client. */}
+        {/* Owner's 2026-12-28 decision (reverses part of the 2026-12-05 one, see
+            20270267000000_upsell_syncs_new_service_to_client.sql): the picked service now lands
+            on the client's actual record automatically — Upsell is the entry point for adding a
+            new service, not Edit Client. Contract/renewal VALUE is still untouched here and still
+            needs Edit Client, unchanged from 2026-12-05. */}
         <p className="text-[11px] text-amber-400/90 bg-amber-950/20 border border-amber-900/40 rounded-lg px-2.5 py-1.5">
-          This only logs the Upsell for Team Performance credit — it does not change the client's
-          actual services or contract value. Update those separately via Edit Client.
+          This logs the Upsell for Team Performance credit AND adds the picked service to the
+          client's record automatically. It does not change the contract/renewal value — update
+          that separately via Edit Client if this changes it.
         </p>
         <label className="block text-xs text-stone-400">
           Add Service
