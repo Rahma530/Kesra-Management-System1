@@ -6,7 +6,7 @@ import { getActiveCustomRole, getCustomRoleModules, isCustomRoleCacheLoaded } fr
 // label/badge count (App.tsx's canAccessClientOnboarding-gated nav item, scoped to onboarding-
 // stage clients only), which is the wrong screen for a role whose job is an agency-wide status
 // overview across every lifecycle stage, not managing the onboarding queue.
-export type AppModuleId = 'onboarding' | 'service_briefs' | 'capacity' | 'tasks' | 'daily_operations' | 'campaigns' | 'reports' | 'dashboard' | 'my_work' | 'employees' | 'brief_templates' | 'mentorship' | 'inhouse' | 'client_overview' | 'renewals';
+export type AppModuleId = 'onboarding' | 'service_briefs' | 'capacity' | 'tasks' | 'daily_operations' | 'campaigns' | 'reports' | 'dashboard' | 'my_work' | 'employees' | 'brief_templates' | 'mentorship' | 'inhouse' | 'client_overview' | 'renewals' | 'executive_assistant';
 
 export interface RoleMetadata {
   role: UserRole;
@@ -41,7 +41,10 @@ export const AGENCY_ROLES: Record<BuiltInRole, RoleMetadata> = {
     // marketing_manager are the only three roles that may see the Inhouse (Kesraa/Fast Growth)
     // task board — see also task_visible_v2's inhouse guard, which is the DB-level half of this
     // same restriction (allowedModules alone would only hide the nav tab, not the data).
-    allowedModules: ['dashboard', 'onboarding', 'capacity', 'tasks', 'inhouse', 'campaigns', 'reports', 'employees', 'brief_templates', 'mentorship', 'renewals'],
+    // 'executive_assistant' added 2026-12-28 (KMS Executive Assistant, Phase 1 — see
+    // areas/kms-executive-assistant.md): executive + head_of_technical only, same two roles
+    // management wanted this for; no other role gets this module.
+    allowedModules: ['dashboard', 'onboarding', 'capacity', 'tasks', 'inhouse', 'campaigns', 'reports', 'employees', 'brief_templates', 'mentorship', 'renewals', 'executive_assistant'],
     canCreateCampaign: false,
     canManageCapacity: true,
     canAssignAM: true,
@@ -57,8 +60,9 @@ export const AGENCY_ROLES: Record<BuiltInRole, RoleMetadata> = {
     badgeBg: 'var(--role-head-of-technical-tint)',
     badgeText: 'var(--role-head-of-technical-ink)',
     defaultModule: 'dashboard',
-    // See executive's own comment above — same Inhouse-module exception, same reasoning.
-    allowedModules: ['dashboard', 'my_work', 'onboarding', 'capacity', 'tasks', 'inhouse', 'daily_operations', 'campaigns', 'reports', 'employees', 'brief_templates', 'mentorship', 'renewals'],
+    // See executive's own comment above — same Inhouse-module exception, same reasoning. Also
+    // gets 'executive_assistant' (see executive's own comment on that above).
+    allowedModules: ['dashboard', 'my_work', 'onboarding', 'capacity', 'tasks', 'inhouse', 'daily_operations', 'campaigns', 'reports', 'employees', 'brief_templates', 'mentorship', 'renewals', 'executive_assistant'],
     canCreateCampaign: false,
     canManageCapacity: true,
     canAssignAM: true,
