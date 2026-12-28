@@ -4756,22 +4756,31 @@ const UpsellPopover: React.FC<{
     try {
       const isCatalogChoice = serviceToAdd.startsWith(CUSTOM_OPTION_PREFIX);
       const valueToAdd = isCatalogChoice ? serviceToAdd.slice(CUSTOM_OPTION_PREFIX.length) : serviceToAdd;
-      const { services: servicesBefore, other_services: otherBefore } = splitClientServices([
-        ...existingServices,
-        ...existingCustom,
-      ]);
       const { services, other_services } = splitClientServices([
         ...existingServices,
         ...existingCustom,
         valueToAdd,
       ]);
-      // Which bucket the added value actually landed in, not whether it came from the free-text
-      // catalog — a catalog-promoted value like 'moderation' (2026-12-03 owner decision) now
-      // resolves through splitClientServices into other_services, not the catalogOptions bucket,
-      // so isCatalogChoice alone would mislabel it as a core "added_service". Diffing before/after
-      // is correct regardless of where the picked value came from.
-      const newCoreService = services.find((s) => !servicesBefore.includes(s)) ?? null;
-      const newOtherService = other_services.find((s) => !otherBefore.includes(s)) ?? null;
+      // Bug fixed 2026-12-28 (owner report: core services like SEO/Social Media/Media Buying
+      // never showed in the "Add Service" dropdown for most clients): this used to diff
+      // before/after splitClientServices() to find "the NEW service", which meant picking a
+      // service the client ALREADY had (very common — most clients already carry all 3 core
+      // services via شاملة) produced no diff at all, so added_service/added_other_service both
+      // came back null and the Upsell silently recorded with no service label. An Upsell is
+      // legitimately not always a brand-new service — it's just as often more value on a service
+      // the client already has (e.g. a price increase on their existing SEO retainer) — so the
+      // dropdown below no longer excludes a client's existing services, and this now classifies
+      // whichever value was actually PICKED (via splitClientServices on that value alone), not
+      // which value is new to the client.
+      // splitClientServices always injects 'graphic_design' into other_services as a baseline
+      // every client has (see that function's own comment), even for a single-value input list —
+      // so diff against what splitClientServices([]) alone produces (just that baseline, nothing
+      // else), not against index [0], or a Newsletter/custom pick would wrongly read back as
+      // "graphic_design" (baseline always sorts first).
+      const { services: baselineCore, other_services: baselineOther } = splitClientServices([]);
+      const { services: pickedCore, other_services: pickedOther } = splitClientServices([valueToAdd]);
+      const newCoreService = pickedCore.find((s) => !baselineCore.includes(s)) ?? null;
+      const newOtherService = pickedOther.find((s) => !baselineOther.includes(s)) ?? null;
       await onSubmit({
         services,
         other_services,
@@ -4822,9 +4831,13 @@ const UpsellPopover: React.FC<{
             className="w-full mt-1 px-2 py-1.5 rounded-lg text-sm bg-stone-900/60 border border-stone-700/50 text-stone-200"
           >
             <option value="">Select a service...</option>
-            {CLIENT_SERVICE_OPTIONS.filter(
-              (opt) => opt.value !== 'comprehensive' && !existingServices.includes(opt.value as ServiceType)
-            ).map((opt) => (
+            {/* Bug fixed 2026-12-28: this used to also filter out any service the client already
+                had (!existingServices.includes(...)), which hid core services like SEO/Social
+                Media/Media Buying from most clients (they already carry all 3 via شاملة) — an
+                Upsell can legitimately be on an already-held service too (e.g. more value on an
+                existing SEO retainer), so every real service (minus 'comprehensive', not a real
+                service) is offered regardless of what the client already has. */}
+            {CLIENT_SERVICE_OPTIONS.filter((opt) => opt.value !== 'comprehensive').map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.label}
               </option>

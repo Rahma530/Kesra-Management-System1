@@ -421,6 +421,11 @@ describe('ClientRenewalsPage — registering sales events', () => {
   it.each([
     { choice: 'media_buying', core: ['seo', 'media_buying'], other: ['graphic_design'], addedService: 'media_buying', addedOther: null },
     { choice: 'custom:Newsletter', core: ['seo'], other: ['graphic_design', 'Newsletter'], addedService: null, addedOther: 'Newsletter' },
+    // Bug fixed 2026-12-28 (owner report: core services weren't selectable/didn't record right in
+    // Upsell): 'seo' is a service this client ALREADY has (openWorkflow's fixture) — picking it
+    // must still correctly record added_service: 'seo', not silently come back null the way the
+    // old before/after diff against the client's existing services used to.
+    { choice: 'seo', core: ['seo'], other: ['graphic_design'], addedService: 'seo', addedOther: null },
   ])('logs the added value and classifies the chosen service ($choice)', async ({ choice, core, other, addedService, addedOther }) => {
     const props = openWorkflow({ upsellServiceOptions: [catalogOption] });
     openRegisteredEvent('Upsell');
@@ -429,7 +434,10 @@ describe('ClientRenewalsPage — registering sales events', () => {
 
     fireEvent.click(save);
     expect(form.getByText('Select a service to add.')).toBeInTheDocument();
-    expect(form.queryByRole('option', { name: /^SEO$/i })).not.toBeInTheDocument();
+    // Bug fixed 2026-12-28: SEO (a service this client already has, per openWorkflow's fixture)
+    // must still be offered — an Upsell can legitimately be on an already-held service (e.g. more
+    // value on an existing SEO retainer), so the dropdown no longer excludes it.
+    expect(form.getByRole('option', { name: /^SEO$/i })).toBeInTheDocument();
     enter(form.getByLabelText('Add Service'), choice);
     fireEvent.click(save);
     expect(form.getByText('Enter the value this Upsell is adding.')).toBeInTheDocument();
