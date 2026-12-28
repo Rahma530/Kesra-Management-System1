@@ -160,6 +160,40 @@ export const computeActualHours = (
   return Math.round(((endMs - startMs) / 3600000) * 100) / 100;
 };
 
+// completed_at/started_at/actual_hours bookkeeping for a status transition, extracted out of
+// App.tsx's handleUpdateTaskStatus/handleUpdateTask so the "first time only, never overwritten"
+// rule can be unit-tested directly instead of only through those two large inline handlers.
+//
+// 2026-12-28 data-corruption fix (owner-reported): `existingTask` here MUST be the authoritative
+// row — either the one already in App.tsx's local `tasks` state, or, when that state doesn't have
+// it (very common for an OLDER task once it falls outside the windowed/paginated load — see
+// fetchTasksWindowed/fetchTaskBoardColumnsPage), fetched fresh from the server via fetchTasksByIds
+// BEFORE calling this function. Passing `undefined` here is read as "this task has never been
+// completed before" — correct only when that's actually true, never as a stand-in for "I don't
+// know, because it just wasn't loaded locally". Getting that wrong is exactly what silently
+// overwrote real completed_at values (e.g. a genuine October completion date, rewritten to today
+// just because the task was reached while out of the loaded window — reported as already-closed
+// October tasks turning up as if closed in December).
+export interface TaskCompletionBookkeeping {
+  completed_at: string | null;
+  started_at: string | null;
+  actual_hours: number | null;
+}
+
+export const resolveTaskCompletionBookkeeping = (
+  newStatus: TaskStatus,
+  existingTask: Pick<TaskRecord, 'completed_at' | 'started_at' | 'actual_hours'> | undefined
+): TaskCompletionBookkeeping => {
+  const completed_at = isTaskDone(newStatus) ? existingTask?.completed_at || new Date().toISOString() : null;
+  const started_at =
+    newStatus === 'in_progress' ? existingTask?.started_at || new Date().toISOString() : existingTask?.started_at || null;
+  const actual_hours =
+    completed_at && !existingTask?.completed_at
+      ? computeActualHours(started_at, completed_at)
+      : existingTask?.actual_hours ?? null;
+  return { completed_at, started_at, actual_hours };
+};
+
 // Client-side UI mirror of set_task_assignees' permission gate
 // (supabase/migrations/20261105000000_task_assignees_rpcs.sql, PR 4a — not yet merged/applied,
 // read there for the authoritative SQL). Deliberately only decides whether to SHOW the "Add

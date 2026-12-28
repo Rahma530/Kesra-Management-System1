@@ -56,7 +56,7 @@ import { ClientCompanyId, CLIENT_COMPANY_OPTIONS, getClientCompanyLabel } from '
 import { isTeamLeadRole } from './lib/capacity';
 import type { DeliveryEventRow } from './lib/employeeWork';
 import { hasNewVersionDeployed } from './lib/versionCheck';
-import { computeActualHours, isTaskDone, resolveTaskAssigneeIds } from './lib/taskLifecycle';
+import { isTaskDone, resolveTaskAssigneeIds, resolveTaskCompletionBookkeeping } from './lib/taskLifecycle';
 import { collectDescendantTaskIds } from './lib/bulkTaskActions';
 import { groupBriefFieldSchemas } from './data/briefFieldSchemas';
 import { normalizeClientServices, getClientServices, SERVICE_LABELS } from './lib/clientServices';
@@ -7381,26 +7381,25 @@ export default function App() {
 
   // 5. Update task status on the shared board
   const handleUpdateTaskStatus = async (taskId: string, newStatus: TaskStatus) => {
-    const existingTask = tasks.find((t) => t.id === taskId);
-    // completed_at is the only reliable signal for "completed today" (the Daily Work Log's
-    // auto-suggestion) and for every completion-rate/performance metric in reportingEngine.ts —
-    // status alone carries no timing information. Set once when the task first becomes done
-    // ('completed' or 'closed'), preserved across a later completed -> closed confirmation
-    // (never overwritten or cleared by that transition), and cleared only by a real regression
-    // back to a not-done status.
-    const completedAt = isTaskDone(newStatus) ? existingTask?.completed_at || new Date().toISOString() : null;
-    // started_at: same "set once, first time only" bookkeeping as completed_at above, triggered by
-    // first entering 'in_progress' instead. Never cleared by a later status change (including a
-    // regression back to 'todo'/'blocked') — actual_hours below needs the ORIGINAL start time, not
-    // whenever work most recently resumed.
-    const startedAt = newStatus === 'in_progress' ? existingTask?.started_at || new Date().toISOString() : existingTask?.started_at || null;
-    // actual_hours is now fully auto-computed (replaces the old manual "Quick time logging" box) —
-    // only (re)computed at the moment completed_at is first set; preserved as-is on every other
-    // transition, including completed -> closed, so it's never silently recalculated/cleared by a
-    // later, unrelated status change.
-    const actualHours = completedAt && !existingTask?.completed_at
-      ? computeActualHours(startedAt, completedAt)
-      : existingTask?.actual_hours ?? null;
+    // 2026-12-28 data-corruption fix (owner-reported): `tasks` is windowed/paginated (see
+    // fetchTasksWindowed/fetchTaskBoardColumnsPage), so an OLDER task — already completed weeks or
+    // months ago — is very often NOT present in this local array at all once it falls outside the
+    // loaded window. Before this fix, `existingTask` would then be `undefined`, and the line below
+    // would read that as "this task has never been completed before" rather than "I don't actually
+    // know its real completed_at" — silently REWRITING a genuine October completion date to today
+    // the moment anyone so much as moved an old, already-done task between done-type statuses (e.g.
+    // completed -> closed during a monthly closing pass). Fetch the authoritative row by id first
+    // whenever it isn't already loaded locally, so completed_at is only ever set fresh when it is
+    // actually empty, never because of a merely-stale local cache.
+    let existingTask = tasks.find((t) => t.id === taskId);
+    if (!existingTask) {
+      const [fetched] = await fetchTasksByIds([taskId]);
+      existingTask = fetched;
+    }
+    // completed_at/started_at/actual_hours bookkeeping — see resolveTaskCompletionBookkeeping's own
+    // comment in lib/taskLifecycle.ts for the full "set once, never silently overwritten" rule.
+    const { completed_at: completedAt, started_at: startedAt, actual_hours: actualHours } =
+      resolveTaskCompletionBookkeeping(newStatus, existingTask);
     const updates = { status: newStatus, completed_at: completedAt, started_at: startedAt, actual_hours: actualHours };
 
     // Was previously `supabase` (the client-side RLS-emulation proxy) — for the 'tasks' table
@@ -7449,7 +7448,7 @@ export default function App() {
     stagedAttachments: StagedTaskAttachment[] = [],
     platformIds?: string[]
   ) => {
-    const existingTask = tasks.find((t) => t.id === taskId);
+    let existingTask = tasks.find((t) => t.id === taskId);
     // Same completed_at/started_at/actual_hours bookkeeping as handleUpdateTaskStatus above, but
     // only when this edit actually touches status — editing title/description/done_link alone
     // shouldn't disturb any of it. actual_hours is never accepted from the caller here (it's fully
@@ -7458,16 +7457,20 @@ export default function App() {
     const finalUpdates: Partial<TaskRecord> = { ...updates };
     delete finalUpdates.actual_hours;
     if ('status' in updates) {
+      // 2026-12-28 data-corruption fix (owner-reported) — same root cause as
+      // handleUpdateTaskStatus's own comment above: `tasks` is windowed, so an older, already-
+      // completed task edited through here (title/assignee/etc. alongside a status change) could
+      // have `existingTask` come back undefined purely because it fell outside the loaded window —
+      // not because it was never completed — silently resetting its real completed_at to today.
+      if (!existingTask) {
+        const [fetched] = await fetchTasksByIds([taskId]);
+        existingTask = fetched;
+      }
       const newStatus = updates.status as TaskStatus;
-      finalUpdates.completed_at = isTaskDone(newStatus)
-        ? existingTask?.completed_at || new Date().toISOString()
-        : null;
-      finalUpdates.started_at = newStatus === 'in_progress'
-        ? existingTask?.started_at || new Date().toISOString()
-        : existingTask?.started_at || null;
-      finalUpdates.actual_hours = finalUpdates.completed_at && !existingTask?.completed_at
-        ? computeActualHours(finalUpdates.started_at, finalUpdates.completed_at)
-        : existingTask?.actual_hours ?? null;
+      const bookkeeping = resolveTaskCompletionBookkeeping(newStatus, existingTask);
+      finalUpdates.completed_at = bookkeeping.completed_at;
+      finalUpdates.started_at = bookkeeping.started_at;
+      finalUpdates.actual_hours = bookkeeping.actual_hours;
     }
     // Assignee membership is persisted only through set_task_assignees. Keep compatibility with
     // any older caller that still passes assigned_to, but never write that mirror column directly.
