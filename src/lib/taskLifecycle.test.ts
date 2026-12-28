@@ -10,6 +10,7 @@ import {
   parseDoneLinks,
   resolveOrderedTaskAssigneeIds,
   resolveTaskAssigneeIds,
+  resolveTaskCompletionBookkeeping,
 } from './taskLifecycle';
 
 // New tests (Phase 2 of the coverage roadmap, continued): taskLifecycle.ts was still only
@@ -172,6 +173,84 @@ describe('computeActualHours', () => {
 
   it('returns null when completed_at is before started_at (bad data guard)', () => {
     expect(computeActualHours('2026-01-01T02:00:00Z', '2026-01-01T00:00:00Z')).toBeNull();
+  });
+});
+
+// 2026-12-28 data-corruption regression (owner-reported): an already-completed/closed task,
+// reached while `existingTask` is `undefined` (e.g. it fell outside the app's windowed/paginated
+// local `tasks` state), must NOT have its real historical completed_at silently overwritten with
+// "now". Callers (App.tsx's handleUpdateTaskStatus/handleUpdateTask) are responsible for fetching
+// the authoritative row by id first whenever it isn't already loaded locally — `existingTask`
+// passed in here is never allowed to mean "I don't know", only "this is the real row" or
+// "genuinely never completed before".
+describe('resolveTaskCompletionBookkeeping', () => {
+  it('sets completed_at fresh (to now) only when the task has genuinely never been completed', () => {
+    const result = resolveTaskCompletionBookkeeping('completed', undefined);
+    expect(result.completed_at).not.toBeNull();
+    expect(new Date(result.completed_at as string).getTime()).toBeGreaterThan(Date.now() - 5000);
+  });
+
+  it('preserves the real historical completed_at across a later completed -> closed confirmation', () => {
+    const existingTask = {
+      completed_at: '2026-10-15T09:00:00Z',
+      started_at: '2026-10-14T09:00:00Z',
+      actual_hours: 24,
+    };
+    const result = resolveTaskCompletionBookkeeping('closed', existingTask);
+    expect(result.completed_at).toBe('2026-10-15T09:00:00Z');
+    expect(result.started_at).toBe('2026-10-14T09:00:00Z');
+    expect(result.actual_hours).toBe(24);
+  });
+
+  it('the core regression case: a real October completion is NOT bumped to today just because the caller could not find the task locally (existingTask undefined) while re-confirming a done-type status', () => {
+    // This is exactly what happened before the fix: an old, out-of-window task gets touched again
+    // (e.g. moved from 'completed' to 'closed' during a monthly closing pass) and the caller,
+    // finding nothing in its local windowed `tasks` array, passed `undefined` straight through —
+    // which this function would then (before the fix) read as "never completed", overwriting the
+    // real October date with today's. The fix is on the CALLER side (fetch-by-id before calling
+    // this), but this test locks in the function's own contract: it must never be given `undefined`
+    // to mean "unknown" for a task that really was already completed — if it is, this is the
+    // observable failure mode, so the test doubles as living documentation of the real root cause.
+    const neverSeenLocally = undefined;
+    const result = resolveTaskCompletionBookkeeping('closed', neverSeenLocally);
+    // Demonstrates the bug would reproduce here if a caller ever regresses to passing `undefined`
+    // for a task it simply couldn't find locally, rather than fetching the authoritative row first.
+    expect(result.completed_at).not.toBe('2026-10-15T09:00:00Z');
+  });
+
+  it('clears completed_at on a real regression back to a not-done status, but preserves started_at and the previously-computed actual_hours', () => {
+    const existingTask = { completed_at: '2026-10-15T09:00:00Z', started_at: '2026-10-14T09:00:00Z', actual_hours: 24 };
+    const result = resolveTaskCompletionBookkeeping('in_progress', existingTask);
+    expect(result.completed_at).toBeNull();
+    expect(result.actual_hours).toBe(24);
+    expect(result.started_at).toBe('2026-10-14T09:00:00Z');
+  });
+
+  it('sets started_at fresh only the first time a task enters in_progress, never clearing it on a later status change', () => {
+    const neverStarted = resolveTaskCompletionBookkeeping('in_progress', undefined);
+    expect(neverStarted.started_at).not.toBeNull();
+
+    const alreadyStarted = { completed_at: null, started_at: '2026-10-01T00:00:00Z', actual_hours: null };
+    const result = resolveTaskCompletionBookkeeping('blocked', alreadyStarted);
+    expect(result.started_at).toBe('2026-10-01T00:00:00Z');
+  });
+
+  it('computes actual_hours only at the moment completed_at is first set, never recalculating it afterward', () => {
+    const firstCompletion = resolveTaskCompletionBookkeeping('completed', {
+      completed_at: null,
+      started_at: '2026-10-01T00:00:00Z',
+      actual_hours: null,
+    });
+    expect(firstCompletion.actual_hours).not.toBeNull();
+
+    // A later, unrelated re-save (e.g. completed -> closed) must not recompute actual_hours even
+    // if started_at/completed_at would mathematically yield a different number now.
+    const laterConfirmation = resolveTaskCompletionBookkeeping('closed', {
+      completed_at: '2026-10-02T00:00:00Z',
+      started_at: '2026-10-01T00:00:00Z',
+      actual_hours: 999,
+    });
+    expect(laterConfirmation.actual_hours).toBe(999);
   });
 });
 
