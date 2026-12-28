@@ -307,10 +307,14 @@ describe('ClientRegistrationModal — prefillFrom ("same data" quick action)', (
     expect(screen.getByDisplayValue('Existing Client (نسخة)')).toBeInTheDocument();
     expect(screen.getByDisplayValue('Mona')).toBeInTheDocument();
     expect(screen.getByDisplayValue('https://existing.com')).toBeInTheDocument();
-    // Contract value field should still be blank (not copied from the existing client). Two
-    // inputs share the "e.g. 60000" placeholder (Contract Value and Remaining Value) — both must
-    // be blank.
-    const moneyInputs = screen.getAllByPlaceholderText('e.g. 60000') as HTMLInputElement[];
+    // Contract value fields should still be blank (not copied from the existing client): Total
+    // Contract Value ("e.g. 60000") and Remaining Amount ("e.g. 15000", changed 2026-12-28 from
+    // the same "e.g. 60000" placeholder it used to share with Total Contract Value above it).
+    const moneyInputs = [
+      ...screen.getAllByPlaceholderText('e.g. 60000'),
+      ...screen.getAllByPlaceholderText('e.g. 15000'),
+    ] as HTMLInputElement[];
+    expect(moneyInputs.length).toBe(2);
     moneyInputs.forEach((input) => expect(input.value).toBe(''));
   });
 });
