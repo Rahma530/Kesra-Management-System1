@@ -25,12 +25,21 @@
 // screen there is no Supabase Auth/RLS session backing the caller. It re-checks the caller's
 // email against executive_assistant_viewers itself (does NOT trust the artifact's own gate),
 // then uses the service-role key to run a small, fixed set of read-only aggregate queries. It
-// never returns raw client/task rows, only the aggregated numbers below.
+// never returns raw client/task rows, only the aggregated numbers below. One exception: a caller
+// that presents EXEC_ASSISTANT_INTERNAL_SECRET (never exposed to the browser) skips the email
+// check — this is for executive-assistant-generate-finding's hourly, viewer-less call only.
 import { createClient } from 'npm:@supabase/supabase-js@2.114.0';
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
 const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 const enabled = Deno.env.get('EXEC_ASSISTANT_VIEWERS_ENABLED') === 'true';
+// Lets another server-side function (executive-assistant-generate-finding, triggered hourly by
+// pg_cron — see that function's own comment) fetch these KPI facts WITHOUT a specific viewer's
+// email, since the hourly job isn't acting on behalf of any one viewer. Only matches when the
+// caller holds this exact shared secret, which is never sent to the browser/artifact — set once
+// as its own Supabase secret, distinct from the service-role key itself. A request without a
+// matching secret still goes through the normal email/viewer check below, unchanged.
+const internalSecret = Deno.env.get('EXEC_ASSISTANT_INTERNAL_SECRET') || '';
 // Same allow-list CORS pattern as the other executive-assistant-* functions — see those for why
 // this is left unset for now (artifact Origin not yet confirmed).
 const allowedOrigins = new Set((Deno.env.get('EXEC_ASSISTANT_ALLOWED_ORIGIN') || '')
@@ -46,6 +55,7 @@ const cors = {
 // frontend's src/lib tree at Edge Function build time). If those formulas ever change, this file
 // must be updated to match, by hand — flagged here on purpose so it isn't missed.
 type ClientRow = {
+  name: string | null;
   status: string;
   contract_value: number | null;
   renewal_date: string | null;
@@ -103,21 +113,24 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return response({ error: 'Method not allowed.' }, 405);
   if (!enabled || !supabaseUrl || !serviceKey) return response({ error: 'Not enabled.' }, 503);
 
-  let input: { email?: string };
+  let input: { email?: string; internalSecret?: string };
   try { input = await req.json(); } catch { return response({ error: 'Invalid request.' }, 400); }
-  const email = (input?.email || '').trim().toLowerCase();
-  if (!email || email.length > 320 || !email.includes('@')) {
-    return response({ error: 'Invalid email.' }, 400);
-  }
 
   const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
 
-  // Re-verify the caller is an allowed viewer — never trust the artifact's own frontend gate for
-  // a call that can read real KMS figures.
-  const { data: viewer, error: viewerError } = await admin.from('executive_assistant_viewers')
-    .select('email').ilike('email', email).maybeSingle();
-  if (viewerError) return response({ error: 'Lookup failed.' }, 500);
-  if (!viewer) return response({ error: 'Not authorized.' }, 403);
+  const isInternalCall = !!internalSecret && input?.internalSecret === internalSecret;
+  if (!isInternalCall) {
+    const email = (input?.email || '').trim().toLowerCase();
+    if (!email || email.length > 320 || !email.includes('@')) {
+      return response({ error: 'Invalid email.' }, 400);
+    }
+    // Re-verify the caller is an allowed viewer — never trust the artifact's own frontend gate for
+    // a call that can read real KMS figures.
+    const { data: viewer, error: viewerError } = await admin.from('executive_assistant_viewers')
+      .select('email').ilike('email', email).maybeSingle();
+    if (viewerError) return response({ error: 'Lookup failed.' }, 500);
+    if (!viewer) return response({ error: 'Not authorized.' }, 403);
+  }
 
   // All clients, inhouse included — matches the real Executive dashboard exactly
   // (DashboardHub.tsx's resolveClientsForSubject returns the full client list, unfiltered by
@@ -125,8 +138,12 @@ Deno.serve(async (req) => {
   // is_inhouse filter either). An earlier version of this function excluded inhouse clients —
   // corrected on her instruction (2026-12-29) to keep this number identical to what the real
   // dashboard already shows, rather than introducing a second definition of "active clients".
+  // `name` added here (2026-12-29, internal-path only — see renewalsDueSoonDetail below): this is
+  // the SAME query/row-scan as before, just one more selected column, so it adds no extra
+  // database load (confirmed with her: any change that could add real CPU/query load is deferred
+  // until the project moves to its own VPS; this one doesn't add a query, just a column).
   const { data: clients, error: clientsError } = await admin.from('clients')
-    .select('status, contract_value, renewal_date, is_inhouse');
+    .select('name, status, contract_value, renewal_date, is_inhouse');
   if (clientsError) return response({ error: 'Clients lookup failed.' }, 500);
   const rows = (clients || []) as ClientRow[];
 
@@ -134,7 +151,8 @@ Deno.serve(async (req) => {
   const mrr = rows
     .filter((c) => isCurrentlyActive(c) || isPaused(c))
     .reduce((sum, c) => sum + (c.contract_value || 0), 0);
-  const renewalsDueSoon = rows.filter((c) => isRenewalApproaching(c, 30)).length;
+  const renewalsDueSoonRows = rows.filter((c) => isRenewalApproaching(c, 30));
+  const renewalsDueSoon = renewalsDueSoonRows.length;
 
   // Breakdown only — the totals above stay combined (matching the real dashboard exactly, see
   // the comment above). She asked for inhouse clients (Kesraa/Fast Growth/Top Rate) to be
@@ -220,5 +238,17 @@ Deno.serve(async (req) => {
     targetAchievementPct,
     revenueCycle: { start: cycleStartDate, end: cycleEndDate },
     generatedAt: new Date().toISOString(),
+    // Only on the internal (viewer-less) path, for executive-assistant-generate-finding — gives
+    // the hourly analysis the client NAMES behind renewalsDueSoon30d (not just the count), so a
+    // finding can say which contract is urgent instead of only how many. Deliberately NOT added to
+    // the normal viewer response: no new query, no extra load, kept narrow on purpose (level-2
+    // detail only, as agreed — no historical/multi-cycle analysis yet, that needs its own indexes
+    // first and is deferred until the project moves off the shared instance to its own VPS).
+    ...(isInternalCall ? {
+      renewalsDueSoonDetail: renewalsDueSoonRows.map((c) => ({
+        name: c.name || 'بدون اسم',
+        renewalDate: c.renewal_date,
+      })),
+    } : {}),
   });
 });
