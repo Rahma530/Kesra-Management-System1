@@ -26,6 +26,7 @@ import {
 import { matchesClientQuery } from '../lib/clientSearch';
 import { canEditOwnDailyLog } from '../lib/dailyLogs';
 import { parseDoneLinks } from '../lib/taskLifecycle';
+import { linkifyText } from '../lib/linkify';
 import { getTodayStr } from '../lib/employeeWork';
 import { TEAM_LEAD_TO_AGENT_ROLE } from '../data/roles';
 import { canSelectAnyReportAgent, getReportClientServiceLock, isSelectableReportAgent } from '../lib/reportAgentEligibility';
@@ -1280,7 +1281,7 @@ export const ReportsHub: React.FC<ReportsHubProps> = ({
                           )}
                         </div>
                       </div>
-                      <p className="text-stone-300 mt-1.5 whitespace-pre-wrap break-words">{log.summary_text}</p>
+                      <p className="text-stone-300 mt-1.5 whitespace-pre-wrap break-words">{linkifyText(log.summary_text)}</p>
                     </div>
                   );
                 })}
@@ -1334,7 +1335,7 @@ export const ReportsHub: React.FC<ReportsHubProps> = ({
               </div>
               <div className="rounded-xl border border-stone-800 p-3">
                 <p className="text-[11px] font-bold text-stone-400 uppercase mb-2">Activity summary</p>
-                <p className="text-sm text-stone-200 whitespace-pre-wrap break-words">{selectedDailyLog.summary_text}</p>
+                <p className="text-sm text-stone-200 whitespace-pre-wrap break-words">{linkifyText(selectedDailyLog.summary_text)}</p>
               </div>
               <div className="space-y-2">
                 <h4 className="text-xs font-bold text-white">Explicitly linked tasks ({linkedIds.size})</h4>

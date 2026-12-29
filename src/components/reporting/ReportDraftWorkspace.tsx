@@ -26,6 +26,7 @@ import { downloadReportPdf, CREATIVE_BUCKET_LABEL, OTHER_SERVICE_BUCKET_LABEL, p
 import { buildReportHtmlAuto, downloadHtmlReport } from '../../lib/reportHtmlExport';
 import { resolveReportBrand } from '../../lib/reportBranding';
 import { serializeStructuredReportText } from '../../lib/structuredReportText';
+import { linkifyText } from '../../lib/linkify';
 import { getReportClientServiceLock, isCreativeReportSubject } from '../../lib/reportAgentEligibility';
 import { extractLinks, URL_RE } from '../../lib/textLinks';
 import { CLIENT_SERVICES, getClientServices, SERVICE_LABELS } from '../../lib/clientServices';
@@ -1763,8 +1764,8 @@ export const ReportDraftWorkspace: React.FC<Props> = ({
           button that CREATES a new one is gone; apply_report_ai_suggestion itself is untouched. */}
       {suggestion && selectedReport?.status !== 'final' && !selectedReport?.archived_at && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 p-3 rounded-xl border border-indigo-800/40 bg-indigo-950/20">
-          <div><p className="text-xs font-bold text-stone-300 mb-2">Current text</p><pre dir="auto" className="whitespace-pre-wrap break-words text-xs text-stone-300">{draftText}</pre></div>
-          <div><p className="text-xs font-bold text-indigo-200 mb-2">AI proposal</p><pre dir="auto" className="whitespace-pre-wrap break-words text-xs text-stone-200">{suggestion.suggested_text}</pre><div className="flex gap-2 mt-3"><button disabled={busy} onClick={applySuggestion} className="px-3 py-2 rounded-lg text-xs font-bold bg-indigo-600 text-white"><Sparkles className="w-3.5 h-3.5 inline mr-1" />Apply as new version</button><button onClick={() => setSuggestion(null)} className="px-3 py-2 rounded-lg text-xs bg-stone-800 text-stone-300">Keep current</button></div></div>
+          <div><p className="text-xs font-bold text-stone-300 mb-2">Current text</p><pre dir="auto" className="whitespace-pre-wrap break-words text-xs text-stone-300">{linkifyText(draftText)}</pre></div>
+          <div><p className="text-xs font-bold text-indigo-200 mb-2">AI proposal</p><pre dir="auto" className="whitespace-pre-wrap break-words text-xs text-stone-200">{linkifyText(suggestion.suggested_text)}</pre><div className="flex gap-2 mt-3"><button disabled={busy} onClick={applySuggestion} className="px-3 py-2 rounded-lg text-xs font-bold bg-indigo-600 text-white"><Sparkles className="w-3.5 h-3.5 inline mr-1" />Apply as new version</button><button onClick={() => setSuggestion(null)} className="px-3 py-2 rounded-lg text-xs bg-stone-800 text-stone-300">Keep current</button></div></div>
         </div>
       )}
       {selectedReport && !isLoadingDetails && !detailsError && (

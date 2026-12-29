@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { parseReportContentIntoParagraphs } from '../../lib/pdfExport';
 import { parseWorkLogEntries } from '../../lib/reportHtmlExport';
+import { linkifyText } from '../../lib/linkify';
 
 // Live preview for the draft editor's plain-text content_text — shown directly under the textarea
 // in ReportDraftWorkspace.tsx so an attachment link reads the same way while editing as it will in
@@ -75,7 +76,7 @@ export const ReportContentPreview: React.FC<ReportContentPreviewProps> = ({ cont
                 >
                   {entry.text && (
                     <p dir="auto" className="text-xs text-stone-200 whitespace-pre-wrap break-words">
-                      {entry.text}
+                      {linkifyText(entry.text)}
                     </p>
                   )}
                   {entry.attachmentUrls.length > 0 && (
