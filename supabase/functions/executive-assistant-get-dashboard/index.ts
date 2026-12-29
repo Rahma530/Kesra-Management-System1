@@ -321,6 +321,53 @@ Deno.serve(async (req) => {
       pct: revenueByDeptTotal > 0 ? Math.round((amount / revenueByDeptTotal) * 100) : 0,
     }));
 
+  // Revenue Over the Last 4 Months (2026-12-29) — reuses the exact same 4 revenue-source
+  // tables as the current-cycle figures above, just over a wider date range: ONE extra query
+  // per source (not 4x — not one query per month), with each row bucketed into its own real
+  // business cycle client-side via businessMonthKeyFor, the same helper that already defines
+  // "cycle" everywhere else in this function. Company-wide, same as totalRevenue above.
+  const cycleKeys: string[] = [];
+  for (let i = 3; i >= 0; i--) {
+    const d = new Date(Date.UTC(cycleYear, cycleMonthNum - 1 - i, 1));
+    cycleKeys.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  const [earliestYear, earliestMonthNum] = cycleKeys[0].split('-').map(Number);
+  const historyStartDate = new Date(Date.UTC(earliestYear, earliestMonthNum - 2, 24)).toISOString().slice(0, 10);
+
+  const [paymentsHistRes, upsellsHistRes, percentageHistRes, newClientsHistRes] = await Promise.all([
+    admin.from('client_renewal_payments').select('amount_paid, payment_date')
+      .gte('payment_date', historyStartDate).lte('payment_date', cycleEndDate),
+    admin.from('client_upsell_events').select('added_value, created_at')
+      .gte('created_at', historyStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
+    admin.from('client_percentage_agreements').select('commission_amount, created_at')
+      .gte('created_at', historyStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
+    admin.from('clients').select('created_at, actual_payment, due_value, remaining_value, contract_value, renewal_value')
+      .not('am_renewal_registered_by', 'is', null)
+      .gte('created_at', historyStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
+  ]);
+  if (paymentsHistRes.error || upsellsHistRes.error || percentageHistRes.error || newClientsHistRes.error) {
+    return response({ error: 'Revenue history lookup failed.' }, 500);
+  }
+  const revenueByCycle: Record<string, number> = {};
+  cycleKeys.forEach((k) => { revenueByCycle[k] = 0; });
+  (paymentsHistRes.data || []).forEach((p: { amount_paid: number; payment_date: string }) => {
+    const k = businessMonthKeyFor(p.payment_date);
+    if (k in revenueByCycle) revenueByCycle[k] += p.amount_paid || 0;
+  });
+  (upsellsHistRes.data || []).forEach((e: { added_value: number; created_at: string }) => {
+    const k = businessMonthKeyFor(e.created_at.slice(0, 10));
+    if (k in revenueByCycle) revenueByCycle[k] += e.added_value || 0;
+  });
+  (percentageHistRes.data || []).forEach((e: { commission_amount: number; created_at: string }) => {
+    const k = businessMonthKeyFor(e.created_at.slice(0, 10));
+    if (k in revenueByCycle) revenueByCycle[k] += e.commission_amount || 0;
+  });
+  (newClientsHistRes.data || []).forEach((c: ClientPaymentRow & { created_at: string }) => {
+    const k = businessMonthKeyFor(c.created_at.slice(0, 10));
+    if (k in revenueByCycle) revenueByCycle[k] += actualPaidAtRegistration(c);
+  });
+  const revenueHistory = cycleKeys.map((k) => ({ month: k, amount: revenueByCycle[k] }));
+
   return response({
     activeClients,
     mrr,
@@ -336,6 +383,7 @@ Deno.serve(async (req) => {
     revenueMix,
     amPerformance,
     revenueByDepartment,
+    revenueHistory,
     generatedAt: new Date().toISOString(),
     // Client NAMES behind renewalsDueSoon30d (not just the count) — same query/row-scan as
     // renewalsDueSoon30d above, just mapped differently, so no new query or extra load. Originally
