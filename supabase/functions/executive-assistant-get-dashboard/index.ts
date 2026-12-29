@@ -91,12 +91,14 @@ Deno.serve(async (req) => {
   if (viewerError) return response({ error: 'Lookup failed.' }, 500);
   if (!viewer) return response({ error: 'Not authorized.' }, 403);
 
-  // External (non-inhouse) clients only — Kesraa/Fast Growth/Top Rate are the agency's own
-  // brands, not paying clients, and would skew active-client/MRR figures (see isExternalClient's
-  // own note in lib/clientStatus.ts).
+  // All clients, inhouse included — matches the real Executive dashboard exactly
+  // (DashboardHub.tsx's resolveClientsForSubject returns the full client list, unfiltered by
+  // is_inhouse, for the executive role; ClientKpiOverview.tsx's MRR/active-client counts apply no
+  // is_inhouse filter either). An earlier version of this function excluded inhouse clients —
+  // corrected on her instruction (2026-12-29) to keep this number identical to what the real
+  // dashboard already shows, rather than introducing a second definition of "active clients".
   const { data: clients, error: clientsError } = await admin.from('clients')
-    .select('status, contract_value, renewal_date, is_inhouse')
-    .eq('is_inhouse', false);
+    .select('status, contract_value, renewal_date, is_inhouse');
   if (clientsError) return response({ error: 'Clients lookup failed.' }, 500);
   const rows = (clients || []) as ClientRow[];
 
