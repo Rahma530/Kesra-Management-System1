@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Edit2, Trash2, Send } from 'lucide-react';
 import { TaskCommentRecord, UserRecord } from '../types/database';
+import { linkifyText } from '../lib/linkify';
 
 interface CommentActions {
   onAddComment: (taskId: string, body: string, parentCommentId?: string | null) => void;
@@ -130,7 +131,7 @@ const CommentNode: React.FC<CommentNodeProps> = ({
             </div>
           </div>
         ) : (
-          <p dir="auto" className="text-xs text-stone-200 mt-1.5 whitespace-pre-wrap">{comment.body}</p>
+          <p dir="auto" className="text-xs text-stone-200 mt-1.5 whitespace-pre-wrap">{linkifyText(comment.body)}</p>
         )}
 
         {canReply && !isReplying && (

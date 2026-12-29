@@ -124,6 +124,7 @@ import {
   canAssignGraphicDesignSpecialist,
 } from '../lib/serviceAssignment';
 import { isTaskDone } from '../lib/taskLifecycle';
+import { linkifyText } from '../lib/linkify';
 import { getTodayStr } from '../lib/employeeWork';
 import { BriefFieldSchemaEditor } from './BriefFieldSchemaEditor';
 import { getErrorMessage } from '../lib/errorMessage';
@@ -2194,7 +2195,7 @@ export const ClientDashboard: React.FC<ClientDashboardProps> = ({
                     <StickyNote className="w-4 h-4 text-purple-400" />
                     <span>Sales Brief</span>
                   </h3>
-                  <p className="text-xs text-stone-200 whitespace-pre-wrap">{client.sales_brief}</p>
+                  <p className="text-xs text-stone-200 whitespace-pre-wrap">{linkifyText(client.sales_brief)}</p>
                 </div>
               )}
 

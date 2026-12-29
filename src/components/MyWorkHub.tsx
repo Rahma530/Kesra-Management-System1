@@ -40,6 +40,7 @@ import { getRoleInfo, AppModuleId } from '../data/roles';
 import { getTodayStr, isTaskDueToday, isTaskOverdueForAssignee, getSortedEmployeeTasks, isTaskWorkloadOpen } from '../lib/employeeWork';
 import { TASK_STATUS_ORDER, isTaskDone, resolveTaskAssigneeIds } from '../lib/taskLifecycle';
 import { resolveDepartmentClients, resolveComparisonPeriods } from '../lib/reportingEngine';
+import { linkifyText } from '../lib/linkify';
 import { canSeeContractValue, canAccessClientOnboarding, canHardDeleteTasks } from '../lib/permissions';
 import { computeTaskDeletionPreview, collectTaskSubtreeIds, StagedTaskAttachment } from '../lib/taskOperations';
 import { TaskAttachmentPicker } from './TaskAttachmentPicker';
@@ -1130,7 +1131,7 @@ export const MyWorkHub: React.FC<MyWorkHubProps> = ({
                     </div>
                   )}
                 </div>
-                <p dir="auto" className="text-stone-200 mt-0.5 whitespace-pre-wrap break-words">{log.summary_text}</p>
+                <p dir="auto" className="text-stone-200 mt-0.5 whitespace-pre-wrap break-words">{linkifyText(log.summary_text)}</p>
                 <DailyLogAttachmentsList
                   dailyLogId={log.id}
                   attachments={dailyLogAttachments}

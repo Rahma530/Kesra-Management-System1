@@ -20,6 +20,7 @@ import {
 import { BriefFieldDef, BriefRecord, BriefRevisionRecord, ServiceType } from '../types/database';
 import { SHORT_TEXT_MIN_LENGTH } from '../lib/briefReview';
 import { toUrlHref } from '../lib/urlLink';
+import { linkifyText } from '../lib/linkify';
 import { BriefEditHistory } from './BriefEditHistory';
 
 // Fixed, always-present field on every brief regardless of service_type — a free-form catch-all
@@ -726,7 +727,7 @@ export const DynamicBriefForm: React.FC<DynamicBriefFormProps> = ({
                         </pre>
                       ) : (
                         <span className="leading-relaxed whitespace-pre-wrap break-all">
-                          {value != null && String(value).trim() ? String(value) : '—'}
+                          {value != null && String(value).trim() ? linkifyText(String(value)) : '—'}
                         </span>
                       )}
                     </td>

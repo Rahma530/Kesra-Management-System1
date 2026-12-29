@@ -58,6 +58,7 @@ import { resolveDailyTaskTarget } from '../lib/designerScheduling';
 import { TASK_STATUS_ORDER, isTaskDone, canCloseTask, canSubmitTaskForClosing, canShowDoneLink, parseDoneLinks, resolveTaskAssigneeIds, buildTaskAssigneeIndex, resolveTaskAssigneeIdsFast } from '../lib/taskLifecycle';
 import { computeTaskDeletionPreview, collectTaskSubtreeIds, StagedTaskAttachment } from '../lib/taskOperations';
 import { canEditOwnDailyLog } from '../lib/dailyLogs';
+import { linkifyText } from '../lib/linkify';
 import { DateRangeFilterState, defaultDateRangeFilterState, resolveDateRangeFilter } from '../lib/dateRangePresets';
 import { SearchableMultiSelect } from './SearchableMultiSelect';
 import { DailyLogClientPicker } from './DailyLogClientPicker';
@@ -1981,7 +1982,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
                     </div>
 
                     <p dir="auto" className="text-xs text-stone-200 leading-relaxed whitespace-pre-wrap break-words">
-                      {log.summary_text}
+                      {linkifyText(log.summary_text)}
                     </p>
 
                     <DailyLogAttachmentsList
@@ -2090,7 +2091,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
                         </span>
                       </div>
                       <p dir="auto" className="text-xs text-stone-200 leading-relaxed whitespace-pre-wrap break-words">
-                        {note.note_text}
+                        {linkifyText(note.note_text)}
                       </p>
                     </div>
                   );
@@ -2308,7 +2309,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
               {selectedTaskDetails.description && (
                 <div className="p-3.5 rounded-xl bg-stone-900/80 border border-stone-800 text-xs text-stone-300 leading-relaxed">
                   <span className="font-bold text-stone-400 block mb-1">Task description and required deliverables:</span>
-                  <p dir="auto" className="whitespace-pre-wrap">{selectedTaskDetails.description}</p>
+                  <p dir="auto" className="whitespace-pre-wrap">{linkifyText(selectedTaskDetails.description)}</p>
                 </div>
               )}
 
@@ -2469,7 +2470,7 @@ export const DailyOperationsModule: React.FC<DailyOperationsModuleProps> = ({
                           <div key={key} className="p-2 rounded bg-stone-950/60 border border-stone-800/80">
                             <span className="text-stone-400 block font-mono text-[10px]">{key}:</span>
                             <span className="text-stone-200 font-medium whitespace-pre-wrap line-clamp-3">
-                              {Array.isArray(val) ? val.join(', ') : String(val)}
+                              {linkifyText(Array.isArray(val) ? val.join(', ') : String(val))}
                             </span>
                           </div>
                         ))}
