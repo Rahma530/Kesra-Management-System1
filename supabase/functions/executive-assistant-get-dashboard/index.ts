@@ -55,6 +55,7 @@ const cors = {
 // frontend's src/lib tree at Edge Function build time). If those formulas ever change, this file
 // must be updated to match, by hand — flagged here on purpose so it isn't missed.
 type ClientRow = {
+  name: string | null;
   status: string;
   contract_value: number | null;
   renewal_date: string | null;
@@ -137,8 +138,12 @@ Deno.serve(async (req) => {
   // is_inhouse filter either). An earlier version of this function excluded inhouse clients —
   // corrected on her instruction (2026-12-29) to keep this number identical to what the real
   // dashboard already shows, rather than introducing a second definition of "active clients".
+  // `name` added here (2026-12-29, internal-path only — see renewalsDueSoonDetail below): this is
+  // the SAME query/row-scan as before, just one more selected column, so it adds no extra
+  // database load (confirmed with her: any change that could add real CPU/query load is deferred
+  // until the project moves to its own VPS; this one doesn't add a query, just a column).
   const { data: clients, error: clientsError } = await admin.from('clients')
-    .select('status, contract_value, renewal_date, is_inhouse');
+    .select('name, status, contract_value, renewal_date, is_inhouse');
   if (clientsError) return response({ error: 'Clients lookup failed.' }, 500);
   const rows = (clients || []) as ClientRow[];
 
@@ -146,7 +151,8 @@ Deno.serve(async (req) => {
   const mrr = rows
     .filter((c) => isCurrentlyActive(c) || isPaused(c))
     .reduce((sum, c) => sum + (c.contract_value || 0), 0);
-  const renewalsDueSoon = rows.filter((c) => isRenewalApproaching(c, 30)).length;
+  const renewalsDueSoonRows = rows.filter((c) => isRenewalApproaching(c, 30));
+  const renewalsDueSoon = renewalsDueSoonRows.length;
 
   // Breakdown only — the totals above stay combined (matching the real dashboard exactly, see
   // the comment above). She asked for inhouse clients (Kesraa/Fast Growth/Top Rate) to be
@@ -232,5 +238,17 @@ Deno.serve(async (req) => {
     targetAchievementPct,
     revenueCycle: { start: cycleStartDate, end: cycleEndDate },
     generatedAt: new Date().toISOString(),
+    // Only on the internal (viewer-less) path, for executive-assistant-generate-finding — gives
+    // the hourly analysis the client NAMES behind renewalsDueSoon30d (not just the count), so a
+    // finding can say which contract is urgent instead of only how many. Deliberately NOT added to
+    // the normal viewer response: no new query, no extra load, kept narrow on purpose (level-2
+    // detail only, as agreed — no historical/multi-cycle analysis yet, that needs its own indexes
+    // first and is deferred until the project moves off the shared instance to its own VPS).
+    ...(isInternalCall ? {
+      renewalsDueSoonDetail: renewalsDueSoonRows.map((c) => ({
+        name: c.name || 'بدون اسم',
+        renewalDate: c.renewal_date,
+      })),
+    } : {}),
   });
 });

@@ -19,6 +19,15 @@
 // This intentionally does NOT try to avoid repeating a similar finding across consecutive hours
 // (e.g. the same overdue-contract warning firing again next hour) — flagged as a known, deferred
 // refinement, not silently solved here.
+//
+// Analysis depth (2026-12-29, her explicit call after reviewing the CPU-load trade-offs of each
+// level): the facts JSON now also carries renewalsDueSoonDetail (client NAMES behind the
+// renewals-due-soon count, not just the number) on this internal path only — this adds no new
+// query, just one more selected column on a query that already ran, so it adds no measurable CPU
+// load. A deeper level (comparing against several past revenue cycles) was explicitly deferred:
+// that would multiply the existing revenue queries by however many cycles are compared, against
+// tables with no dedicated date-range index yet — any CPU-heavier change like that is on hold
+// until the project moves off the shared instance onto its own VPS.
 import { createClient } from 'npm:@supabase/supabase-js@2.114.0';
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
@@ -68,6 +77,7 @@ Deno.serve(async (req) => {
   const systemPrompt = `انتي مساعد تنفيذي لنظام KMS. هتدّيلك أرقام حقيقية عن الوضع الحالي (JSON)، ومطلوب منك تقولي لو فيه حاجة تستاهل إن مدير تنفيذي يعرفها دلوقتي — زي عقد قريب من الانتهاء بشكل عاجل، ارتفاع ملحوظ في المهام المتأخرة، تحقيق أو تقصير واضح في الـ Target، أو أي حاجة شاذة تانية واضحة من الأرقام.
 القواعد:
 - اتكلمي بس من الأرقام دي، من غير أي افتراض: ${JSON.stringify(facts)}
+- لو فيه عميل بالاسم جوا renewalsDueSoonDetail قريب من الانتهاء وتستاهل تنبيه، اذكري اسمه صراحة بدل ما تقولي "فيه عميل" بس.
 - لو مفيش حاجة فعلًا تستاهل تنبيه (الوضع طبيعي)، ردي بالكلمة "NONE" فقط، من غير أي كلام تاني.
 - لو فيه حاجة تستاهل، ردي بجملة أو جملتين بالعربي المصري (مصطلحات تقنية بالإنجليزي لو لزم)، ومستوى الخطورة بعدها على سطر منفصل بالظبط بالشكل: SEVERITY: info أو SEVERITY: warning أو SEVERITY: urgent.`;
 
