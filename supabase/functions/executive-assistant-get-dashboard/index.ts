@@ -238,17 +238,17 @@ Deno.serve(async (req) => {
     targetAchievementPct,
     revenueCycle: { start: cycleStartDate, end: cycleEndDate },
     generatedAt: new Date().toISOString(),
-    // Only on the internal (viewer-less) path, for executive-assistant-generate-finding — gives
-    // the hourly analysis the client NAMES behind renewalsDueSoon30d (not just the count), so a
-    // finding can say which contract is urgent instead of only how many. Deliberately NOT added to
-    // the normal viewer response: no new query, no extra load, kept narrow on purpose (level-2
-    // detail only, as agreed — no historical/multi-cycle analysis yet, that needs its own indexes
-    // first and is deferred until the project moves off the shared instance to its own VPS).
-    ...(isInternalCall ? {
-      renewalsDueSoonDetail: renewalsDueSoonRows.map((c) => ({
-        name: c.name || 'بدون اسم',
-        renewalDate: c.renewal_date,
-      })),
-    } : {}),
+    // Client NAMES behind renewalsDueSoon30d (not just the count) — same query/row-scan as
+    // renewalsDueSoon30d above, just mapped differently, so no new query or extra load. Originally
+    // internal-path-only for executive-assistant-generate-finding's hourly findings; now also
+    // returned on the normal authenticated-viewer path (2026-12-29) so executive-assistant-ask can
+    // ground a real answer to "which clients are renewing soon" instead of refusing for lack of
+    // data — every caller here already passed the viewer email/allow-list check (or the internal
+    // secret) above, so there's no new exposure, just more of what an authorized viewer could
+    // already see elsewhere in KMS.
+    renewalsDueSoonDetail: renewalsDueSoonRows.map((c) => ({
+      name: c.name || 'بدون اسم',
+      renewalDate: c.renewal_date,
+    })),
   });
 });

@@ -33,7 +33,11 @@ const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
 const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 const enabled = Deno.env.get('EXEC_ASSISTANT_VIEWERS_ENABLED') === 'true';
 const geminiApiKey = Deno.env.get('EXEC_ASSISTANT_GEMINI_API_KEY') || '';
-const geminiModel = Deno.env.get('EXEC_ASSISTANT_GEMINI_MODEL') || 'gemini-2.5-flash';
+// Default is gemini-3.8-flash: the strongest model still on Gemini's free tier as of
+// 2026-12-29 (outperforms the older gemini-2.5-pro on nearly every shared benchmark —
+// reasoning, coding, multimodal — while 2.5-pro is the only other free-tier Pro-class model).
+// EXEC_ASSISTANT_GEMINI_MODEL can override this if Google's free-tier lineup changes later.
+const geminiModel = Deno.env.get('EXEC_ASSISTANT_GEMINI_MODEL') || 'gemini-3.8-flash';
 const allowedOrigins = new Set((Deno.env.get('EXEC_ASSISTANT_ALLOWED_ORIGIN') || '')
   .split(',').map((origin) => origin.trim()).filter(Boolean));
 

@@ -38,7 +38,10 @@ const internalSecret = Deno.env.get('EXEC_ASSISTANT_INTERNAL_SECRET') || '';
 // comment) — a separate key from ai-router's shared GEMINI_API_KEY, so neither reports nor this
 // hourly job compete with each other's usage.
 const geminiApiKey = Deno.env.get('EXEC_ASSISTANT_GEMINI_API_KEY') || '';
-const geminiModel = Deno.env.get('EXEC_ASSISTANT_GEMINI_MODEL') || 'gemini-2.5-flash';
+// Default is gemini-3.8-flash: the strongest model still on Gemini's free tier as of
+// 2026-12-29 (outperforms the older gemini-2.5-pro on nearly every shared benchmark —
+// reasoning, coding, multimodal — while 2.5-pro is the only other free-tier Pro-class model).
+const geminiModel = Deno.env.get('EXEC_ASSISTANT_GEMINI_MODEL') || 'gemini-3.8-flash';
 
 Deno.serve(async (req) => {
   // No CORS/Origin handling here on purpose — this function is never called from a browser, only
