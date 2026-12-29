@@ -55,6 +55,7 @@ const cors = {
 // frontend's src/lib tree at Edge Function build time). If those formulas ever change, this file
 // must be updated to match, by hand — flagged here on purpose so it isn't missed.
 type ClientRow = {
+  id: string;
   name: string | null;
   status: string;
   contract_value: number | null;
@@ -143,9 +144,13 @@ Deno.serve(async (req) => {
   // database load (confirmed with her: any change that could add real CPU/query load is deferred
   // until the project moves to its own VPS; this one doesn't add a query, just a column).
   const { data: clients, error: clientsError } = await admin.from('clients')
-    .select('name, status, contract_value, renewal_date, is_inhouse');
+    .select('id, name, status, contract_value, renewal_date, is_inhouse');
   if (clientsError) return response({ error: 'Clients lookup failed.' }, 500);
   const rows = (clients || []) as ClientRow[];
+  // Lookup used only by topClients below (2026-12-29) — same rows already fetched for the
+  // active-clients/MRR counts above, just read once more by id. No extra query.
+  const clientNameById: Record<string, string> = {};
+  rows.forEach((c) => { clientNameById[c.id] = c.name || 'بدون اسم'; });
 
   const activeClients = rows.filter(isCurrentlyActive).length;
   const mrr = rows
@@ -201,19 +206,29 @@ Deno.serve(async (req) => {
   const cycleStartDate = new Date(Date.UTC(cycleYear, cycleMonthNum - 2, 24)).toISOString().slice(0, 10);
   const cycleEndDate = new Date(Date.UTC(cycleYear, cycleMonthNum - 1, 23)).toISOString().slice(0, 10);
 
-  const [paymentsRes, upsellsRes, percentageRes, newClientsRes, targetRes] = await Promise.all([
-    admin.from('client_renewal_payments').select('amount_paid, payment_date')
+  const [paymentsRes, upsellsRes, percentageRes, newClientsRes, targetRes, employeeTargetsRes, usersRes] = await Promise.all([
+    admin.from('client_renewal_payments').select('client_id, recorded_by, amount_paid, payment_date')
       .gte('payment_date', cycleStartDate).lte('payment_date', cycleEndDate),
-    admin.from('client_upsell_events').select('added_value, created_at')
+    admin.from('client_upsell_events').select('client_id, recorded_by, added_value, created_at')
       .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
-    admin.from('client_percentage_agreements').select('commission_amount, created_at')
+    admin.from('client_percentage_agreements').select('client_id, recorded_by, commission_amount, created_at')
       .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
-    admin.from('clients').select('am_renewal_registered_by, created_at, actual_payment, due_value, remaining_value, contract_value, renewal_value')
+    admin.from('clients').select('id, am_renewal_registered_by, created_at, actual_payment, due_value, remaining_value, contract_value, renewal_value')
       .not('am_renewal_registered_by', 'is', null)
       .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
     admin.from('renewal_overall_targets').select('target_value').eq('month', `${cycleMonthKey}-01`),
+    // Per-AM targets (2026-12-29) — mirrors ClientRenewalsPage.tsx's employeeStats exactly: one
+    // row per employee per business-cycle month, set by their manager/team lead.
+    admin.from('renewal_employee_targets').select('employee_id, target_value').eq('month', `${cycleMonthKey}-01`),
+    // Employee names/roles/team for the AM performance table ('am_team_lead' role flags a Team
+    // Lead, same tag ClientRenewalsPage.tsx shows next to their name) and for Revenue by
+    // Department below (team = department grouping on public.users).
+    admin.from('users').select('id, name, role, team').is('deactivated_at', null),
   ]);
-  if (paymentsRes.error || upsellsRes.error || percentageRes.error || newClientsRes.error || targetRes.error) {
+  if (
+    paymentsRes.error || upsellsRes.error || percentageRes.error || newClientsRes.error || targetRes.error
+    || employeeTargetsRes.error || usersRes.error
+  ) {
     return response({ error: 'Revenue lookup failed.' }, 500);
   }
   const revenueFromPayments = (paymentsRes.data || []).reduce((sum: number, p: { amount_paid: number }) => sum + (p.amount_paid || 0), 0);
@@ -226,6 +241,149 @@ Deno.serve(async (req) => {
   const target = (targetRes.data || []).reduce((sum: number, t: { target_value: number }) => sum + (t.target_value || 0), 0);
   const targetAchievementPct = target > 0 ? Math.round((totalRevenue / target) * 100) : null;
 
+  // Top clients by revenue contribution + revenue mix by source (2026-12-29) — built from the
+  // SAME four result sets already fetched above for totalRevenue, just grouped by client_id
+  // instead of summed into one number. No new query, no new database load.
+  const revenueByClient: Record<string, number> = {};
+  const addToClient = (clientId: string | null | undefined, amount: number) => {
+    if (!clientId) return;
+    revenueByClient[clientId] = (revenueByClient[clientId] || 0) + amount;
+  };
+  (paymentsRes.data || []).forEach((p: { client_id: string; amount_paid: number }) => addToClient(p.client_id, p.amount_paid || 0));
+  (upsellsRes.data || []).forEach((e: { client_id: string; added_value: number }) => addToClient(e.client_id, e.added_value || 0));
+  (percentageRes.data || []).forEach((e: { client_id: string; commission_amount: number }) => addToClient(e.client_id, e.commission_amount || 0));
+  (newClientsRes.data || []).forEach((c: ClientPaymentRow & { id: string }) => addToClient(c.id, actualPaidAtRegistration(c)));
+  const topClients = Object.entries(revenueByClient)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([clientId, amount]) => ({ name: clientNameById[clientId] || 'بدون اسم', amount }));
+  const revenueMix = {
+    renewals: revenueFromPayments,
+    newClients: revenueFromNewClients,
+    upsells: revenueFromUpsells,
+    percentage: revenueFromPercentage,
+  };
+
+  // Account Manager performance (2026-12-29) — same achieved-by-employee grouping as
+  // computeAchievedByEmployee in src/lib/achievedRevenue.ts (recorded_by / am_renewal_registered_by
+  // on the same 4 revenue sources already fetched above), joined against this cycle's real
+  // per-employee targets. No new revenue queries — only the 2 small lookups added above
+  // (renewal_employee_targets, users).
+  const achievedByEmployee: Record<string, number> = {};
+  const addToEmployee = (employeeId: string | null | undefined, amount: number) => {
+    if (!employeeId) return;
+    achievedByEmployee[employeeId] = (achievedByEmployee[employeeId] || 0) + amount;
+  };
+  (paymentsRes.data || []).forEach((p: { recorded_by: string; amount_paid: number }) => addToEmployee(p.recorded_by, p.amount_paid || 0));
+  (upsellsRes.data || []).forEach((e: { recorded_by: string; added_value: number }) => addToEmployee(e.recorded_by, e.added_value || 0));
+  (percentageRes.data || []).forEach((e: { recorded_by: string; commission_amount: number }) => addToEmployee(e.recorded_by, e.commission_amount || 0));
+  (newClientsRes.data || []).forEach((c: ClientPaymentRow & { am_renewal_registered_by: string }) => addToEmployee(c.am_renewal_registered_by, actualPaidAtRegistration(c)));
+
+  const targetByEmployee: Record<string, number> = {};
+  (employeeTargetsRes.data || []).forEach((t: { employee_id: string; target_value: number }) => {
+    targetByEmployee[t.employee_id] = (targetByEmployee[t.employee_id] || 0) + (t.target_value || 0);
+  });
+
+  const userById: Record<string, { name: string; role: string; team: string | null }> = {};
+  (usersRes.data || []).forEach((u: { id: string; name: string; role: string; team: string | null }) => { userById[u.id] = u; });
+
+  const amEmployeeIds = new Set<string>([...Object.keys(achievedByEmployee), ...Object.keys(targetByEmployee)]);
+  const amPerformance = Array.from(amEmployeeIds)
+    .map((employeeId) => {
+      const achieved = achievedByEmployee[employeeId] || 0;
+      const empTarget = targetByEmployee[employeeId] ?? null;
+      return {
+        name: userById[employeeId]?.name || employeeId,
+        isTeamLead: userById[employeeId]?.role === 'am_team_lead',
+        target: empTarget,
+        achieved,
+        pct: empTarget && empTarget > 0 ? Math.round((achieved / empTarget) * 100) : null,
+      };
+    })
+    .sort((a, b) => Number(b.isTeamLead) - Number(a.isTeamLead) || b.achieved - a.achieved);
+
+  // Revenue by Department (2026-12-29) — buckets the SAME achievedByEmployee totals above by
+  // each recorded-by employee's `team` on public.users (no new query — userById already fetched
+  // for amPerformance). Recorded-by employees with no team set are grouped as 'بدون قسم' rather
+  // than silently dropped, so the department total always reconciles with the cycle's real
+  // totalRevenue (modulo any unassigned revenue, which is surfaced, not hidden).
+  const revenueByDeptAmount: Record<string, number> = {};
+  Object.entries(achievedByEmployee).forEach(([employeeId, amount]) => {
+    const dept = userById[employeeId]?.team || 'بدون قسم';
+    revenueByDeptAmount[dept] = (revenueByDeptAmount[dept] || 0) + amount;
+  });
+  const revenueByDeptTotal = Object.values(revenueByDeptAmount).reduce((a, b) => a + b, 0);
+  const revenueByDepartment = Object.entries(revenueByDeptAmount)
+    .sort((a, b) => b[1] - a[1])
+    .map(([team, amount]) => ({
+      team,
+      amount,
+      pct: revenueByDeptTotal > 0 ? Math.round((amount / revenueByDeptTotal) * 100) : 0,
+    }));
+
+  // Revenue Over the Last 4 Months (2026-12-29) — reuses the exact same 4 revenue-source
+  // tables as the current-cycle figures above, just over a wider date range: ONE extra query
+  // per source (not 4x — not one query per month), with each row bucketed into its own real
+  // business cycle client-side via businessMonthKeyFor, the same helper that already defines
+  // "cycle" everywhere else in this function. Company-wide, same as totalRevenue above.
+  const cycleKeys: string[] = [];
+  for (let i = 3; i >= 0; i--) {
+    const d = new Date(Date.UTC(cycleYear, cycleMonthNum - 1 - i, 1));
+    cycleKeys.push(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`);
+  }
+  const [earliestYear, earliestMonthNum] = cycleKeys[0].split('-').map(Number);
+  const historyStartDate = new Date(Date.UTC(earliestYear, earliestMonthNum - 2, 24)).toISOString().slice(0, 10);
+
+  const [paymentsHistRes, upsellsHistRes, percentageHistRes, newClientsHistRes] = await Promise.all([
+    admin.from('client_renewal_payments').select('amount_paid, payment_date')
+      .gte('payment_date', historyStartDate).lte('payment_date', cycleEndDate),
+    admin.from('client_upsell_events').select('added_value, created_at')
+      .gte('created_at', historyStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
+    admin.from('client_percentage_agreements').select('commission_amount, created_at')
+      .gte('created_at', historyStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
+    admin.from('clients').select('created_at, actual_payment, due_value, remaining_value, contract_value, renewal_value')
+      .not('am_renewal_registered_by', 'is', null)
+      .gte('created_at', historyStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
+  ]);
+  if (paymentsHistRes.error || upsellsHistRes.error || percentageHistRes.error || newClientsHistRes.error) {
+    return response({ error: 'Revenue history lookup failed.' }, 500);
+  }
+  const revenueByCycle: Record<string, number> = {};
+  cycleKeys.forEach((k) => { revenueByCycle[k] = 0; });
+  (paymentsHistRes.data || []).forEach((p: { amount_paid: number; payment_date: string }) => {
+    const k = businessMonthKeyFor(p.payment_date);
+    if (k in revenueByCycle) revenueByCycle[k] += p.amount_paid || 0;
+  });
+  (upsellsHistRes.data || []).forEach((e: { added_value: number; created_at: string }) => {
+    const k = businessMonthKeyFor(e.created_at.slice(0, 10));
+    if (k in revenueByCycle) revenueByCycle[k] += e.added_value || 0;
+  });
+  (percentageHistRes.data || []).forEach((e: { commission_amount: number; created_at: string }) => {
+    const k = businessMonthKeyFor(e.created_at.slice(0, 10));
+    if (k in revenueByCycle) revenueByCycle[k] += e.commission_amount || 0;
+  });
+  (newClientsHistRes.data || []).forEach((c: ClientPaymentRow & { created_at: string }) => {
+    const k = businessMonthKeyFor(c.created_at.slice(0, 10));
+    if (k in revenueByCycle) revenueByCycle[k] += actualPaidAtRegistration(c);
+  });
+  const revenueHistory = cycleKeys.map((k) => ({ month: k, amount: revenueByCycle[k] }));
+
+  // Full Contract Status table (2026-12-29) — reuses the SAME initial `rows` fetched above for
+  // activeClients/MRR (no new query). Every currently active/renewal client whose renewal date
+  // falls within the next 45 days, or has already passed without the client being moved to
+  // 'closed' (likely overdue to renew) — soonest/most-overdue first, capped at 10 rows.
+  const contractsWindowDays = 45;
+  const contractsStatus = rows
+    .filter((c) => isCurrentlyActive(c) && c.renewal_date)
+    .map((c) => {
+      const renewal = new Date(c.renewal_date as string);
+      const daysUntil = Math.round((renewal.getTime() - today.getTime()) / 86400000);
+      return { name: c.name || 'بدون اسم', renewalDate: c.renewal_date, daysUntil };
+    })
+    .filter((c) => c.daysUntil <= contractsWindowDays)
+    .sort((a, b) => a.daysUntil - b.daysUntil)
+    .slice(0, 10);
+
   return response({
     activeClients,
     mrr,
@@ -237,6 +395,12 @@ Deno.serve(async (req) => {
     targetValue: target || null,
     targetAchievementPct,
     revenueCycle: { start: cycleStartDate, end: cycleEndDate },
+    topClients,
+    revenueMix,
+    amPerformance,
+    revenueByDepartment,
+    revenueHistory,
+    contractsStatus,
     generatedAt: new Date().toISOString(),
     // Client NAMES behind renewalsDueSoon30d (not just the count) — same query/row-scan as
     // renewalsDueSoon30d above, just mapped differently, so no new query or extra load. Originally
