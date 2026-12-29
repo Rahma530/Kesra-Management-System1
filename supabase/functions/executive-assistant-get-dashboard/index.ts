@@ -25,12 +25,21 @@
 // screen there is no Supabase Auth/RLS session backing the caller. It re-checks the caller's
 // email against executive_assistant_viewers itself (does NOT trust the artifact's own gate),
 // then uses the service-role key to run a small, fixed set of read-only aggregate queries. It
-// never returns raw client/task rows, only the aggregated numbers below.
+// never returns raw client/task rows, only the aggregated numbers below. One exception: a caller
+// that presents EXEC_ASSISTANT_INTERNAL_SECRET (never exposed to the browser) skips the email
+// check — this is for executive-assistant-generate-finding's hourly, viewer-less call only.
 import { createClient } from 'npm:@supabase/supabase-js@2.114.0';
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
 const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 const enabled = Deno.env.get('EXEC_ASSISTANT_VIEWERS_ENABLED') === 'true';
+// Lets another server-side function (executive-assistant-generate-finding, triggered hourly by
+// pg_cron — see that function's own comment) fetch these KPI facts WITHOUT a specific viewer's
+// email, since the hourly job isn't acting on behalf of any one viewer. Only matches when the
+// caller holds this exact shared secret, which is never sent to the browser/artifact — set once
+// as its own Supabase secret, distinct from the service-role key itself. A request without a
+// matching secret still goes through the normal email/viewer check below, unchanged.
+const internalSecret = Deno.env.get('EXEC_ASSISTANT_INTERNAL_SECRET') || '';
 // Same allow-list CORS pattern as the other executive-assistant-* functions — see those for why
 // this is left unset for now (artifact Origin not yet confirmed).
 const allowedOrigins = new Set((Deno.env.get('EXEC_ASSISTANT_ALLOWED_ORIGIN') || '')
@@ -103,21 +112,24 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return response({ error: 'Method not allowed.' }, 405);
   if (!enabled || !supabaseUrl || !serviceKey) return response({ error: 'Not enabled.' }, 503);
 
-  let input: { email?: string };
+  let input: { email?: string; internalSecret?: string };
   try { input = await req.json(); } catch { return response({ error: 'Invalid request.' }, 400); }
-  const email = (input?.email || '').trim().toLowerCase();
-  if (!email || email.length > 320 || !email.includes('@')) {
-    return response({ error: 'Invalid email.' }, 400);
-  }
 
   const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
 
-  // Re-verify the caller is an allowed viewer — never trust the artifact's own frontend gate for
-  // a call that can read real KMS figures.
-  const { data: viewer, error: viewerError } = await admin.from('executive_assistant_viewers')
-    .select('email').ilike('email', email).maybeSingle();
-  if (viewerError) return response({ error: 'Lookup failed.' }, 500);
-  if (!viewer) return response({ error: 'Not authorized.' }, 403);
+  const isInternalCall = !!internalSecret && input?.internalSecret === internalSecret;
+  if (!isInternalCall) {
+    const email = (input?.email || '').trim().toLowerCase();
+    if (!email || email.length > 320 || !email.includes('@')) {
+      return response({ error: 'Invalid email.' }, 400);
+    }
+    // Re-verify the caller is an allowed viewer — never trust the artifact's own frontend gate for
+    // a call that can read real KMS figures.
+    const { data: viewer, error: viewerError } = await admin.from('executive_assistant_viewers')
+      .select('email').ilike('email', email).maybeSingle();
+    if (viewerError) return response({ error: 'Lookup failed.' }, 500);
+    if (!viewer) return response({ error: 'Not authorized.' }, 403);
+  }
 
   // All clients, inhouse included — matches the real Executive dashboard exactly
   // (DashboardHub.tsx's resolveClientsForSubject returns the full client list, unfiltered by
