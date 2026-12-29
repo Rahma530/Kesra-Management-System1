@@ -220,9 +220,10 @@ Deno.serve(async (req) => {
     // Per-AM targets (2026-12-29) — mirrors ClientRenewalsPage.tsx's employeeStats exactly: one
     // row per employee per business-cycle month, set by their manager/team lead.
     admin.from('renewal_employee_targets').select('employee_id, target_value').eq('month', `${cycleMonthKey}-01`),
-    // Employee names/roles for the AM performance table — 'am_team_lead' role flags a Team Lead,
-    // same tag ClientRenewalsPage.tsx shows next to their name.
-    admin.from('users').select('id, name, role').is('deactivated_at', null),
+    // Employee names/roles/team for the AM performance table ('am_team_lead' role flags a Team
+    // Lead, same tag ClientRenewalsPage.tsx shows next to their name) and for Revenue by
+    // Department below (team = department grouping on public.users).
+    admin.from('users').select('id, name, role, team').is('deactivated_at', null),
   ]);
   if (
     paymentsRes.error || upsellsRes.error || percentageRes.error || newClientsRes.error || targetRes.error
@@ -283,8 +284,8 @@ Deno.serve(async (req) => {
     targetByEmployee[t.employee_id] = (targetByEmployee[t.employee_id] || 0) + (t.target_value || 0);
   });
 
-  const userById: Record<string, { name: string; role: string }> = {};
-  (usersRes.data || []).forEach((u: { id: string; name: string; role: string }) => { userById[u.id] = u; });
+  const userById: Record<string, { name: string; role: string; team: string | null }> = {};
+  (usersRes.data || []).forEach((u: { id: string; name: string; role: string; team: string | null }) => { userById[u.id] = u; });
 
   const amEmployeeIds = new Set<string>([...Object.keys(achievedByEmployee), ...Object.keys(targetByEmployee)]);
   const amPerformance = Array.from(amEmployeeIds)
@@ -301,6 +302,25 @@ Deno.serve(async (req) => {
     })
     .sort((a, b) => Number(b.isTeamLead) - Number(a.isTeamLead) || b.achieved - a.achieved);
 
+  // Revenue by Department (2026-12-29) — buckets the SAME achievedByEmployee totals above by
+  // each recorded-by employee's `team` on public.users (no new query — userById already fetched
+  // for amPerformance). Recorded-by employees with no team set are grouped as 'بدون قسم' rather
+  // than silently dropped, so the department total always reconciles with the cycle's real
+  // totalRevenue (modulo any unassigned revenue, which is surfaced, not hidden).
+  const revenueByDeptAmount: Record<string, number> = {};
+  Object.entries(achievedByEmployee).forEach(([employeeId, amount]) => {
+    const dept = userById[employeeId]?.team || 'بدون قسم';
+    revenueByDeptAmount[dept] = (revenueByDeptAmount[dept] || 0) + amount;
+  });
+  const revenueByDeptTotal = Object.values(revenueByDeptAmount).reduce((a, b) => a + b, 0);
+  const revenueByDepartment = Object.entries(revenueByDeptAmount)
+    .sort((a, b) => b[1] - a[1])
+    .map(([team, amount]) => ({
+      team,
+      amount,
+      pct: revenueByDeptTotal > 0 ? Math.round((amount / revenueByDeptTotal) * 100) : 0,
+    }));
+
   return response({
     activeClients,
     mrr,
@@ -315,6 +335,7 @@ Deno.serve(async (req) => {
     topClients,
     revenueMix,
     amPerformance,
+    revenueByDepartment,
     generatedAt: new Date().toISOString(),
     // Client NAMES behind renewalsDueSoon30d (not just the count) — same query/row-scan as
     // renewalsDueSoon30d above, just mapped differently, so no new query or extra load. Originally
