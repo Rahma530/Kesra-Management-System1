@@ -108,6 +108,23 @@ Deno.serve(async (req) => {
     .reduce((sum, c) => sum + (c.contract_value || 0), 0);
   const renewalsDueSoon = rows.filter((c) => isRenewalApproaching(c, 30)).length;
 
+  // Breakdown only — the totals above stay combined (matching the real dashboard exactly, see
+  // the comment above). She asked for inhouse clients (Kesraa/Fast Growth/Top Rate) to be
+  // distinguishable, not silently merged, so this exposes how much of the combined total each
+  // group contributes without changing what the combined number itself means.
+  const inhouseRows = rows.filter((c) => c.is_inhouse);
+  const externalRows = rows.filter((c) => !c.is_inhouse);
+  const breakdown = {
+    inhouse: {
+      activeClients: inhouseRows.filter(isCurrentlyActive).length,
+      mrr: inhouseRows.filter((c) => isCurrentlyActive(c) || isPaused(c)).reduce((sum, c) => sum + (c.contract_value || 0), 0),
+    },
+    external: {
+      activeClients: externalRows.filter(isCurrentlyActive).length,
+      mrr: externalRows.filter((c) => isCurrentlyActive(c) || isPaused(c)).reduce((sum, c) => sum + (c.contract_value || 0), 0),
+    },
+  };
+
   // Overdue open tasks by team — same filter as fetchOverdueOpenTaskTeams (lib/supabase.ts):
   // due_date in the past, status not completed/closed, org-wide (not windowed to one person).
   // Relies on idx_tasks_due_date_open (see the migration shipped alongside this function) so this
@@ -129,6 +146,7 @@ Deno.serve(async (req) => {
   return response({
     activeClients,
     mrr,
+    clientBreakdown: breakdown,
     renewalsDueSoon30d: renewalsDueSoon,
     overdueTasksTotal: overdueTotal,
     overdueTasksByTeam: overdueByTeam,
