@@ -57,6 +57,7 @@ import { getRenewalTeamSize as getRenewalTeamSizeSafe } from '../lib/renewalTeam
 // server-side error message and showing only its generic fallback instead. See errorMessage.ts.
 import { getErrorMessage } from '../lib/errorMessage';
 import { actualPaidAtRegistration } from '../lib/clientPayment';
+import { businessMonthKeyFor, computeAchievedByEmployee } from '../lib/achievedRevenue';
 
 // Every ServiceType that participates in the Team Size formula at all (i.e. every one of them —
 // a service missing a row just means +0, same as branding/graphic_design/moderation today).
@@ -541,18 +542,12 @@ interface ClientRenewalsPageProps {
   onUpdateClientDetails?: (clientId: string, patch: Record<string, unknown>) => Promise<void>;
 }
 
-// Owner's 2026-12-05 clarification: the company's actual "month", for renewal targets, is a fixed,
-// recurring billing cycle running from the 24th of one calendar month to the 23rd of the next —
-// NOT the calendar month itself — and is named after the month the cycle ENDS in (24 Nov–23 Dec
-// is "December", so a target row's month='2026-12-01' means that cycle, not calendar December).
-// Any place that needs "which target-month row does this date belong to" must go through this,
-// not a bare .slice(0, 7) — a date from the 24th through the end of a calendar month belongs to
-// NEXT month's row, not that calendar month's own.
-const businessMonthKeyFor = (iso: string): string => {
-  const date = new Date(`${iso}T00:00:00Z`);
-  const bumped = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + (date.getUTCDate() >= 24 ? 1 : 0), 1));
-  return bumped.toISOString().slice(0, 7);
-};
+// businessMonthKeyFor moved to src/lib/achievedRevenue.ts (2026-12-29) so the KMS Executive
+// Assistant's real-data work can reference the exact same business-cycle definition in its own
+// comments/reimplementation, instead of this component being the only place it was defined.
+// Behavior unchanged: the company's actual "month" for renewal targets is a fixed, recurring
+// billing cycle running from the 24th of one calendar month to the 23rd of the next — NOT the
+// calendar month itself — named after the month the cycle ENDS in (24 Nov-23 Dec is "December").
 const cycleSequence = (client: ClientRecord) => (client.renewal_history_count ?? 0) + 1;
 
 // Owner's 2026-12-05 final word: Delete is open on every Upsell, unconditionally — no "later
@@ -1267,78 +1262,20 @@ export const ClientRenewalsPage: React.FC<ClientRenewalsPageProps> = ({
     (!targetRangeEndMonth || targetMonth.slice(0, 7) <= targetRangeEndMonth);
   const employeeStats = useMemo(() => {
     const scopedIds = visibleAgentIds ? Array.from(visibleAgentIds) : agentOptions.map((u) => u.id);
-    const achievedByEmployee = new Map<string, number>();
-    // Owner's 2026-12-02 fix: "Achieved" here used to be pinned to the current CALENDAR month
-    // (payment_date.slice(0,7) === month), while Due/Achievements already let the AM pick any
-    // date range (dueDateFrom/dueDateTo, owner's 2026-11-19 request). That mismatch meant every
-    // renewal from a previous month vanished from Team Performance/the quick Achieved summary
-    // the moment the calendar rolled over — even though it was still sitting right there in the
-    // Achievements tab. Now both use the exact same range (same empty-bound-means-unrestricted
-    // convention as dueClients below), so widening the date filter reveals the same renewals
-    // everywhere on this page, consistently.
-    clientRenewalPayments
-      .filter(
-        (p) =>
-          (!dueDateFrom || p.payment_date >= dueDateFrom) &&
-          (!dueDateTo || p.payment_date <= dueDateTo) &&
-          (!visibleAgentIds || visibleAgentIds.has(p.recorded_by))
-      )
-      .forEach((p) => {
-        achievedByEmployee.set(p.recorded_by, (achievedByEmployee.get(p.recorded_by) || 0) + p.amount_paid);
-      });
-
-    // Owner's 2026-12-03 request: an Upsell counts toward the same AM's "Achieved" figure here,
-    // same date range as renewal payments above — added_value is the delta it added, never the
-    // client's whole new total (which would double-count whatever was already credited earlier).
-    clientUpsellEvents
-      .filter(
-        (e) =>
-          (!dueDateFrom || e.created_at.slice(0, 10) >= dueDateFrom) &&
-          (!dueDateTo || e.created_at.slice(0, 10) <= dueDateTo) &&
-          (!visibleAgentIds || visibleAgentIds.has(e.recorded_by))
-      )
-      .forEach((e) => {
-        achievedByEmployee.set(e.recorded_by, (achievedByEmployee.get(e.recorded_by) || 0) + e.added_value);
-      });
-
-    // Owner's 2026-12-05 request: a brand-new client's value counts toward the registering AM's
-    // "Achieved" figure here too — renewal payments, Upsells and New Client registrations are all
-    // a financial result the same way, so all three get summed into the same total per AM.
-    //
-    // Bug fixed 2026-12-28 (owner report: this screen's Achieved total/percentage never matched
-    // its Target, specifically whenever a New Client registration was in range) — see
-    // actualPaidAtRegistration above.
-    clients
-      .filter(
-        (c) =>
-          !!c.am_renewal_registered_by &&
-          (!dueDateFrom || (c.created_at || '').slice(0, 10) >= dueDateFrom) &&
-          (!dueDateTo || (c.created_at || '').slice(0, 10) <= dueDateTo) &&
-          (!visibleAgentIds || visibleAgentIds.has(c.am_renewal_registered_by))
-      )
-      .forEach((c) => {
-        const registeredBy = c.am_renewal_registered_by as string;
-        const value = actualPaidAtRegistration(c);
-        if (!Number.isNaN(value) && value > 0) {
-          achievedByEmployee.set(registeredBy, (achievedByEmployee.get(registeredBy) || 0) + value);
-        }
-      });
-
-    // Owner's 2026-12-16 request: a Percentage agreement's own commission_amount counts toward the
-    // recording AM's "Achieved" figure too, same as a renewal payment/Upsell/New Client — all four
-    // are a financial result credited to the AM the same way. Same date range (matched against the
-    // agreement's own created_at, same field amRenewalPercentageAgreements already uses) and the
-    // same visibility scoping as every source above.
-    clientPercentageAgreements
-      .filter(
-        (e) =>
-          (!dueDateFrom || e.created_at.slice(0, 10) >= dueDateFrom) &&
-          (!dueDateTo || e.created_at.slice(0, 10) <= dueDateTo) &&
-          (!visibleAgentIds || visibleAgentIds.has(e.recorded_by))
-      )
-      .forEach((e) => {
-        achievedByEmployee.set(e.recorded_by, (achievedByEmployee.get(e.recorded_by) || 0) + e.commission_amount);
-      });
+    // Extracted 2026-12-29 into src/lib/achievedRevenue.ts — same four sources (renewal payments,
+    // Upsells, New Client registrations, Percentage commissions), same date-range/visibility
+    // semantics as before. See that file's own comment for why this is now a shared, standalone
+    // function rather than inlined here: the KMS Executive Assistant's real-data Edge Function
+    // needs the exact same formula, and inlining it risked a second, drifting copy of this figure.
+    const achievedByEmployee = computeAchievedByEmployee({
+      clientRenewalPayments,
+      clientUpsellEvents,
+      clientPercentageAgreements,
+      clients,
+      dateFrom: dueDateFrom,
+      dateTo: dueDateTo,
+      agentIds: visibleAgentIds,
+    });
 
     // When an Agent filter is set, show ONLY that agent — not that agent plus every other
     // employee who happens to have a target set for this month (the earlier bug: Farah kept

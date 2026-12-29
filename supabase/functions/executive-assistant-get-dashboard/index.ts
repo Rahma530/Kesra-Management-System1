@@ -8,12 +8,18 @@
 // business logic — this function must never show a different "active clients"/"MRR" number than
 // the real KMS dashboard shows for the same data.
 //
-// Deliberately OUT of scope here (same reason PR #556 flagged it, still true): "Total Revenue"/
-// "Target Achievement %"/the revenue-by-month chart the demo artifact currently mocks. Those
-// depend on ClientRenewalsPage.tsx's Achieved-total logic (renewal payments + Upsells + New
-// Clients + Percentage commissions), which is still evolving there — computing it a second time
-// here, independently, would risk two drifting sources of truth for the same revenue number.
-// That needs extracting as a shared helper in the main KMS codebase FIRST, not duplicated here.
+// Total Revenue / Target Achievement % (2026-12-29): now included below too. The owner's
+// "Achieved" formula (renewal payments + Upsells + New Client registrations + Percentage
+// commissions, over the current 24th-23rd business cycle) was extracted out of
+// ClientRenewalsPage.tsx into src/lib/achievedRevenue.ts first, specifically so this function has
+// one canonical, shared place to mirror instead of re-deriving the rule from scratch. Edge
+// Functions here can't import that file directly (see the ClientRow comment below for why), so
+// what follows is a deliberate, hand-kept copy of achievedRevenue.ts's computeAchievedByEmployee —
+// if that formula changes, this copy must change too, or this number will drift from the real one.
+//
+// Still OUT of scope: the revenue-by-month bar chart the demo artifact mocks (a historical
+// trend, not a single current figure) — that's a separate, bigger query (several past cycles)
+// better left for whenever the chart itself is wired up, not bundled into this KPI call.
 //
 // Security: this function is reachable from the public artifact page, so unlike a normal KMS
 // screen there is no Supabase Auth/RLS session backing the caller. It re-checks the caller's
@@ -55,6 +61,28 @@ const isRenewalApproaching = (c: ClientRow, days = 30) => {
   const windowEnd = new Date(now);
   windowEnd.setDate(windowEnd.getDate() + days);
   return renewal >= now && renewal <= windowEnd;
+};
+
+// Mirrors src/lib/achievedRevenue.ts's businessMonthKeyFor exactly: the owner's "month" for
+// renewal targets is a fixed 24th-to-23rd cycle, named after the month it ENDS in.
+function businessMonthKeyFor(iso: string): string {
+  const date = new Date(`${iso}T00:00:00Z`);
+  const bumped = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + (date.getUTCDate() >= 24 ? 1 : 0), 1));
+  return bumped.toISOString().slice(0, 7);
+}
+// Mirrors clientPayment.ts's actualPaidAtRegistration exactly (same three-step priority order).
+type ClientPaymentRow = {
+  actual_payment: number | null;
+  due_value: number | null;
+  remaining_value: number | null;
+  contract_value: number | null;
+  renewal_value: number | null;
+};
+const actualPaidAtRegistration = (c: ClientPaymentRow): number => {
+  if (c.actual_payment != null) return Math.max(0, Number(c.actual_payment));
+  return c.due_value != null
+    ? Math.max(0, Number(c.due_value) - Number(c.remaining_value ?? 0))
+    : Number(c.contract_value ?? c.renewal_value ?? 0);
 };
 
 Deno.serve(async (req) => {
@@ -143,6 +171,43 @@ Deno.serve(async (req) => {
   });
   const overdueTotal = Object.values(overdueByTeam).reduce((a, b) => a + b, 0);
 
+  // Total Revenue / Target Achievement % — the current 24th-23rd business cycle only (same
+  // cycle definition as ClientRenewalsPage.tsx/achievedRevenue.ts), company-wide (no agent
+  // scoping — this is the executive's whole-team figure, same as targetAchievedSummary there).
+  const today = new Date();
+  const todayIsoLocal = today.toISOString().slice(0, 10);
+  const cycleMonthKey = businessMonthKeyFor(todayIsoLocal); // e.g. "2027-01"
+  const [cycleYear, cycleMonthNum] = cycleMonthKey.split('-').map(Number);
+  // Cycle named "cycleMonthKey" runs 24th of the PREVIOUS calendar month through the 23rd of
+  // cycleMonthKey itself (e.g. cycle "2027-01" = 2026-12-24 .. 2027-01-23).
+  const cycleStartDate = new Date(Date.UTC(cycleYear, cycleMonthNum - 2, 24)).toISOString().slice(0, 10);
+  const cycleEndDate = new Date(Date.UTC(cycleYear, cycleMonthNum - 1, 23)).toISOString().slice(0, 10);
+
+  const [paymentsRes, upsellsRes, percentageRes, newClientsRes, targetRes] = await Promise.all([
+    admin.from('client_renewal_payments').select('amount_paid, payment_date')
+      .gte('payment_date', cycleStartDate).lte('payment_date', cycleEndDate),
+    admin.from('client_upsell_events').select('added_value, created_at')
+      .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
+    admin.from('client_percentage_agreements').select('commission_amount, created_at')
+      .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
+    admin.from('clients').select('am_renewal_registered_by, created_at, actual_payment, due_value, remaining_value, contract_value, renewal_value')
+      .not('am_renewal_registered_by', 'is', null)
+      .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
+    admin.from('renewal_overall_targets').select('target_value').eq('month', `${cycleMonthKey}-01`),
+  ]);
+  if (paymentsRes.error || upsellsRes.error || percentageRes.error || newClientsRes.error || targetRes.error) {
+    return response({ error: 'Revenue lookup failed.' }, 500);
+  }
+  const revenueFromPayments = (paymentsRes.data || []).reduce((sum: number, p: { amount_paid: number }) => sum + (p.amount_paid || 0), 0);
+  const revenueFromUpsells = (upsellsRes.data || []).reduce((sum: number, e: { added_value: number }) => sum + (e.added_value || 0), 0);
+  const revenueFromPercentage = (percentageRes.data || []).reduce((sum: number, e: { commission_amount: number }) => sum + (e.commission_amount || 0), 0);
+  const revenueFromNewClients = (newClientsRes.data || []).reduce(
+    (sum: number, c: ClientPaymentRow) => sum + actualPaidAtRegistration(c), 0
+  );
+  const totalRevenue = revenueFromPayments + revenueFromUpsells + revenueFromPercentage + revenueFromNewClients;
+  const target = (targetRes.data || []).reduce((sum: number, t: { target_value: number }) => sum + (t.target_value || 0), 0);
+  const targetAchievementPct = target > 0 ? Math.round((totalRevenue / target) * 100) : null;
+
   return response({
     activeClients,
     mrr,
@@ -150,6 +215,10 @@ Deno.serve(async (req) => {
     renewalsDueSoon30d: renewalsDueSoon,
     overdueTasksTotal: overdueTotal,
     overdueTasksByTeam: overdueByTeam,
+    totalRevenue,
+    targetValue: target || null,
+    targetAchievementPct,
+    revenueCycle: { start: cycleStartDate, end: cycleEndDate },
     generatedAt: new Date().toISOString(),
   });
 });
