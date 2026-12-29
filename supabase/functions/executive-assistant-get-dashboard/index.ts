@@ -368,6 +368,22 @@ Deno.serve(async (req) => {
   });
   const revenueHistory = cycleKeys.map((k) => ({ month: k, amount: revenueByCycle[k] }));
 
+  // Full Contract Status table (2026-12-29) — reuses the SAME initial `rows` fetched above for
+  // activeClients/MRR (no new query). Every currently active/renewal client whose renewal date
+  // falls within the next 45 days, or has already passed without the client being moved to
+  // 'closed' (likely overdue to renew) — soonest/most-overdue first, capped at 10 rows.
+  const contractsWindowDays = 45;
+  const contractsStatus = rows
+    .filter((c) => isCurrentlyActive(c) && c.renewal_date)
+    .map((c) => {
+      const renewal = new Date(c.renewal_date as string);
+      const daysUntil = Math.round((renewal.getTime() - today.getTime()) / 86400000);
+      return { name: c.name || 'بدون اسم', renewalDate: c.renewal_date, daysUntil };
+    })
+    .filter((c) => c.daysUntil <= contractsWindowDays)
+    .sort((a, b) => a.daysUntil - b.daysUntil)
+    .slice(0, 10);
+
   return response({
     activeClients,
     mrr,
@@ -384,6 +400,7 @@ Deno.serve(async (req) => {
     amPerformance,
     revenueByDepartment,
     revenueHistory,
+    contractsStatus,
     generatedAt: new Date().toISOString(),
     // Client NAMES behind renewalsDueSoon30d (not just the count) — same query/row-scan as
     // renewalsDueSoon30d above, just mapped differently, so no new query or extra load. Originally
