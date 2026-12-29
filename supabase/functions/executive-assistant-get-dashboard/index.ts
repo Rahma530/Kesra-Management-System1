@@ -206,19 +206,28 @@ Deno.serve(async (req) => {
   const cycleStartDate = new Date(Date.UTC(cycleYear, cycleMonthNum - 2, 24)).toISOString().slice(0, 10);
   const cycleEndDate = new Date(Date.UTC(cycleYear, cycleMonthNum - 1, 23)).toISOString().slice(0, 10);
 
-  const [paymentsRes, upsellsRes, percentageRes, newClientsRes, targetRes] = await Promise.all([
-    admin.from('client_renewal_payments').select('client_id, amount_paid, payment_date')
+  const [paymentsRes, upsellsRes, percentageRes, newClientsRes, targetRes, employeeTargetsRes, usersRes] = await Promise.all([
+    admin.from('client_renewal_payments').select('client_id, recorded_by, amount_paid, payment_date')
       .gte('payment_date', cycleStartDate).lte('payment_date', cycleEndDate),
-    admin.from('client_upsell_events').select('client_id, added_value, created_at')
+    admin.from('client_upsell_events').select('client_id, recorded_by, added_value, created_at')
       .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
-    admin.from('client_percentage_agreements').select('client_id, commission_amount, created_at')
+    admin.from('client_percentage_agreements').select('client_id, recorded_by, commission_amount, created_at')
       .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
     admin.from('clients').select('id, am_renewal_registered_by, created_at, actual_payment, due_value, remaining_value, contract_value, renewal_value')
       .not('am_renewal_registered_by', 'is', null)
       .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
     admin.from('renewal_overall_targets').select('target_value').eq('month', `${cycleMonthKey}-01`),
+    // Per-AM targets (2026-12-29) — mirrors ClientRenewalsPage.tsx's employeeStats exactly: one
+    // row per employee per business-cycle month, set by their manager/team lead.
+    admin.from('renewal_employee_targets').select('employee_id, target_value').eq('month', `${cycleMonthKey}-01`),
+    // Employee names/roles for the AM performance table — 'am_team_lead' role flags a Team Lead,
+    // same tag ClientRenewalsPage.tsx shows next to their name.
+    admin.from('users').select('id, name, role').is('deactivated_at', null),
   ]);
-  if (paymentsRes.error || upsellsRes.error || percentageRes.error || newClientsRes.error || targetRes.error) {
+  if (
+    paymentsRes.error || upsellsRes.error || percentageRes.error || newClientsRes.error || targetRes.error
+    || employeeTargetsRes.error || usersRes.error
+  ) {
     return response({ error: 'Revenue lookup failed.' }, 500);
   }
   const revenueFromPayments = (paymentsRes.data || []).reduce((sum: number, p: { amount_paid: number }) => sum + (p.amount_paid || 0), 0);
@@ -254,6 +263,44 @@ Deno.serve(async (req) => {
     percentage: revenueFromPercentage,
   };
 
+  // Account Manager performance (2026-12-29) — same achieved-by-employee grouping as
+  // computeAchievedByEmployee in src/lib/achievedRevenue.ts (recorded_by / am_renewal_registered_by
+  // on the same 4 revenue sources already fetched above), joined against this cycle's real
+  // per-employee targets. No new revenue queries — only the 2 small lookups added above
+  // (renewal_employee_targets, users).
+  const achievedByEmployee: Record<string, number> = {};
+  const addToEmployee = (employeeId: string | null | undefined, amount: number) => {
+    if (!employeeId) return;
+    achievedByEmployee[employeeId] = (achievedByEmployee[employeeId] || 0) + amount;
+  };
+  (paymentsRes.data || []).forEach((p: { recorded_by: string; amount_paid: number }) => addToEmployee(p.recorded_by, p.amount_paid || 0));
+  (upsellsRes.data || []).forEach((e: { recorded_by: string; added_value: number }) => addToEmployee(e.recorded_by, e.added_value || 0));
+  (percentageRes.data || []).forEach((e: { recorded_by: string; commission_amount: number }) => addToEmployee(e.recorded_by, e.commission_amount || 0));
+  (newClientsRes.data || []).forEach((c: ClientPaymentRow & { am_renewal_registered_by: string }) => addToEmployee(c.am_renewal_registered_by, actualPaidAtRegistration(c)));
+
+  const targetByEmployee: Record<string, number> = {};
+  (employeeTargetsRes.data || []).forEach((t: { employee_id: string; target_value: number }) => {
+    targetByEmployee[t.employee_id] = (targetByEmployee[t.employee_id] || 0) + (t.target_value || 0);
+  });
+
+  const userById: Record<string, { name: string; role: string }> = {};
+  (usersRes.data || []).forEach((u: { id: string; name: string; role: string }) => { userById[u.id] = u; });
+
+  const amEmployeeIds = new Set<string>([...Object.keys(achievedByEmployee), ...Object.keys(targetByEmployee)]);
+  const amPerformance = Array.from(amEmployeeIds)
+    .map((employeeId) => {
+      const achieved = achievedByEmployee[employeeId] || 0;
+      const empTarget = targetByEmployee[employeeId] ?? null;
+      return {
+        name: userById[employeeId]?.name || employeeId,
+        isTeamLead: userById[employeeId]?.role === 'am_team_lead',
+        target: empTarget,
+        achieved,
+        pct: empTarget && empTarget > 0 ? Math.round((achieved / empTarget) * 100) : null,
+      };
+    })
+    .sort((a, b) => Number(b.isTeamLead) - Number(a.isTeamLead) || b.achieved - a.achieved);
+
   return response({
     activeClients,
     mrr,
@@ -267,6 +314,7 @@ Deno.serve(async (req) => {
     revenueCycle: { start: cycleStartDate, end: cycleEndDate },
     topClients,
     revenueMix,
+    amPerformance,
     generatedAt: new Date().toISOString(),
     // Client NAMES behind renewalsDueSoon30d (not just the count) — same query/row-scan as
     // renewalsDueSoon30d above, just mapped differently, so no new query or extra load. Originally
