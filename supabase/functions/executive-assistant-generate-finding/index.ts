@@ -9,10 +9,10 @@
 // Flow:
 //  1. Fetch the same real KPI facts executive-assistant-get-dashboard already exposes, via its
 //     internal (viewer-less) path — never re-derive the KPI formulas a third time here.
-//  2. Ask Claude once: is there anything in these facts an executive should be told about this
-//     hour (an urgent contract, an overdue-tasks spike, a strong/weak target pace, etc)? Told
-//     explicitly to answer exactly "NONE" when nothing stands out, rather than invent a finding
-//     just to have something to say.
+//  2. Ask the AI model once: is there anything in these facts an executive should be told about
+//     this hour (an urgent contract, an overdue-tasks spike, a strong/weak target pace, etc)?
+//     Told explicitly to answer exactly "NONE" when nothing stands out, rather than invent a
+//     finding just to have something to say.
 //  3. If not NONE, insert one row into executive_assistant_findings (service role only — see the
 //     table's own RLS comment). The artifact reads this table back via executive-assistant-get-findings.
 //
@@ -25,8 +25,11 @@ const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
 const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 const enabled = Deno.env.get('EXEC_ASSISTANT_VIEWERS_ENABLED') === 'true';
 const internalSecret = Deno.env.get('EXEC_ASSISTANT_INTERNAL_SECRET') || '';
-const anthropicApiKey = Deno.env.get('ANTHROPIC_API_KEY') || '';
-const anthropicModel = Deno.env.get('ANTHROPIC_MODEL') || 'claude-sonnet-5';
+// Same dedicated, free Gemini key as executive-assistant-ask (her choice, see that function's own
+// comment) — a separate key from ai-router's shared GEMINI_API_KEY, so neither reports nor this
+// hourly job compete with each other's usage.
+const geminiApiKey = Deno.env.get('EXEC_ASSISTANT_GEMINI_API_KEY') || '';
+const geminiModel = Deno.env.get('EXEC_ASSISTANT_GEMINI_MODEL') || 'gemini-2.5-flash';
 
 Deno.serve(async (req) => {
   // No CORS/Origin handling here on purpose — this function is never called from a browser, only
@@ -37,7 +40,7 @@ Deno.serve(async (req) => {
   if (!enabled || !supabaseUrl || !serviceKey || !internalSecret) {
     return new Response(JSON.stringify({ error: 'Not enabled.' }), { status: 503 });
   }
-  if (!anthropicApiKey) {
+  if (!geminiApiKey) {
     return new Response(JSON.stringify({ error: 'AI model not configured.' }), { status: 503 });
   }
 
@@ -70,26 +73,21 @@ Deno.serve(async (req) => {
 
   let resultText = '';
   try {
-    const anthropicRes = await fetch('https://api.anthropic.com/v1/messages', {
+    const geminiRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
       method: 'POST',
-      headers: {
-        'x-api-key': anthropicApiKey,
-        'anthropic-version': '2023-06-01',
-        'Content-Type': 'application/json',
-      },
+      headers: { 'x-goog-api-key': geminiApiKey, 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        model: anthropicModel,
-        max_tokens: 250,
-        system: systemPrompt,
-        messages: [{ role: 'user', content: 'حلل الأرقام الحالية وقولي لو فيه تنبيه يستاهل.' }],
+        contents: [{ role: 'user', parts: [{ text: 'حلل الأرقام الحالية وقولي لو فيه تنبيه يستاهل.' }] }],
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        generationConfig: { maxOutputTokens: 250 },
       }),
     });
-    if (!anthropicRes.ok) {
+    if (!geminiRes.ok) {
       return new Response(JSON.stringify({ error: 'AI model request failed.' }), { status: 502 });
     }
-    const data = await anthropicRes.json().catch(() => null);
-    resultText = (data?.content || [])
-      .map((block: { type?: string; text?: string }) => (block.type === 'text' ? block.text || '' : ''))
+    const data = await geminiRes.json().catch(() => null);
+    resultText = (data?.candidates?.[0]?.content?.parts || [])
+      .map((p: { text?: string }) => p.text || '')
       .join('')
       .trim();
   } catch {
