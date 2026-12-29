@@ -38,6 +38,12 @@ const geminiApiKey = Deno.env.get('EXEC_ASSISTANT_GEMINI_API_KEY') || '';
 // reasoning, coding, multimodal — while 2.5-pro is the only other free-tier Pro-class model).
 // EXEC_ASSISTANT_GEMINI_MODEL can override this if Google's free-tier lineup changes later.
 const geminiModel = Deno.env.get('EXEC_ASSISTANT_GEMINI_MODEL') || 'gemini-3.8-flash';
+// Same shared secret executive-assistant-generate-finding uses to call get-dashboard without a
+// viewer — this function's own internal fetch to get-dashboard (below) now uses it too, instead
+// of re-sending the caller's email: by the time we reach that fetch, THIS function has already
+// verified the caller's JWT + allow-list membership itself, so get-dashboard doesn't need to
+// repeat that check against a second, less-trustworthy source.
+const internalSecret = Deno.env.get('EXEC_ASSISTANT_INTERNAL_SECRET') || '';
 const allowedOrigins = new Set((Deno.env.get('EXEC_ASSISTANT_ALLOWED_ORIGIN') || '')
   .split(',').map((origin) => origin.trim()).filter(Boolean));
 
@@ -48,6 +54,21 @@ const cors = {
 };
 
 const MAX_QUESTION_LENGTH = 500;
+
+// Extracts and verifies the caller's email from a real Supabase Auth access token, minted by the
+// one-time-code sign-in the artifact's access gate now requires (2026-12-29 security fix) — NEVER
+// trusts a client-supplied `email` string for this anymore (hand-kept copy of the same helper in
+// executive-assistant-get-dashboard — Edge Functions here only import from inside their own
+// directory, see that file's own comment on this).
+type SupabaseAdminClient = ReturnType<typeof createClient>;
+async function getVerifiedEmailFromJwt(req: Request, admin: SupabaseAdminClient): Promise<string | null> {
+  const authHeader = req.headers.get('Authorization') || '';
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  if (!token) return null;
+  const { data, error } = await admin.auth.getUser(token);
+  if (error || !data?.user?.email) return null;
+  return data.user.email.toLowerCase();
+}
 
 Deno.serve(async (req) => {
   const origin = req.headers.get('Origin');
@@ -67,13 +88,9 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return response({ error: 'Method not allowed.' }, 405);
   if (!enabled || !supabaseUrl || !serviceKey) return response({ error: 'Not enabled.' }, 503);
 
-  let input: { email?: string; question?: string };
+  let input: { question?: string };
   try { input = await req.json(); } catch { return response({ error: 'Invalid request.' }, 400); }
-  const email = (input?.email || '').trim().toLowerCase();
   const question = (input?.question || '').trim();
-  if (!email || email.length > 320 || !email.includes('@')) {
-    return response({ error: 'Invalid email.' }, 400);
-  }
   if (!question) return response({ error: 'Empty question.' }, 400);
   if (question.length > MAX_QUESTION_LENGTH) {
     return response({ error: 'Question too long.' }, 400);
@@ -81,13 +98,18 @@ Deno.serve(async (req) => {
 
   const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
 
+  const email = await getVerifiedEmailFromJwt(req, admin);
+  if (!email) return response({ error: 'Not authorized.' }, 401);
   const { data: viewer, error: viewerError } = await admin.from('executive_assistant_viewers')
     .select('email').ilike('email', email).maybeSingle();
   if (viewerError) return response({ error: 'Lookup failed.' }, 500);
   if (!viewer) return response({ error: 'Not authorized.' }, 403);
 
   // Step 2: fetch the real KPI facts from the one function that already computes them, instead of
-  // re-deriving any of this function's own copy of the formulas.
+  // re-deriving any of this function's own copy of the formulas. Uses the internal-secret path
+  // (not the caller's email) — the allow-list check just above already authorized this request,
+  // so get-dashboard doesn't need to re-derive that decision from a second source.
+  if (!internalSecret) return response({ error: 'Not configured.' }, 503);
   let facts: Record<string, unknown>;
   try {
     const dashRes = await fetch(`${supabaseUrl}/functions/v1/executive-assistant-get-dashboard`, {
@@ -97,7 +119,7 @@ Deno.serve(async (req) => {
         'apikey': serviceKey,
         'Authorization': `Bearer ${serviceKey}`,
       },
-      body: JSON.stringify({ email }),
+      body: JSON.stringify({ internalSecret }),
     });
     facts = await dashRes.json();
     if (!dashRes.ok || facts.error) {

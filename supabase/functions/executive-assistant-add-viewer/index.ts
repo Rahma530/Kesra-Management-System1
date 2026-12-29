@@ -3,13 +3,16 @@
 // person who owns this feature deliberately chose that adding someone should only require that
 // the requester is themselves already on the allow-list — nothing more, no one else (her
 // included — she is intentionally never seeded onto this list, see the migration this table
-// comes from) can add anyone, since requester_email must already pass the same lookup used by
-// executive-assistant-verify-viewer.
+// comes from) can add anyone, since the requester's email must already pass the same lookup used
+// by executive-assistant-verify-viewer.
 //
-// Same deliberate limits as executive-assistant-verify-viewer: no Supabase Auth JWT (no KMS
-// login involved), so deploy with JWT verification DISABLED (--no-verify-jwt); requester_email is
-// a claimed string, not a proven identity (no one-time code); only ever touches the one
-// executive_assistant_viewers allow-list table, nothing else in KMS.
+// 2026-12-29 security fix: the requester's identity now comes from a real Supabase Auth access
+// token (minted by the artifact's one-time-code sign-in — see executive-assistant-verify-viewer's
+// own comment on the new flow), not a self-reported `requesterEmail` field. Before this, anyone
+// who merely typed a known allowed email — with no proof they owned that inbox — could add
+// arbitrary new viewers. Still deployed with JWT verification DISABLED (--no-verify-jwt): the
+// token is validated manually inside this function (getVerifiedEmailFromJwt below) rather than by
+// Supabase's gateway, same approach as every other executive-assistant-* function now takes.
 import { createClient } from 'npm:@supabase/supabase-js@2.114.0';
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
@@ -26,6 +29,22 @@ const cors = {
 
 function isValidEmail(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && value.length <= 320 && value.includes('@');
+}
+
+// Extracts and verifies the caller's email from a real Supabase Auth access token, minted by the
+// one-time-code sign-in the artifact's access gate now requires (2026-12-29 security fix) —
+// REPLACES the old client-supplied `requesterEmail` field, which let anyone who merely typed a
+// known allowed email add new viewers without proving they owned that inbox (hand-kept copy of
+// the same helper in executive-assistant-get-dashboard — Edge Functions here only import from
+// inside their own directory, see that file's own comment on this).
+type SupabaseAdminClient = ReturnType<typeof createClient>;
+async function getVerifiedEmailFromJwt(req: Request, admin: SupabaseAdminClient): Promise<string | null> {
+  const authHeader = req.headers.get('Authorization') || '';
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  if (!token) return null;
+  const { data, error } = await admin.auth.getUser(token);
+  if (error || !data?.user?.email) return null;
+  return data.user.email.toLowerCase();
 }
 
 Deno.serve(async (req) => {
@@ -46,17 +65,19 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return response({ error: 'Method not allowed.' }, 405);
   if (!enabled || !supabaseUrl || !serviceKey) return response({ error: 'Not enabled.' }, 503);
 
-  let input: { requesterEmail?: string; newEmail?: string };
+  let input: { newEmail?: string };
   try { input = await req.json(); } catch { return response({ error: 'Invalid request.' }, 400); }
-  const requesterEmail = (input?.requesterEmail || '').trim().toLowerCase();
   const newEmail = (input?.newEmail || '').trim().toLowerCase();
-  if (!isValidEmail(requesterEmail) || !isValidEmail(newEmail)) {
+  if (!isValidEmail(newEmail)) {
     return response({ error: 'Invalid email.' }, 400);
   }
 
   const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
 
-  // The one real check: the requester must already be on the allow-list themselves.
+  // The one real check: the requester must already be on the allow-list themselves — their
+  // identity now comes from a verified JWT, not a self-reported field.
+  const requesterEmail = await getVerifiedEmailFromJwt(req, admin);
+  if (!requesterEmail) return response({ error: 'Not authorized to add viewers.' }, 401);
   const { data: requesterRow, error: requesterError } = await admin.from('executive_assistant_viewers')
     .select('email').ilike('email', requesterEmail).maybeSingle();
   if (requesterError) return response({ error: 'Lookup failed.' }, 500);

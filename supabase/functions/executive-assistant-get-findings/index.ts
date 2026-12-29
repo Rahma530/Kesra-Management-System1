@@ -18,6 +18,21 @@ const cors = {
 
 const MAX_FINDINGS = 10;
 
+// Extracts and verifies the caller's email from a real Supabase Auth access token, minted by the
+// one-time-code sign-in the artifact's access gate now requires (2026-12-29 security fix) — NEVER
+// trusts a client-supplied `email` string for this anymore (hand-kept copy of the same helper in
+// executive-assistant-get-dashboard — Edge Functions here only import from inside their own
+// directory, see that file's own comment on this).
+type SupabaseAdminClient = ReturnType<typeof createClient>;
+async function getVerifiedEmailFromJwt(req: Request, admin: SupabaseAdminClient): Promise<string | null> {
+  const authHeader = req.headers.get('Authorization') || '';
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  if (!token) return null;
+  const { data, error } = await admin.auth.getUser(token);
+  if (error || !data?.user?.email) return null;
+  return data.user.email.toLowerCase();
+}
+
 Deno.serve(async (req) => {
   const origin = req.headers.get('Origin');
   const response = (body: Record<string, unknown>, status = 200): Response => new Response(JSON.stringify(body), {
@@ -36,15 +51,10 @@ Deno.serve(async (req) => {
   if (req.method !== 'POST') return response({ error: 'Method not allowed.' }, 405);
   if (!enabled || !supabaseUrl || !serviceKey) return response({ error: 'Not enabled.' }, 503);
 
-  let input: { email?: string };
-  try { input = await req.json(); } catch { return response({ error: 'Invalid request.' }, 400); }
-  const email = (input?.email || '').trim().toLowerCase();
-  if (!email || email.length > 320 || !email.includes('@')) {
-    return response({ error: 'Invalid email.' }, 400);
-  }
-
   const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
 
+  const email = await getVerifiedEmailFromJwt(req, admin);
+  if (!email) return response({ error: 'Not authorized.' }, 401);
   const { data: viewer, error: viewerError } = await admin.from('executive_assistant_viewers')
     .select('email').ilike('email', email).maybeSingle();
   if (viewerError) return response({ error: 'Lookup failed.' }, 500);

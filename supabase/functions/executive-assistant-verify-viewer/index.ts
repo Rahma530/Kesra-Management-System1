@@ -1,10 +1,18 @@
-// KMS Executive Assistant — viewer verification, for the standalone artifact/app, NOT for KMS
-// itself (no KMS screen calls this). The artifact has no KMS login, so there is no Supabase Auth
-// JWT to check here — the person simply types their email, and this function checks it against
-// public.executive_assistant_viewers. This is deliberately NOT proof that the caller owns that
-// email address (no one-time code is sent to confirm it) — a conscious, simpler choice made with
-// the person who owns this feature, instead of adding an email one-time-code step. Treat this as
-// a harder-to-guess access string, not real identity verification.
+// KMS Executive Assistant — STEP 1 of sign-in, for the standalone artifact/app, NOT for KMS
+// itself (no KMS screen calls this). Checks the typed email against
+// public.executive_assistant_viewers BEFORE the artifact sends a one-time code to it — this is
+// deliberately not proof the caller owns that inbox by itself, only a cheap pre-check so a
+// one-time-code email is never sent to (or an Auth user created for) an address that was never
+// going to be allowed in anyway.
+//
+// 2026-12-29 security fix: this used to be the ENTIRE login check — anyone who merely typed a
+// known allowed email, with no proof they owned that inbox, got full access to real KMS revenue/
+// client data. Real identity verification now happens right after this call: on {allowed:true},
+// the artifact calls Supabase Auth's own OTP endpoints directly (`/auth/v1/otp` then
+// `/auth/v1/verify`) to send and check a 6-digit code against that real inbox, and every other
+// executive-assistant-* function now requires the resulting Supabase Auth access token (verified
+// server-side via getUser) instead of trusting a client-supplied email string. This function's own
+// job is unchanged — it still only ever reads the one allow-list table below.
 //
 // Deploy with JWT verification DISABLED (--no-verify-jwt): unlike every other Edge Function in
 // this repo, there is no logged-in KMS user, so a Supabase Auth bearer token is never present.
