@@ -96,6 +96,22 @@ const actualPaidAtRegistration = (c: ClientPaymentRow): number => {
     : Number(c.contract_value ?? c.renewal_value ?? 0);
 };
 
+// Extracts and verifies the caller's email from a real Supabase Auth access token, minted by the
+// one-time-code sign-in the artifact's access gate now requires (2026-12-29 security fix) — NEVER
+// trusts a client-supplied `email` string for this anymore. Before this, anyone who merely typed
+// a known allowed email — with no proof they owned that inbox — passed every check here. getUser
+// asks Supabase Auth itself to validate the JWT's signature/expiry and returns the real, verified
+// email it belongs to; a forged or expired token simply fails here.
+type SupabaseAdminClient = ReturnType<typeof createClient>;
+async function getVerifiedEmailFromJwt(req: Request, admin: SupabaseAdminClient): Promise<string | null> {
+  const authHeader = req.headers.get('Authorization') || '';
+  const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  if (!token) return null;
+  const { data, error } = await admin.auth.getUser(token);
+  if (error || !data?.user?.email) return null;
+  return data.user.email.toLowerCase();
+}
+
 Deno.serve(async (req) => {
   const origin = req.headers.get('Origin');
   const response = (body: Record<string, unknown>, status = 200): Response => new Response(JSON.stringify(body), {
@@ -121,10 +137,8 @@ Deno.serve(async (req) => {
 
   const isInternalCall = !!internalSecret && input?.internalSecret === internalSecret;
   if (!isInternalCall) {
-    const email = (input?.email || '').trim().toLowerCase();
-    if (!email || email.length > 320 || !email.includes('@')) {
-      return response({ error: 'Invalid email.' }, 400);
-    }
+    const email = await getVerifiedEmailFromJwt(req, admin);
+    if (!email) return response({ error: 'Not authorized.' }, 401);
     // Re-verify the caller is an allowed viewer — never trust the artifact's own frontend gate for
     // a call that can read real KMS figures.
     const { data: viewer, error: viewerError } = await admin.from('executive_assistant_viewers')
