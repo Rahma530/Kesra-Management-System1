@@ -34,15 +34,16 @@ create extension if not exists pg_net with schema extensions;
 
 -- The anon key below is already public (it ships inside the artifact's own HTML), so embedding it
 -- here is not a new exposure — the Edge Function itself still requires EXEC_ASSISTANT_INTERNAL_SECRET
--- (a separate, non-public secret) to actually return data for this path. Replace the two
--- placeholders before running this migration: <SUPABASE_PROJECT_URL> and <SUPABASE_ANON_KEY>.
+-- (a separate, non-public secret) to actually return data for this path. Filled in with the real
+-- production project (goxbgyjdgmvtjyaylgdu) values, taken from the artifact's own
+-- EXEC_ASSISTANT_SUPABASE_URL/EXEC_ASSISTANT_ANON_KEY constants — nothing left to replace.
 select cron.schedule(
   'executive-assistant-hourly-findings',
   '0 * * * *',
   $$
   select net.http_post(
-    url := '<SUPABASE_PROJECT_URL>/functions/v1/executive-assistant-generate-finding',
-    headers := '{"Content-Type": "application/json", "apikey": "<SUPABASE_ANON_KEY>"}'::jsonb,
+    url := 'https://goxbgyjdgmvtjyaylgdu.supabase.co/functions/v1/executive-assistant-generate-finding',
+    headers := '{"Content-Type": "application/json", "apikey": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImdveGJneWpkZ212dGp5YXlsZ2R1Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODk0MDIyMjcsImV4cCI6MjEwNDk3ODIyN30.hAObT4ei7ocMy9B5GEnIYjC3QaFHM9Zf-PeuE8ik_hY"}'::jsonb,
     body := '{}'::jsonb
   );
   $$
