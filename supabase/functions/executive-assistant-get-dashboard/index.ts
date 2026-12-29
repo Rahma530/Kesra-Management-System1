@@ -55,6 +55,7 @@ const cors = {
 // frontend's src/lib tree at Edge Function build time). If those formulas ever change, this file
 // must be updated to match, by hand — flagged here on purpose so it isn't missed.
 type ClientRow = {
+  id: string;
   name: string | null;
   status: string;
   contract_value: number | null;
@@ -143,9 +144,13 @@ Deno.serve(async (req) => {
   // database load (confirmed with her: any change that could add real CPU/query load is deferred
   // until the project moves to its own VPS; this one doesn't add a query, just a column).
   const { data: clients, error: clientsError } = await admin.from('clients')
-    .select('name, status, contract_value, renewal_date, is_inhouse');
+    .select('id, name, status, contract_value, renewal_date, is_inhouse');
   if (clientsError) return response({ error: 'Clients lookup failed.' }, 500);
   const rows = (clients || []) as ClientRow[];
+  // Lookup used only by topClients below (2026-12-29) — same rows already fetched for the
+  // active-clients/MRR counts above, just read once more by id. No extra query.
+  const clientNameById: Record<string, string> = {};
+  rows.forEach((c) => { clientNameById[c.id] = c.name || 'بدون اسم'; });
 
   const activeClients = rows.filter(isCurrentlyActive).length;
   const mrr = rows
@@ -202,13 +207,13 @@ Deno.serve(async (req) => {
   const cycleEndDate = new Date(Date.UTC(cycleYear, cycleMonthNum - 1, 23)).toISOString().slice(0, 10);
 
   const [paymentsRes, upsellsRes, percentageRes, newClientsRes, targetRes] = await Promise.all([
-    admin.from('client_renewal_payments').select('amount_paid, payment_date')
+    admin.from('client_renewal_payments').select('client_id, amount_paid, payment_date')
       .gte('payment_date', cycleStartDate).lte('payment_date', cycleEndDate),
-    admin.from('client_upsell_events').select('added_value, created_at')
+    admin.from('client_upsell_events').select('client_id, added_value, created_at')
       .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
-    admin.from('client_percentage_agreements').select('commission_amount, created_at')
+    admin.from('client_percentage_agreements').select('client_id, commission_amount, created_at')
       .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
-    admin.from('clients').select('am_renewal_registered_by, created_at, actual_payment, due_value, remaining_value, contract_value, renewal_value')
+    admin.from('clients').select('id, am_renewal_registered_by, created_at, actual_payment, due_value, remaining_value, contract_value, renewal_value')
       .not('am_renewal_registered_by', 'is', null)
       .gte('created_at', cycleStartDate).lte('created_at', `${cycleEndDate}T23:59:59`),
     admin.from('renewal_overall_targets').select('target_value').eq('month', `${cycleMonthKey}-01`),
@@ -226,6 +231,29 @@ Deno.serve(async (req) => {
   const target = (targetRes.data || []).reduce((sum: number, t: { target_value: number }) => sum + (t.target_value || 0), 0);
   const targetAchievementPct = target > 0 ? Math.round((totalRevenue / target) * 100) : null;
 
+  // Top clients by revenue contribution + revenue mix by source (2026-12-29) — built from the
+  // SAME four result sets already fetched above for totalRevenue, just grouped by client_id
+  // instead of summed into one number. No new query, no new database load.
+  const revenueByClient: Record<string, number> = {};
+  const addToClient = (clientId: string | null | undefined, amount: number) => {
+    if (!clientId) return;
+    revenueByClient[clientId] = (revenueByClient[clientId] || 0) + amount;
+  };
+  (paymentsRes.data || []).forEach((p: { client_id: string; amount_paid: number }) => addToClient(p.client_id, p.amount_paid || 0));
+  (upsellsRes.data || []).forEach((e: { client_id: string; added_value: number }) => addToClient(e.client_id, e.added_value || 0));
+  (percentageRes.data || []).forEach((e: { client_id: string; commission_amount: number }) => addToClient(e.client_id, e.commission_amount || 0));
+  (newClientsRes.data || []).forEach((c: ClientPaymentRow & { id: string }) => addToClient(c.id, actualPaidAtRegistration(c)));
+  const topClients = Object.entries(revenueByClient)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 3)
+    .map(([clientId, amount]) => ({ name: clientNameById[clientId] || 'بدون اسم', amount }));
+  const revenueMix = {
+    renewals: revenueFromPayments,
+    newClients: revenueFromNewClients,
+    upsells: revenueFromUpsells,
+    percentage: revenueFromPercentage,
+  };
+
   return response({
     activeClients,
     mrr,
@@ -237,6 +265,8 @@ Deno.serve(async (req) => {
     targetValue: target || null,
     targetAchievementPct,
     revenueCycle: { start: cycleStartDate, end: cycleEndDate },
+    topClients,
+    revenueMix,
     generatedAt: new Date().toISOString(),
     // Client NAMES behind renewalsDueSoon30d (not just the count) — same query/row-scan as
     // renewalsDueSoon30d above, just mapped differently, so no new query or extra load. Originally
