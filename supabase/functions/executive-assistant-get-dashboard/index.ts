@@ -1,0 +1,155 @@
+// KMS Executive Assistant — real, read-only KPI data for the standalone artifact/app.
+//
+// Scope (Phase 1 of connecting real data — see areas/kms-executive-assistant.md): reuses the
+// EXACT same, already-approved formulas the in-app Executive dashboard (ClientKpiOverview.tsx)
+// and the earlier in-app Executive Assistant screen (PR #556, not merged/not in use) already use
+// — isCurrentlyActiveClient/isPausedClient/isRenewalApproaching from lib/clientStatus.ts, and the
+// same overdue-open-tasks-by-team query as fetchOverdueOpenTaskTeams in lib/supabase.ts. No new
+// business logic — this function must never show a different "active clients"/"MRR" number than
+// the real KMS dashboard shows for the same data.
+//
+// Deliberately OUT of scope here (same reason PR #556 flagged it, still true): "Total Revenue"/
+// "Target Achievement %"/the revenue-by-month chart the demo artifact currently mocks. Those
+// depend on ClientRenewalsPage.tsx's Achieved-total logic (renewal payments + Upsells + New
+// Clients + Percentage commissions), which is still evolving there — computing it a second time
+// here, independently, would risk two drifting sources of truth for the same revenue number.
+// That needs extracting as a shared helper in the main KMS codebase FIRST, not duplicated here.
+//
+// Security: this function is reachable from the public artifact page, so unlike a normal KMS
+// screen there is no Supabase Auth/RLS session backing the caller. It re-checks the caller's
+// email against executive_assistant_viewers itself (does NOT trust the artifact's own gate),
+// then uses the service-role key to run a small, fixed set of read-only aggregate queries. It
+// never returns raw client/task rows, only the aggregated numbers below.
+import { createClient } from 'npm:@supabase/supabase-js@2.114.0';
+
+const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
+const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
+const enabled = Deno.env.get('EXEC_ASSISTANT_VIEWERS_ENABLED') === 'true';
+// Same allow-list CORS pattern as the other executive-assistant-* functions — see those for why
+// this is left unset for now (artifact Origin not yet confirmed).
+const allowedOrigins = new Set((Deno.env.get('EXEC_ASSISTANT_ALLOWED_ORIGIN') || '')
+  .split(',').map((origin) => origin.trim()).filter(Boolean));
+
+const cors = {
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Methods': 'POST, OPTIONS',
+  'Vary': 'Origin',
+};
+
+// Mirrors lib/clientStatus.ts exactly (kept inline — this function has no access to the
+// frontend's src/lib tree at Edge Function build time). If those formulas ever change, this file
+// must be updated to match, by hand — flagged here on purpose so it isn't missed.
+type ClientRow = {
+  status: string;
+  contract_value: number | null;
+  renewal_date: string | null;
+  is_inhouse: boolean | null;
+};
+const isCurrentlyActive = (c: ClientRow) => c.status === 'active' || c.status === 'renewal';
+const isPaused = (c: ClientRow) => c.status === 'paused';
+const isRenewalApproaching = (c: ClientRow, days = 30) => {
+  if (!c.renewal_date || c.status === 'closed') return false;
+  const renewal = new Date(c.renewal_date);
+  if (Number.isNaN(renewal.getTime())) return false;
+  const now = new Date();
+  const windowEnd = new Date(now);
+  windowEnd.setDate(windowEnd.getDate() + days);
+  return renewal >= now && renewal <= windowEnd;
+};
+
+Deno.serve(async (req) => {
+  const origin = req.headers.get('Origin');
+  const response = (body: Record<string, unknown>, status = 200): Response => new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      ...cors,
+      ...(origin && allowedOrigins.has(origin) ? { 'Access-Control-Allow-Origin': origin } : {}),
+      'Content-Type': 'application/json',
+      'Cache-Control': 'no-store',
+    },
+  });
+  if (origin && allowedOrigins.size > 0 && !allowedOrigins.has(origin)) {
+    return response({ error: 'Origin not allowed.' }, 403);
+  }
+  if (req.method === 'OPTIONS') return response({ ok: true });
+  if (req.method !== 'POST') return response({ error: 'Method not allowed.' }, 405);
+  if (!enabled || !supabaseUrl || !serviceKey) return response({ error: 'Not enabled.' }, 503);
+
+  let input: { email?: string };
+  try { input = await req.json(); } catch { return response({ error: 'Invalid request.' }, 400); }
+  const email = (input?.email || '').trim().toLowerCase();
+  if (!email || email.length > 320 || !email.includes('@')) {
+    return response({ error: 'Invalid email.' }, 400);
+  }
+
+  const admin = createClient(supabaseUrl, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
+
+  // Re-verify the caller is an allowed viewer — never trust the artifact's own frontend gate for
+  // a call that can read real KMS figures.
+  const { data: viewer, error: viewerError } = await admin.from('executive_assistant_viewers')
+    .select('email').ilike('email', email).maybeSingle();
+  if (viewerError) return response({ error: 'Lookup failed.' }, 500);
+  if (!viewer) return response({ error: 'Not authorized.' }, 403);
+
+  // All clients, inhouse included — matches the real Executive dashboard exactly
+  // (DashboardHub.tsx's resolveClientsForSubject returns the full client list, unfiltered by
+  // is_inhouse, for the executive role; ClientKpiOverview.tsx's MRR/active-client counts apply no
+  // is_inhouse filter either). An earlier version of this function excluded inhouse clients —
+  // corrected on her instruction (2026-12-29) to keep this number identical to what the real
+  // dashboard already shows, rather than introducing a second definition of "active clients".
+  const { data: clients, error: clientsError } = await admin.from('clients')
+    .select('status, contract_value, renewal_date, is_inhouse');
+  if (clientsError) return response({ error: 'Clients lookup failed.' }, 500);
+  const rows = (clients || []) as ClientRow[];
+
+  const activeClients = rows.filter(isCurrentlyActive).length;
+  const mrr = rows
+    .filter((c) => isCurrentlyActive(c) || isPaused(c))
+    .reduce((sum, c) => sum + (c.contract_value || 0), 0);
+  const renewalsDueSoon = rows.filter((c) => isRenewalApproaching(c, 30)).length;
+
+  // Breakdown only — the totals above stay combined (matching the real dashboard exactly, see
+  // the comment above). She asked for inhouse clients (Kesraa/Fast Growth/Top Rate) to be
+  // distinguishable, not silently merged, so this exposes how much of the combined total each
+  // group contributes without changing what the combined number itself means.
+  const inhouseRows = rows.filter((c) => c.is_inhouse);
+  const externalRows = rows.filter((c) => !c.is_inhouse);
+  const breakdown = {
+    inhouse: {
+      activeClients: inhouseRows.filter(isCurrentlyActive).length,
+      mrr: inhouseRows.filter((c) => isCurrentlyActive(c) || isPaused(c)).reduce((sum, c) => sum + (c.contract_value || 0), 0),
+    },
+    external: {
+      activeClients: externalRows.filter(isCurrentlyActive).length,
+      mrr: externalRows.filter((c) => isCurrentlyActive(c) || isPaused(c)).reduce((sum, c) => sum + (c.contract_value || 0), 0),
+    },
+  };
+
+  // Overdue open tasks by team — same filter as fetchOverdueOpenTaskTeams (lib/supabase.ts):
+  // due_date in the past, status not completed/closed, org-wide (not windowed to one person).
+  // Relies on idx_tasks_due_date_open (see the migration shipped alongside this function) so this
+  // stays an index range-scan rather than a sequential scan over every open task.
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const { data: overdueTasks, error: tasksError } = await admin.from('tasks')
+    .select('team')
+    .lt('due_date', todayIso)
+    .not('status', 'in', '(completed,closed)')
+    .limit(5000);
+  if (tasksError) return response({ error: 'Tasks lookup failed.' }, 500);
+  const overdueByTeam: Record<string, number> = {};
+  (overdueTasks || []).forEach((row: { team: string | null }) => {
+    const team = row.team || 'بدون فريق';
+    overdueByTeam[team] = (overdueByTeam[team] || 0) + 1;
+  });
+  const overdueTotal = Object.values(overdueByTeam).reduce((a, b) => a + b, 0);
+
+  return response({
+    activeClients,
+    mrr,
+    clientBreakdown: breakdown,
+    renewalsDueSoon30d: renewalsDueSoon,
+    overdueTasksTotal: overdueTotal,
+    overdueTasksByTeam: overdueByTeam,
+    generatedAt: new Date().toISOString(),
+  });
+});
