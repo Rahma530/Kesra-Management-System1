@@ -15,19 +15,22 @@
 //     name, a historical trend beyond the current cycle, anything about a person other than
 //     aggregate team numbers, etc).
 //
-// This intentionally reuses the GEMINI_API_KEY/GEMINI_MODEL secrets already configured on this
-// project for ai-router — same provider, same project, no new secret needed. It does not reuse
-// ai-router's own request-handling code (auth model is different: ai-router expects a real
-// Supabase Auth session; this artifact has none, only the email allow-list), so this is a small,
-// self-contained Gemini call rather than a shared import (Edge Functions here only import from
-// files inside their own directory — see executive-assistant-get-dashboard's own comment on this).
+// This uses its OWN dedicated ANTHROPIC_API_KEY/ANTHROPIC_MODEL secrets — deliberately NOT the
+// GEMINI_API_KEY/GEMINI_MODEL secrets ai-router uses for the client-facing reports feature. Those
+// reports already run against a shared Gemini usage/rate limit, and the Executive Assistant must
+// not compete with that budget. The Executive Assistant gets its own Claude (Anthropic) key and
+// its own limit, isolated from reports. It does not reuse ai-router's own request-handling code
+// anyway (auth model is different: ai-router expects a real Supabase Auth session; this artifact
+// has none, only the email allow-list), so this is a small, self-contained Anthropic Messages API
+// call rather than a shared import (Edge Functions here only import from files inside their own
+// directory — see executive-assistant-get-dashboard's own comment on this).
 import { createClient } from 'npm:@supabase/supabase-js@2.114.0';
 
 const supabaseUrl = Deno.env.get('SUPABASE_URL') || '';
 const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') || '';
 const enabled = Deno.env.get('EXEC_ASSISTANT_VIEWERS_ENABLED') === 'true';
-const geminiApiKey = Deno.env.get('GEMINI_API_KEY') || '';
-const geminiModel = Deno.env.get('GEMINI_MODEL') || '';
+const anthropicApiKey = Deno.env.get('ANTHROPIC_API_KEY') || '';
+const anthropicModel = Deno.env.get('ANTHROPIC_MODEL') || 'claude-sonnet-5';
 const allowedOrigins = new Set((Deno.env.get('EXEC_ASSISTANT_ALLOWED_ORIGIN') || '')
   .split(',').map((origin) => origin.trim()).filter(Boolean));
 
@@ -97,7 +100,7 @@ Deno.serve(async (req) => {
     return response({ error: 'Could not reach the underlying KMS data right now.' }, 502);
   }
 
-  if (!geminiApiKey || !geminiModel) {
+  if (!anthropicApiKey) {
     return response({ error: 'AI model not configured.' }, 503);
   }
 
@@ -115,21 +118,26 @@ Deno.serve(async (req) => {
 - ردي مختصر (3-4 جمل كحد أقصى)، وبالعربي المصري مع مصطلحات تقنية بالإنجليزي لو لزم.`;
 
   try {
-    const geminiRes = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${geminiModel}:generateContent`, {
+    const anthropicRes = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
-      headers: { 'x-goog-api-key': geminiApiKey, 'Content-Type': 'application/json' },
+      headers: {
+        'x-api-key': anthropicApiKey,
+        'anthropic-version': '2023-06-01',
+        'Content-Type': 'application/json',
+      },
       body: JSON.stringify({
-        contents: [{ role: 'user', parts: [{ text: question }] }],
-        systemInstruction: { parts: [{ text: systemPrompt }] },
-        generationConfig: { maxOutputTokens: 400 },
+        model: anthropicModel,
+        max_tokens: 400,
+        system: systemPrompt,
+        messages: [{ role: 'user', content: question }],
       }),
     });
-    if (!geminiRes.ok) {
+    if (!anthropicRes.ok) {
       return response({ error: 'AI model request failed.' }, 502);
     }
-    const data = await geminiRes.json().catch(() => null);
-    const text = (data?.candidates?.[0]?.content?.parts || [])
-      .map((p: { text?: string }) => p.text || '')
+    const data = await anthropicRes.json().catch(() => null);
+    const text = (data?.content || [])
+      .map((block: { type?: string; text?: string }) => (block.type === 'text' ? block.text || '' : ''))
       .join('')
       .trim();
     if (!text) return response({ error: 'AI model returned no usable answer.' }, 502);
