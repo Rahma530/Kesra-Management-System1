@@ -279,6 +279,7 @@ anything on. In summary:
 | `SUPABASE_URL` / `SUPABASE_SERVICE_ROLE_KEY` | **Server/terminal only.** Used by `scripts/provisionAuthUsers.ts` and `scripts/bootstrapFirstAdmin.ts`. Never prefix with `VITE_`; never expose to the browser. |
 | `GEMINI_API_KEY` / `GEMINI_MODEL`, `GROQ_API_KEY` / `GROQ_MODEL`, `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | Server-only, set on the `ai-router` Edge Function deployment. Required only if you want AI-assisted report summarization. |
 | `OPENROUTER_MODEL_2` | Optional 4th fallback slot — same `OPENROUTER_API_KEY`, a different model, so the router isn't left with only 3 candidates when `OPENROUTER_MODEL`'s free tier is rate-limited. |
+| `OPENROUTER_MODEL_3` | Optional 5th fallback slot — same `OPENROUTER_API_KEY`, set to OpenRouter's own `openrouter/free` Free Models Router so this slot auto-selects whichever free model currently has capacity instead of naming one fixed model. |
 | `*_ENABLED`, `*_ALLOWED_ORIGIN` variables | Per-Edge-Function server-side toggles and CORS origin allowlists. Set on the function deployment, not in `.env.local`. |
 
 ## Getting started
