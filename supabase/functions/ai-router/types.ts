@@ -8,7 +8,15 @@
 // (OPENROUTER_MODEL) kept hitting a 429 shared across every OpenRouter user of that specific free
 // model upstream, even when her own account had quota left — a different model id draws from a
 // separate upstream pool, so it isn't correlated with the first one's rate limit.
-export type AiProvider = 'gemini' | 'groq' | 'openrouter' | 'openrouter2';
+//
+// 'openrouter3' added 2026-12-31: a 5th fallback slot, same OPENROUTER_API_KEY, model
+// OPENROUTER_MODEL_3 — same reasoning as openrouter2 above, added after a real incident
+// (2026-12-31) where groq/gemini/openrouter/openrouter2 were ALL simultaneously in cooldown and
+// the STRUCTURE stage failed outright. Owner set OPENROUTER_MODEL_3 to OpenRouter's own
+// "openrouter/free" Free Models Router, which itself rotates across whichever free model is
+// currently available rather than naming one fixed model — intended to sidestep a single
+// model's shared-upstream cooldown rather than just add one more fixed candidate.
+export type AiProvider = 'gemini' | 'groq' | 'openrouter' | 'openrouter2' | 'openrouter3';
 
 export interface AiCallInput {
   prompt: string;

@@ -35,10 +35,24 @@ const OPENROUTER2_CONFIG: OpenAiCompatibleConfig = {
   modelEnvVar: 'OPENROUTER_MODEL_2',
 };
 
+// 2026-12-31 addition: a 5th fallback slot — same OpenRouter account/key, OPENROUTER_MODEL_3.
+// Added after groq/gemini/openrouter/openrouter2 were all simultaneously in cooldown at once (the
+// STRUCTURE stage failed outright that day). The owner set OPENROUTER_MODEL_3 to OpenRouter's own
+// "openrouter/free" Free Models Router, which itself picks whichever free model currently has
+// capacity rather than naming one fixed model — same required-env-var fail-closed behavior as
+// every other model slot (see openaiCompatible.ts's header comment).
+const OPENROUTER3_CONFIG: OpenAiCompatibleConfig = {
+  provider: 'openrouter3',
+  baseUrl: 'https://openrouter.ai/api/v1/chat/completions',
+  apiKeyEnvVar: 'OPENROUTER_API_KEY',
+  modelEnvVar: 'OPENROUTER_MODEL_3',
+};
+
 export function callProvider(provider: AiProvider, input: AiCallInput): Promise<AiCallSuccess> {
   if (provider === 'gemini') return callGemini(input);
   if (provider === 'groq') return callOpenAiCompatible(GROQ_CONFIG, input);
   if (provider === 'openrouter2') return callOpenAiCompatible(OPENROUTER2_CONFIG, input);
+  if (provider === 'openrouter3') return callOpenAiCompatible(OPENROUTER3_CONFIG, input);
   return callOpenAiCompatible(OPENROUTER_CONFIG, input);
 }
 
@@ -53,5 +67,6 @@ export function resolveProviderModel(provider: AiProvider): string {
   if (provider === 'gemini') return Deno.env.get('GEMINI_MODEL') || '';
   if (provider === 'groq') return Deno.env.get('GROQ_MODEL') || '';
   if (provider === 'openrouter2') return Deno.env.get('OPENROUTER_MODEL_2') || '';
+  if (provider === 'openrouter3') return Deno.env.get('OPENROUTER_MODEL_3') || '';
   return Deno.env.get('OPENROUTER_MODEL') || '';
 }

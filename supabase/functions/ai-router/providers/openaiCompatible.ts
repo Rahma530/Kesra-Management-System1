@@ -17,7 +17,7 @@ import { AiCallInput, AiCallSuccess, AiProvider, AiProviderError, AiRateLimitRea
 import { sanitizeProviderErrorBody } from './sanitize.ts';
 
 export interface OpenAiCompatibleConfig {
-  provider: Extract<AiProvider, 'groq' | 'openrouter' | 'openrouter2'>;
+  provider: Extract<AiProvider, 'groq' | 'openrouter' | 'openrouter2' | 'openrouter3'>;
   baseUrl: string;
   apiKeyEnvVar: string;
   modelEnvVar: string;
