@@ -1698,6 +1698,31 @@ export async function fetchClosedTasksInRange<T>(
   }, orderColumns);
 }
 
+// KMS Executive Assistant (2026-12-28, Phase 1 — see areas/kms-executive-assistant.md): a
+// dedicated, on-demand, org-wide overdue-tasks count/breakdown for the new Executive Assistant
+// screen. Deliberately NOT derived from the in-memory `tasks` state App.tsx's loadData() already
+// holds — that array is windowed (OPEN_TASKS_DEFAULT_WINDOW_DAYS, see fetchTasksWindowed above),
+// so an old overdue task assigned to someone other than the viewer would be silently missing from
+// it and this screen would under-report "overdue tasks" to management. This query instead runs
+// only when the Executive Assistant screen is actually opened (not on every login), and selects
+// only `team` (no other columns) to keep the payload tiny regardless of how many overdue tasks
+// exist — same per-row RLS evaluation cost as any other tasks query, but no login-time cost added.
+export async function fetchOverdueOpenTaskTeams(
+  client: SupabaseClient,
+  todayIso: string
+): Promise<{ data: { team: string | null }[] | null; error: { message?: string } | null }> {
+  return fetchPaginatedRows<{ team: string | null }>((cursor) => {
+    let query = client
+      .from('tasks')
+      .select('id, team')
+      .lt('due_date', todayIso)
+      .not('status', 'in', '(completed,closed)');
+    query = query.order('id', { ascending: true });
+    if (cursor) query = applyKeysetCursor(query, ['id'], cursor);
+    return query;
+  }, ['id']);
+}
+
 // Board-wide date range (2026-12-15, owner-requested unification of the two on-demand backfills
 // above into one control): fetches EVERY status at once for an explicit [fromIso, toIso] the user
 // picks on the Task Board — not scoped to one column/status the way fetchClosedTasksInRange/

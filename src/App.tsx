@@ -27,6 +27,7 @@ import {
   Sun,
   Moon,
   TrendingUp,
+  Sparkles,
 } from 'lucide-react';
 import {
   supabase,
@@ -87,6 +88,7 @@ import { ReportsHub } from './components/ReportsHub';
 import { EmployeeAdminHub, NewEmployeeInput, SendInvitationResult } from './components/EmployeeAdminHub';
 import { BriefTemplatesModule } from './components/BriefTemplatesModule';
 import { DashboardHub } from './components/DashboardHub';
+import { ExecutiveAssistantPage } from './components/ExecutiveAssistantPage';
 import {
   ClientRecord,
   ClientSector,
@@ -11029,6 +11031,22 @@ export default function App() {
               </button>
             )}
 
+            {/* KMS Executive Assistant (2026-12-28, Phase 1) — executive/head_of_technical only,
+                see data/roles.ts's own comment and areas/kms-executive-assistant.md. */}
+            {userRoleInfo.allowedModules.includes('executive_assistant') && (
+              <button
+                onClick={() => handleTabChange('executive_assistant')}
+                className={`w-full px-3.5 py-2.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2.5 sidebar-nav-item ${
+                  activeTab === 'executive_assistant'
+                  ? 'sidebar-nav-item--active ring-1 ring-purple-400 shadow-md'
+                  : 'sidebar-nav-item--inactive'
+                }`}
+              >
+                <Sparkles className="w-4 h-4 shrink-0" />
+                <span className="flex-1 text-left">المساعد الإداري الذكي</span>
+              </button>
+            )}
+
             {/* Tab 3: Cross-Team Tasks */}
             {userRoleInfo.allowedModules.includes('tasks') && (
               <button
@@ -11582,6 +11600,15 @@ export default function App() {
                     onMergeClients={handleMergeClients}
                   />
                 )}
+              </div>
+            )}
+
+            {/* KMS Executive Assistant (2026-12-28, Phase 1) — see
+                ExecutiveAssistantPage.tsx's own header comment for scope/what's deliberately
+                deferred to a later phase. */}
+            {activeTab === 'executive_assistant' && (
+              <div className="space-y-6">
+                <ExecutiveAssistantPage currentUser={currentUser} clients={clients} />
               </div>
             )}
 
